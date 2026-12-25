@@ -427,6 +427,7 @@ bool ResizePlatformWindow(uint64_t window_id, uint32_t pid_hint,
 
   int work_w = 0;
   int work_h = 0;
+  double backing_scale = 1.0;
   const CGRect current_rect = CGRectMake(info.left, info.top, info.width,
                                          info.height);
   CGDirectDisplayID disp = 0;
@@ -437,16 +438,36 @@ bool ResizePlatformWindow(uint64_t window_id, uint32_t pid_hint,
     const CGRect disp_bounds = CGDisplayBounds(disp);
     work_w = static_cast<int>(std::lround(disp_bounds.size.width));
     work_h = static_cast<int>(std::lround(disp_bounds.size.height));
+    if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(disp)) {
+      const std::size_t pixel_w = CGDisplayModeGetPixelWidth(mode);
+      if (pixel_w > 0 && disp_bounds.size.width > 0.0) {
+        const double candidate =
+            static_cast<double>(pixel_w) / disp_bounds.size.width;
+        if (std::isfinite(candidate) && candidate >= 1.0 && candidate <= 4.0) {
+          backing_scale = candidate;
+        }
+      }
+      CGDisplayModeRelease(mode);
+    }
   }
+  // Convert requested physical pixels from the controller into macOS logical
+  // points before clamping against CGDisplayBounds and applying via AX.
+  const int logical_req_w = static_cast<int>(
+      std::lround(static_cast<double>(requested_w) / backing_scale));
+  const int logical_req_h = static_cast<int>(
+      std::lround(static_cast<double>(requested_h) / backing_scale));
   int safe_w = 0;
   int safe_h = 0;
-  if (!ClampRemoteAppResizeTarget(requested_w, requested_h, work_w, work_h,
+  if (!ClampRemoteAppResizeTarget(logical_req_w, logical_req_h, work_w, work_h,
                                   &safe_w, &safe_h)) {
     return false;
   }
 
   ScopedCfRef app_el(AXUIElementCreateApplication(pid));
   if (!app_el) return false;
+  constexpr float kAxResizeTimeoutSeconds = 0.1f;
+  AXUIElementSetMessagingTimeout(static_cast<AXUIElementRef>(app_el.ref),
+                                 kAxResizeTimeoutSeconds);
   CFTypeRef windows_raw = nullptr;
   if (AXUIElementCopyAttributeValue(static_cast<AXUIElementRef>(app_el.ref),
                                     kAXWindowsAttribute,
@@ -464,6 +485,7 @@ bool ResizePlatformWindow(uint64_t window_id, uint32_t pid_hint,
     auto item = static_cast<AXUIElementRef>(
         CFArrayGetValueAtIndex(static_cast<CFArrayRef>(windows_raw), i));
     if (!item || CFGetTypeID(item) != AXUIElementGetTypeID()) continue;
+    AXUIElementSetMessagingTimeout(item, kAxResizeTimeoutSeconds);
 
     CFTypeRef pos_raw = nullptr;
     CFTypeRef size_raw = nullptr;
@@ -939,7 +961,29 @@ struct RemoteAppRuntime::CaptureShared {
   RemoteAppFrameGeometry geometry{};
   RemoteAppRect main_window_bounds{};
   RemoteAppRect main_window_raw_bounds{};
+  int dwm_inset_left = 0;
+  int dwm_inset_top = 0;
+  int dwm_inset_right = 0;
+  int dwm_inset_bottom = 0;
+  bool has_dwm_insets = false;
   double scale_factor = 1.0;
+
+  void UpdateDwmInsetsLocked(const RemoteAppRect& raw,
+                             const RemoteAppRect& ext) noexcept {
+    if (!raw.valid() || !ext.valid()) return;
+    const int dl = ext.left - raw.left;
+    const int dt = ext.top - raw.top;
+    const int dr = (raw.left + raw.width) - (ext.left + ext.width);
+    const int db = (raw.top + raw.height) - (ext.top + ext.height);
+    if (dl >= 0 && dl <= 32 && dt >= 0 && dt <= 32 &&
+        dr >= 0 && dr <= 32 && db >= 0 && db <= 32) {
+      dwm_inset_left = dl;
+      dwm_inset_top = dt;
+      dwm_inset_right = dr;
+      dwm_inset_bottom = db;
+      has_dwm_insets = true;
+    }
+  }
 };
 
 struct RemoteAppRuntime::SlotSession {
@@ -1345,6 +1389,8 @@ bool RemoteAppRuntime::StartWindowCapturer(
       } else {
         shared->main_window_bounds = initial_geometry.window_bounds;
       }
+      shared->UpdateDwmInsetsLocked(shared->main_window_raw_bounds,
+                                    shared->main_window_bounds);
     }
   }
 
@@ -1422,6 +1468,8 @@ bool RemoteAppRuntime::StartWindowCapturer(
             shared->main_window_bounds = refreshed_ext;
             shared->main_window_raw_bounds =
                 refreshed_raw.valid() ? refreshed_raw : refreshed_ext;
+            shared->UpdateDwmInsetsLocked(shared->main_window_raw_bounds,
+                                          shared->main_window_bounds);
           }
           if (frame_has_popup && fw_bounds > 0 && fh_bounds > 0) {
             RemoteAppFrameGeometry popup_geom{};
@@ -1446,18 +1494,16 @@ bool RemoteAppRuntime::StartWindowCapturer(
             if (fw_bounds > 0 && fh_bounds > 0) {
               const RemoteAppRect ext{fl, ft, fw_bounds, fh_bounds};
               RemoteAppRect raw = ext;
-              if (shared->main_window_raw_bounds.valid() &&
-                  std::abs(shared->main_window_raw_bounds.left - ext.left) <=
-                      32 &&
-                  std::abs(shared->main_window_raw_bounds.top - ext.top) <=
-                      32 &&
-                  std::abs(shared->main_window_raw_bounds.width - ext.width) <=
-                      64 &&
-                  std::abs(shared->main_window_raw_bounds.height -
-                           ext.height) <= 64) {
-                raw = shared->main_window_raw_bounds;
+              if (shared->has_dwm_insets) {
+                raw = {ext.left - shared->dwm_inset_left,
+                       ext.top - shared->dwm_inset_top,
+                       ext.width + shared->dwm_inset_left +
+                           shared->dwm_inset_right,
+                       ext.height + shared->dwm_inset_top +
+                           shared->dwm_inset_bottom};
               }
               shared->main_window_bounds = ext;
+              shared->main_window_raw_bounds = raw;
               shared->geometry =
                   MakeRemoteAppFrameGeometryWithDwm(raw, ext, width, height, 1.0);
             } else if (shared->main_window_bounds.valid()) {
@@ -1706,7 +1752,6 @@ bool RemoteAppRuntime::StartWindowCapturer(
 #elif defined(__APPLE__)
   {
     auto sck = std::make_unique<ScreenCapturerSck>();
-    sck->SetPrivacyController(&owner_.privacy_);
     const int target_ret = sck->SetTargetWindow(window_id);
     const int init_ret = target_ret == 0 ? sck->Init(target_fps, frame_cb) : -1;
     const int start_ret = init_ret == 0 ? sck->Start(show_cursor) : -1;
@@ -2280,6 +2325,8 @@ void RemoteAppRuntime::ExecuteResizeWindow(const std::string& remote_id,
           s.shared->main_window_bounds = updated_ext;
           s.shared->main_window_raw_bounds =
               updated_raw.valid() ? updated_raw : updated_ext;
+          s.shared->UpdateDwmInsetsLocked(s.shared->main_window_raw_bounds,
+                                          s.shared->main_window_bounds);
           if (!s.shared->has_popup.load(std::memory_order_acquire)) {
             const int fw = s.shared->frame_width.load(std::memory_order_relaxed);
             const int fh = s.shared->frame_height.load(std::memory_order_relaxed);
@@ -2821,6 +2868,9 @@ void RemoteAppRuntime::TickHost() {
           shared_snapshot->main_window_raw_bounds =
               polled.main_raw_bounds.valid() ? polled.main_raw_bounds
                                              : polled.main_bounds;
+          shared_snapshot->UpdateDwmInsetsLocked(
+              shared_snapshot->main_window_raw_bounds,
+              shared_snapshot->main_window_bounds);
         }
         if (std::isfinite(polled.geometry.scale_factor) &&
             polled.geometry.scale_factor > 0.0) {
@@ -3038,6 +3088,15 @@ bool RemoteAppRuntime::MapHostPointerEvent(
     // Arm the fallback move-loop detector only when left_down landed in client
     // area (custom titlebars) with no active family popup/modal/menu; never
     // arm on explicit resize borders, caption buttons, or popup interactions.
+    RemoteAppRect origin_ext{};
+    if (!bypass_caption_probe && hit_kind == WindowsHitTestKind::Client &&
+        probe_window_id != 0) {
+      const HWND hwnd =
+          reinterpret_cast<HWND>(static_cast<uintptr_t>(probe_window_id));
+      if (!QueryWindowsWindowBounds(hwnd, &origin_ext) || !origin_ext.valid()) {
+        origin_ext = {};
+      }
+    }
     {
       std::lock_guard lock(mutex_);
       if (const auto it = host_sessions_.find(remote_id);
@@ -3046,10 +3105,16 @@ bool RemoteAppRuntime::MapHostPointerEvent(
         auto& slot = it->second->slots_[static_cast<std::size_t>(probe_slot)];
         if (slot.active && slot.target_window_id == probe_window_id) {
           slot.ResetMoveProbeState();
-          if (!bypass_caption_probe && hit_kind == WindowsHitTestKind::Client &&
-              probe_geometry.window_bounds.valid()) {
-            slot.left_drag_probe_active = true;
-            slot.left_drag_origin_bounds = probe_geometry.window_bounds;
+          if (!bypass_caption_probe && hit_kind == WindowsHitTestKind::Client) {
+            RemoteAppRect resolved_origin = origin_ext;
+            if (!resolved_origin.valid() && slot.shared) {
+              std::lock_guard geom_lock(slot.shared->geom_mutex);
+              resolved_origin = slot.shared->main_window_bounds;
+            }
+            if (resolved_origin.valid()) {
+              slot.left_drag_probe_active = true;
+              slot.left_drag_origin_bounds = resolved_origin;
+            }
           }
         }
       }
@@ -3434,7 +3499,10 @@ void RemoteAppRuntime::HandleHostMessage(const std::string& remote_id,
       const std::string err = !msg.error.empty() ? msg.error : msg.state.reason;
       const bool benign_resize_reject =
           (err == "resize_failed" || err == "window_not_resizable");
-      if (msg.request_id == 0) {
+      const bool terminal_slot_failure =
+          (err == "capture_start_failed" || err == "capture_failed" ||
+           err == "screen_locked");
+      if (msg.request_id == 0 || terminal_slot_failure) {
         slot_state = msg.state;
         slot_state.slot = slot_idx;
       }

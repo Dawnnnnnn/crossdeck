@@ -159,7 +159,7 @@ class ConfigCenter {
   static constexpr int kPortForwardModeDisabled = 0;
   static constexpr int kPortForwardModeLoopbackOnly = 1;
   static constexpr int kPortForwardModeLan = 2;
-  static constexpr int kDefaultPortForwardMode = kPortForwardModeLoopbackOnly;
+  static constexpr int kDefaultPortForwardMode = kPortForwardModeDisabled;
   int SetPortForwardMode(int mode);
   int SetKeepAwakeMode(KeepAwakeMode mode);
   int SetTrustedDevicesOnly(bool enabled);
@@ -181,13 +181,14 @@ class ConfigCenter {
                           std::optional<int> game_mouse_percent = std::nullopt);
   int SetStreamWindowSize(const std::string& device, StreamWindowSize size);
   int SetPortableServicePromptSuppressed(bool suppressed);
+  int SetWaylandNoticeSuppressed(bool suppressed);
   int SetLastPresentedRelease(const std::string& version);
   int SetUpdatePreferences(bool download, bool install);
   int SetUpdateMirror(updater::UpdateMirror mirror);
   static constexpr int kGameModeHudStyleOff = 0;
   static constexpr int kGameModeHudStyleTranslucent = 1;
   static constexpr int kGameModeHudStyleTransparent = 2;
-  static constexpr int kDefaultGameModeHudStyle = kGameModeHudStyleTranslucent;
+  static constexpr int kDefaultGameModeHudStyle = kGameModeHudStyleOff;
   static constexpr int NormalizeGameModeHudStyle(int style) noexcept {
     return (style >= kGameModeHudStyleOff &&
             style <= kGameModeHudStyleTransparent)
@@ -291,6 +292,7 @@ class ConfigCenter {
   bool IsWheelInverted(const std::string& device) const;
   std::optional<StreamWindowSize> GetStreamWindowSize(const std::string& device) const;
   bool IsPortableServicePromptSuppressed() const;
+  bool IsWaylandNoticeSuppressed() const;
   std::string GetLastPresentedRelease() const;
   bool AutoDownloadUpdates() const { return auto_download_updates_; }
   bool AutoInstallUpdates() const { return auto_install_updates_; }
@@ -368,7 +370,7 @@ class ConfigCenter {
   int server_port_default_ = 9099;
   bool enable_self_hosted_ = false;
   bool enable_autostart_ = false;
-  bool enable_daemon_ = false;
+  bool enable_daemon_ = true;
   std::atomic<bool> enable_privacy_screen_{false};
   std::atomic<bool> privacy_local_unlock_allowed_{true};
 #if defined(_WIN32) || defined(__APPLE__)
@@ -384,7 +386,7 @@ class ConfigCenter {
 #endif
   std::atomic<bool> lock_on_disconnect_{false};
   std::atomic<int> port_forward_mode_{kDefaultPortForwardMode};
-  std::atomic<KeepAwakeMode> keep_awake_{KeepAwakeMode::off};
+  std::atomic<KeepAwakeMode> keep_awake_{KeepAwakeMode::ac};
   std::atomic<bool> roughtime_enabled_{false};
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> save_remote_previews_{true};
@@ -400,6 +402,7 @@ class ConfigCenter {
   int legacy_wheel_sensitivity_percent_ = 100;
   std::map<std::string, int> device_wheel_sensitivity_;
   bool portable_service_prompt_suppressed_ = false;
+  bool wayland_notice_suppressed_ = false;
   std::string last_presented_release_;
   static constexpr bool kDefaultAutoDownloadUpdates = true;
   bool auto_download_updates_ = kDefaultAutoDownloadUpdates;

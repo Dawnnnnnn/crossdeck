@@ -197,6 +197,20 @@ void GuiRuntime::QueueRemoteUpdateCommand(const std::string &id,
     return;
   }
   {
+    std::shared_lock sessions_lock(remote_sessions_mutex_);
+    if (const auto it = lan_controllers_.find(id);
+        it != lan_controllers_.end() && it->second.session &&
+        !it->second.session->invite_id.empty()) {
+      RemoteUpdateStatus denied{};
+      denied.stage = RemoteUpdateStage::failed;
+      denied.request_id = command.request_id;
+      denied.reason = "temporary_password_not_allowed";
+      SendRemoteUpdateStatus(id, denied);
+      LOG_WARN("Remote update rejected for temporary-password guest session: {}", id);
+      return;
+    }
+  }
+  {
     std::shared_lock status_lock(connection_status_mutex_);
     if (privacy_sessions_.IsNoScreenOnly(id) &&
         !privacy_sessions_.IsRemoteUpdateOnly(id)) {
@@ -240,12 +254,26 @@ void GuiRuntime::RestoreHostDisplayDpi(bool force) {
     handled_display_dpi_epoch_ = epoch;
     return;
   }
+  // Restore original display resolutions before evaluating relative DPI scales.
+  if (!display_resolution_restoration_.Empty()) {
+    return;
+  }
   const auto now = SDL_GetTicks();
+  bool has_interactive = false;
+  {
+    std::shared_lock status_lock(connection_status_mutex_);
+    has_interactive = privacy_sessions_.HasInteractiveControllers();
+  }
   if (!disconnected && !force &&
-      (now < next_display_dpi_restore_ || !ConnectedControllers().empty())) {
+      (now < next_display_dpi_restore_ || has_interactive)) {
     return;
   }
   next_display_dpi_restore_ = now + 2000;
+#ifdef _WIN32
+  if (!IsCurrentSessionUserDesktopActive()) {
+    return;
+  }
+#endif
   handled_display_dpi_epoch_ = epoch;
   const auto outcome = display_dpi_.RestoreAll();
   if (outcome.restored_count > 0) {
@@ -471,32 +499,47 @@ bool GuiRuntime::ApplyHostDisplayResolution(const DisplayResolutionChange &chang
 }
 
 void GuiRuntime::RestoreHostDisplayResolutions(bool force) {
-  RestoreHostDisplayDpi(force);
   const auto epoch = display_resolution_epoch_.load();
   const bool disconnected = epoch != handled_display_resolution_epoch_;
   if (display_resolution_restoration_.Empty()) {
     handled_display_resolution_epoch_ = epoch;
-    return;
-  }
-  const auto now = SDL_GetTicks();
-  // A disconnect boundary must survive a rapid reconnect. Otherwise retry
-  // failed restoration only while idle, without disrupting an active session.
-  if (!disconnected && !force &&
-      (now < next_display_resolution_restore_ ||
-       !ConnectedControllers().empty()))
-    return;
-  next_display_resolution_restore_ = now + 2000;
-  std::lock_guard lock(native_display_resolution_mutex);
+  } else {
+    const auto now = SDL_GetTicks();
+    bool has_interactive = false;
+    {
+      std::shared_lock status_lock(connection_status_mutex_);
+      has_interactive = privacy_sessions_.HasInteractiveControllers();
+    }
+    // A disconnect boundary must survive a rapid reconnect. Otherwise retry
+    // failed restoration only while no interactive controller is active.
+    if (disconnected || force ||
+        (now >= next_display_resolution_restore_ && !has_interactive)) {
+      next_display_resolution_restore_ = now + 2000;
+      std::lock_guard lock(native_display_resolution_mutex);
 #ifdef _WIN32
-  if (!IsCurrentSessionUserDesktopActive())
-    return;
+      if (IsCurrentSessionUserDesktopActive()) {
+        handled_display_resolution_epoch_ = epoch;
+        if (display_resolution_restoration_.RestoreAll())
+          LOG_INFO("Restored original display modes after remote control");
+        else if (disconnected || force)
+          LOG_WARN("Could not restore every display mode; will retry while idle");
+        next_display_resolution_poll_ = 0;
+      }
+#else
+      handled_display_resolution_epoch_ = epoch;
+      if (display_resolution_restoration_.RestoreAll())
+        LOG_INFO("Restored original display modes after remote control");
+      else if (disconnected || force)
+        LOG_WARN("Could not restore every display mode; will retry while idle");
+      next_display_resolution_poll_ = 0;
 #endif
-  handled_display_resolution_epoch_ = epoch;
-  if (display_resolution_restoration_.RestoreAll())
-    LOG_INFO("Restored original display modes after remote control");
-  else if (disconnected || force)
-    LOG_WARN("Could not restore every display mode; will retry while idle");
-  next_display_resolution_poll_ = 0;
+    }
+  }
+  // Strictly restore display DPI only after display resolutions are restored
+  // so Windows relative DPI indices match the restored native display mode.
+  if (display_resolution_restoration_.Empty()) {
+    RestoreHostDisplayDpi(force);
+  }
 }
 
 #ifdef _WIN32

@@ -491,17 +491,44 @@ void ExtendedDisplayRuntime::HandleControllerCommand(
   ctx.max_count = kDefaultHostExtendedDisplayMaxCount;
   ctx.requester_id = remote_id;
 
+  bool need_grace_stop = false;
+  std::string expired_grace_owner;
+  uint64_t expired_grace_gen = 0;
+  const bool is_takeover_start =
+      (raw_cmd.action == ExtendedDisplayAction::start) &&
+      authorized && !uses_mirror && !no_screen_only &&
+      !privacy_active && !screen_locked &&
+      HostPlatformSupportsExtendedDisplay() &&
+      ValidExtendedDisplayCommand(raw_cmd);
   {
     std::lock_guard lock(mutex_);
     const bool grace_expired =
         grace_timer_.IsExpired(std::chrono::steady_clock::now());
     if (grace_expired) {
+      expired_grace_owner = grace_timer_.OwnerId();
       grace_timer_.Cancel();
+      if (!is_takeover_start &&
+          host_state_ != ExtendedDisplayState::idle &&
+          host_state_ != ExtendedDisplayState::stopping) {
+        host_state_ = ExtendedDisplayState::stopping;
+        expired_grace_gen = ++generation_;
+        need_grace_stop = true;
+      }
     }
     ctx.has_active_owner = !grace_expired && !owner_remote_id_.empty() &&
                            host_state_ != ExtendedDisplayState::idle;
     ctx.active_owner_id = ctx.has_active_owner ? owner_remote_id_ : std::string{};
     ctx.active_count = ctx.has_active_owner ? 1 : 0;
+  }
+  if (need_grace_stop) {
+    LOG_INFO("Extended display reconnect grace period expired during command "
+             "handling; scheduling virtual display release");
+    WorkerJob stop_job{};
+    stop_job.type = WorkerJob::Type::Stop;
+    stop_job.remote_id = expired_grace_owner;
+    stop_job.generation = expired_grace_gen;
+    stop_job.send_reply = false;
+    EnqueueWorkerJob(std::move(stop_job));
   }
 
   const ExtendedDisplayCommand cmd =
@@ -744,7 +771,8 @@ void ExtendedDisplayRuntime::TickHost() {
 
   {
     std::lock_guard lock(mutex_);
-    has_display = (host_state_ != ExtendedDisplayState::idle) ||
+    has_display = (host_state_ != ExtendedDisplayState::idle &&
+                   host_state_ != ExtendedDisplayState::stopping) ||
                   grace_timer_.Active();
     if (grace_timer_.IsExpired(now)) {
       grace_expired = true;
@@ -941,6 +969,10 @@ void ExtendedDisplayRuntime::ForceReleaseForPrivacyOrLock(const char* reason) {
   bool had_display = false;
   {
     std::lock_guard lock(mutex_);
+    if (host_state_ == ExtendedDisplayState::stopping &&
+        !grace_timer_.Active()) {
+      return;
+    }
     had_display = (host_state_ != ExtendedDisplayState::idle) ||
                   grace_timer_.Active() || !owner_remote_id_.empty();
     if (!had_display) return;

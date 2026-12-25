@@ -56,8 +56,8 @@ bool PeerAudioStream::OpenNative() {
   if (!output->Open(prebuffer_.TargetSamples())) {
     return false;
   }
-  LOG_INFO("PeerAudioStream opened macOS AudioUnit output (latency={}us, prebuffer={}ms)",
-           output->OutputLatencyUs(), prebuffer_.TargetMs());
+  LOG_INFO("PeerAudioStream opened macOS AudioUnit output (channels={}, latency={}us, prebuffer={}ms)",
+           output->OutputChannels(), output->OutputLatencyUs(), prebuffer_.TargetMs());
   native_output_ = std::move(output);
   return true;
 }
@@ -91,7 +91,7 @@ bool PeerAudioStream::PushNative(const char* data, size_t size,
   constexpr int max_bytes = kMaxQueuedMs * kBytesPerMs;
   int incoming =
       static_cast<int>(std::min<size_t>(size, static_cast<size_t>(max_bytes)));
-  incoming -= incoming % static_cast<int>(sizeof(int16_t));
+  incoming -= incoming % kSampleFrameBytes;
   if (incoming <= 0) return true;
   data += size - static_cast<size_t>(incoming);
 
@@ -106,7 +106,7 @@ bool PeerAudioStream::PushNative(const char* data, size_t size,
   ring.SetMinStartSamples(prebuffer_.TargetSamples());
 
   int queued_bytes =
-      static_cast<int>(ring.QueuedSamples() * sizeof(int16_t));
+      static_cast<int>(ring.QueuedSamples() * static_cast<size_t>(kSampleFrameBytes));
   const bool priming = !ring.IsPrimed();
 
   const auto do_fast_cut = [&](int retain_ms, const char* reason) {
@@ -116,15 +116,16 @@ bool PeerAudioStream::PushNative(const char* data, size_t size,
       data += static_cast<size_t>(incoming - retain_bytes);
       incoming = retain_bytes;
     }
-    const size_t incoming_samples =
-        static_cast<size_t>(incoming) / sizeof(int16_t);
-    const size_t retain_samples =
+    const size_t incoming_frames =
+        static_cast<size_t>(incoming) / static_cast<size_t>(kSampleFrameBytes);
+    const size_t retain_frames =
         static_cast<size_t>(retain_ms * kSamplesPerMs);
     const size_t keep_existing =
-        retain_samples > incoming_samples ? (retain_samples - incoming_samples)
-                                          : 0;
+        retain_frames > incoming_frames ? (retain_frames - incoming_frames)
+                                        : 0;
     ring.RequestTrimToLatest(keep_existing);
-    queued_bytes = static_cast<int>(keep_existing * sizeof(int16_t));
+    queued_bytes =
+        static_cast<int>(keep_existing * static_cast<size_t>(kSampleFrameBytes));
     if (last_reset_log_ == std::chrono::steady_clock::time_point{} ||
         steady_now - last_reset_log_ >= std::chrono::seconds(2)) {
       last_reset_log_ = steady_now;
@@ -161,15 +162,15 @@ bool PeerAudioStream::PushNative(const char* data, size_t size,
       steady_now, sync_in, decision, underrun_delta);
   LogPlayoutLatency("audiounit", diag_snap);
 
-  const size_t incoming_samples =
-      static_cast<size_t>(incoming) / sizeof(int16_t);
-  if (ring.FreeSpaceForWrite() < incoming_samples) {
+  const size_t incoming_frames =
+      static_cast<size_t>(incoming) / static_cast<size_t>(kSampleFrameBytes);
+  if (ring.FreeSpaceForWrite() < incoming_frames) {
     // Physical ring is full despite backlog trimming (render callback stalled).
     return false;
   }
   const size_t written =
-      ring.Write(reinterpret_cast<const int16_t*>(data), incoming_samples);
-  if (written < incoming_samples) {
+      ring.Write(reinterpret_cast<const int16_t*>(data), incoming_frames);
+  if (written < incoming_frames) {
     return false;
   }
 
@@ -188,11 +189,14 @@ bool PeerAudioStream::PushNative(const char* data, size_t size,
 }
 #endif
 
-bool PeerAudioStream::Open(uint32_t device, int64_t output_device_latency_us) {
+bool PeerAudioStream::Open(uint32_t device, int64_t output_device_latency_us,
+                           int output_channels) {
   if (stream_) {
     SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
   }
+  const int resolved_channels = (output_channels == 1) ? 1 : kChannels;
+  output_channels_ = resolved_channels;
 #ifndef __OHOS__
   pending_bytes_ = 0;
   prebuffer_.Reset();
@@ -210,7 +214,7 @@ bool PeerAudioStream::Open(uint32_t device, int64_t output_device_latency_us) {
   SDL_AudioSpec spec{};
   spec.freq = kSampleRate;
   spec.format = SDL_AUDIO_S16;
-  spec.channels = 1;
+  spec.channels = resolved_channels;
   stream_ = SDL_CreateAudioStream(&spec, &spec);
   if (!stream_) return false;
 #ifndef __OHOS__
@@ -240,17 +244,20 @@ bool PeerAudioStream::PutStreamData(const char* data, int size) {
     return SDL_PutAudioStreamData(stream_, data, size);
   }
   fade_in_next_ = false;
-  constexpr int kFadeBytes =
-      static_cast<int>(kFadeInSamples * sizeof(int16_t));
-  const int fade_bytes =
-      std::min(size, kFadeBytes) & ~static_cast<int>(sizeof(int16_t) - 1);
+  const int sample_frame_bytes =
+      output_channels_ * static_cast<int>(sizeof(int16_t));
+  const int max_fade_bytes =
+      static_cast<int>(kFadeInSamples) * sample_frame_bytes;
+  const int capped = std::min(size, max_fade_bytes);
+  const int fade_bytes = capped - (capped % sample_frame_bytes);
   if (fade_bytes <= 0) {
     return SDL_PutAudioStreamData(stream_, data, size);
   }
-  std::array<int16_t, kFadeInSamples> ramp{};
+  std::array<int16_t, kFadeInSamples * kChannels> ramp{};
   std::memcpy(ramp.data(), data, static_cast<size_t>(fade_bytes));
   ApplyLinearFadeIn(ramp.data(),
-                    static_cast<size_t>(fade_bytes) / sizeof(int16_t));
+                    static_cast<size_t>(fade_bytes) / sizeof(int16_t),
+                    output_channels_);
   if (!SDL_PutAudioStreamData(stream_, ramp.data(), fade_bytes)) return false;
   if (size > fade_bytes) {
     return SDL_PutAudioStreamData(stream_, data + fade_bytes,
@@ -270,6 +277,8 @@ bool PeerAudioStream::SubmitPending() {
 }
 
 void PeerAudioStream::OnGet(int missing_bytes) {
+  const int sample_frame_bytes =
+      output_channels_ * static_cast<int>(sizeof(int16_t));
   if (priming_) {
     // The device keeps requesting audio even when an isolated short sound is
     // the last packet. Release it by deadline and drain the resampler's tail.
@@ -279,7 +288,7 @@ void PeerAudioStream::OnGet(int missing_bytes) {
         SubmitPending()) {
       SDL_FlushAudioStream(stream_);
     }
-  } else if (missing_bytes > static_cast<int>(sizeof(int16_t))) {
+  } else if (missing_bytes > sample_frame_bytes) {
     // The device actually requested unavailable PCM. An empty input queue
     // alone does not mean an underrun: SDL may already have fed the device.
     SDL_FlushAudioStream(stream_);
@@ -307,18 +316,41 @@ bool PeerAudioStream::Push(const char* data, size_t size,
   (void)local_now_us;
   (void)video_timing;
   // The OHAudio backend owns its 40 ms prebuffer and 200 ms playback queue.
-  constexpr size_t max_bytes = 200 * 48 * sizeof(int16_t);
-  const size_t length = std::min(size, max_bytes);
-  return SDL_PutAudioStreamData(stream_, data + (size - length),
-                                static_cast<int>(length));
+  constexpr size_t max_bytes = 200 * static_cast<size_t>(kBytesPerMs);
+  size_t length = std::min(size, max_bytes);
+  length -= length % static_cast<size_t>(kSampleFrameBytes);
+  if (length == 0) return true;
+  const char* src = data + (size - length);
+  if (output_channels_ == 1) {
+    const size_t frames = length / static_cast<size_t>(kSampleFrameBytes);
+    mono_downmix_scratch_.resize(frames);
+    DownmixStereoToMono(reinterpret_cast<const int16_t*>(src), frames,
+                        mono_downmix_scratch_.data());
+    return SDL_PutAudioStreamData(stream_, mono_downmix_scratch_.data(),
+                                  static_cast<int>(frames * sizeof(int16_t)));
+  }
+  return SDL_PutAudioStreamData(stream_, src, static_cast<int>(length));
 #else
   if (!stream_) return false;
   constexpr int max_bytes = kMaxQueuedMs * kBytesPerMs;
-  int incoming =
+  int incoming_stereo =
       static_cast<int>(std::min<size_t>(size, static_cast<size_t>(max_bytes)));
-  incoming -= incoming % static_cast<int>(sizeof(int16_t));
-  if (incoming <= 0) return true;
-  data += size - static_cast<size_t>(incoming);
+  incoming_stereo -= incoming_stereo % kSampleFrameBytes;
+  if (incoming_stereo <= 0) return true;
+  data += size - static_cast<size_t>(incoming_stereo);
+
+  const int scale_to_stereo = (output_channels_ == 1) ? kChannels : 1;
+  const char* stream_data = data;
+  int stream_incoming = incoming_stereo;
+  if (output_channels_ == 1) {
+    const size_t frames =
+        static_cast<size_t>(incoming_stereo) / static_cast<size_t>(kSampleFrameBytes);
+    mono_downmix_scratch_.resize(frames);
+    DownmixStereoToMono(reinterpret_cast<const int16_t*>(data), frames,
+                        mono_downmix_scratch_.data());
+    stream_data = reinterpret_cast<const char*>(mono_downmix_scratch_.data());
+    stream_incoming = static_cast<int>(frames * sizeof(int16_t));
+  }
 
   if (!SDL_LockAudioStream(stream_)) return false;
   const auto steady_now = std::chrono::steady_clock::now();
@@ -328,24 +360,28 @@ bool PeerAudioStream::Push(const char* data, size_t size,
   prebuffer_.ObservePacket(steady_now_us, underrun_detected);
   current_prebuffer_ms_ = prebuffer_.TargetMs();
   const size_t target_prebuffer_bytes =
-      std::min(static_cast<size_t>(prebuffer_.TargetBytes()), pending_.size());
+      std::min(static_cast<size_t>(prebuffer_.TargetBytes() / scale_to_stereo),
+               pending_.size());
 
-  int queued = SDL_GetAudioStreamQueued(stream_);
-  bool ok = queued >= 0;
+  int queued_stream = SDL_GetAudioStreamQueued(stream_);
+  bool ok = queued_stream >= 0;
   PlayoutLatencySnapshot diag_snap{};
 
   const auto reset_queue_with_fade = [&](int retain_ms, const char* reason) {
     const int dropped_ms =
-        (queued + static_cast<int>(pending_bytes_)) / kBytesPerMs;
+        ((queued_stream + static_cast<int>(pending_bytes_)) * scale_to_stereo) /
+        kBytesPerMs;
     ok = SDL_ClearAudioStream(stream_);
     pending_bytes_ = 0;
     priming_ = true;
     fade_in_next_ = true;
-    queued = 0;
-    const int retain = BacklogRetainBytes(incoming, retain_ms);
-    if (retain < incoming) {
-      data += static_cast<size_t>(incoming - retain);
-      incoming = retain;
+    queued_stream = 0;
+    const int retain_stereo = BacklogRetainBytes(incoming_stereo, retain_ms);
+    const int retain_stream = retain_stereo / scale_to_stereo;
+    if (retain_stream < stream_incoming) {
+      stream_data += static_cast<size_t>(stream_incoming - retain_stream);
+      stream_incoming = retain_stream;
+      incoming_stereo = retain_stereo;
     }
     if (last_reset_log_ == std::chrono::steady_clock::time_point{} ||
         steady_now - last_reset_log_ >= std::chrono::seconds(2)) {
@@ -353,12 +389,14 @@ bool PeerAudioStream::Push(const char* data, size_t size,
       (void)dropped_ms;
       (void)reason;
       LOG_WARN("PeerAudioStream {}: dropped={}ms retained={}ms limit={}ms prebuffer={}ms",
-               reason, dropped_ms, incoming / kBytesPerMs, kMaxQueuedMs,
+               reason, dropped_ms, incoming_stereo / kBytesPerMs, kMaxQueuedMs,
                current_prebuffer_ms_);
     }
   };
 
-  if (ok && ExceedsBacklogLimit(queued, pending_bytes_, incoming)) {
+  if (ok && ExceedsBacklogLimit(queued_stream * scale_to_stereo,
+                                pending_bytes_ * static_cast<size_t>(scale_to_stereo),
+                                incoming_stereo)) {
     reset_queue_with_fade(current_prebuffer_ms_, "backlog reset");
   }
 
@@ -369,8 +407,8 @@ bool PeerAudioStream::Push(const char* data, size_t size,
     sync_in.now_us = local_now_us;
     sync_in.audio_captured_us = audio_captured_us;
     sync_in.queued_us =
-        static_cast<int64_t>(queued + static_cast<int>(pending_bytes_)) * 1000 /
-        kBytesPerMs;
+        static_cast<int64_t>(queued_stream + static_cast<int>(pending_bytes_)) *
+        scale_to_stereo * 1000 / kBytesPerMs;
     sync_in.output_device_latency_us = sdl_output_latency_us_;
     if (video_timing) {
       sync_in.video = *video_timing;
@@ -390,14 +428,15 @@ bool PeerAudioStream::Push(const char* data, size_t size,
         SDL_SetAudioStreamFrequencyRatio(stream_, target_ratio);
       }
       if (priming_ &&
-          pending_bytes_ + static_cast<size_t>(incoming) <
+          pending_bytes_ + static_cast<size_t>(stream_incoming) <
               target_prebuffer_bytes) {
         if (!pending_bytes_) first_input_ = steady_now;
-        std::memcpy(pending_.data() + pending_bytes_, data,
-                    static_cast<size_t>(incoming));
-        pending_bytes_ += static_cast<size_t>(incoming);
+        std::memcpy(pending_.data() + pending_bytes_, stream_data,
+                    static_cast<size_t>(stream_incoming));
+        pending_bytes_ += static_cast<size_t>(stream_incoming);
       } else {
-        ok = (!priming_ || SubmitPending()) && PutStreamData(data, incoming);
+        ok = (!priming_ || SubmitPending()) &&
+             PutStreamData(stream_data, stream_incoming);
       }
     }
   }

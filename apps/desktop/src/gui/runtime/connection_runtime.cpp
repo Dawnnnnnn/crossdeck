@@ -525,6 +525,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
     controller_hosts_.erase(remote_id);
     controller_history_.erase(remote_id);
     codec_status_controllers_.erase(remote_id);
+    const bool had_interactive = privacy_sessions_.HasInteractiveControllers();
     privacy_sessions_.Disconnected(remote_id);
     for (const auto& [id, status] : connection_status_) {
       if (status != MiniRtcConnectionConnected) {
@@ -539,14 +540,12 @@ void GuiRuntime::HandleServerControllerDisconnected(
     windows_rdp_handoff_connected_->store(has_connected_controller,
                                           std::memory_order_relaxed);
 #endif
-    if (!has_connected_controller) {
-      ++display_resolution_epoch_;
+    const bool has_interactive = privacy_sessions_.HasInteractiveControllers();
+    if (!has_connected_controller || !has_interactive) {
+      if (!has_connected_controller || had_interactive) {
+        ++display_resolution_epoch_;
+      }
       // Serialize recovery with privacy admission on a concurrent reconnect.
-      privacy_.Disconnected();
-      if (managed_host_frontend_) privacy_.CaptureChanged(false);
-      ResetRemoteHostAudioOverride(/*refresh_capture=*/false);
-      reset_host_audio = true;
-    } else if (!privacy_sessions_.HasInteractiveControllers()) {
       privacy_.Disconnected();
       if (managed_host_frontend_) privacy_.CaptureChanged(false);
       ResetRemoteHostAudioOverride(/*refresh_capture=*/false);
@@ -621,9 +620,12 @@ bool GuiRuntime::PrivacyDisplaysOff() const {
 #ifdef _WIN32
   // The GUI owns the privacy guard even when the persistent host owns the connection.
   if (unattended_host_)
-    return local_gui_ready_ && GetWindowsPrivacyOutputState() == PrivacyOutputState::isolated;
+    return local_gui_ready_ &&
+           (GetWindowsPrivacyOutputState() == PrivacyOutputState::isolated ||
+            IsWindowsPrivacyHardwareDisplayOffActive());
   // Isolation can precede the first confirmed frame on a sleeping console.
   return privacy_.Snapshot().physical_displays_off ||
+         IsWindowsPrivacyHardwareDisplayOffActive() ||
          (privacy_.PreparingDisplayOff() &&
           GetWindowsPrivacyOutputState() == PrivacyOutputState::isolated);
 #elif defined(__APPLE__)
@@ -1221,6 +1223,7 @@ void GuiRuntime::WaitForSessionCleanup() {
 
 void GuiRuntime::ResetRemoteSessionResources(
     std::shared_ptr<RemoteSession> props) {
+  devices_.ClearVideoTiming(props->remote_id_);
   props->net_traffic_stats_.Reset();
   props->received_video_stats_.Reset();
   {
@@ -1444,6 +1447,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         MiniRtcAddAudioStreamWithContentType(
             props->peer_, props->audio_label_.c_str(),
             MiniRtcAudioContentTypeSystemAudio);
+        MiniRtcSetAudioOutputChannels(
+            props->peer_, props->audio_label_.c_str(), 2);
         MiniRtcAddAudioStream(props->peer_, kMicrophoneStream);
         MiniRtcAddDataStream(props->peer_, props->data_label_.c_str(), false);
         MiniRtcAddDataStream(props->peer_, props->mouse_label_.c_str(), true);

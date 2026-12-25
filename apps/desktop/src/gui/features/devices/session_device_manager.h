@@ -193,6 +193,7 @@ public:
   // stream so simultaneous playback mixes cleanly and muting clears only that
   // peer. Open the output on the first frame and close it after the last ends.
   void ClearAudio(const std::string& remote_id);
+  void ClearVideoTiming(const std::string& remote_id);
   void ObserveVideoTiming(const std::string& remote_id, int64_t captured_us,
                           int64_t present_us, int64_t observed_us = 0);
   void PushAudio(const std::string& remote_id, const char *data, size_t size,
@@ -309,6 +310,7 @@ private:
   bool audio_subsystem_owned_ = false;
   bool audio_output_holds_subsystem_ = false;
   uint32_t output_device_ = 0;
+  int output_audio_channels_ = PeerAudioStream::kChannels;
   int64_t sdl_output_latency_us_ = 10'000;
   std::unordered_map<std::string, PeerAudioStream> output_streams_;
   std::mutex av_sync_mutex_;

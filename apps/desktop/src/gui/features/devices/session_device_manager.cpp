@@ -1097,9 +1097,9 @@ int SessionDeviceManager::InitializeAudioOutput() {
   }
 
   SDL_AudioSpec desired_out{};
-  desired_out.freq = 48000;
+  desired_out.freq = PeerAudioStream::kSampleRate;
   desired_out.format = SDL_AUDIO_S16;
-  desired_out.channels = 1;
+  desired_out.channels = PeerAudioStream::kChannels;
 
 #if defined(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES) && !defined(__OHOS__)
   // Lower the SDL audio device period from the 1024-frame (21.3 ms) default
@@ -1119,8 +1119,17 @@ int SessionDeviceManager::InitializeAudioOutput() {
   }
 #endif
 
+  output_audio_channels_ = PeerAudioStream::kChannels;
   output_device_ = SDL_OpenAudioDevice(
       SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_out);
+  if (!output_device_) {
+    LOG_WARN("Failed to open 2ch stereo audio output ({}); retrying with 1ch mono fallback",
+             SDL_GetError());
+    desired_out.channels = 1;
+    output_audio_channels_ = 1;
+    output_device_ = SDL_OpenAudioDevice(
+        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_out);
+  }
   if (!output_device_) {
     // Capture and playback share SDL's audio subsystem. Retry playback on
     // its own schedule without invalidating an active recording stream.
@@ -1136,6 +1145,9 @@ int SessionDeviceManager::InitializeAudioOutput() {
   int obtained_frames = 0;
   sdl_output_latency_us_ = 10'000;
   if (SDL_GetAudioDeviceFormat(output_device_, &obtained_out, &obtained_frames)) {
+    if (obtained_out.channels == 1) {
+      output_audio_channels_ = 1;
+    }
     if (obtained_out.freq > 0 && obtained_frames > 0) {
       const double period_ms =
           static_cast<double>(obtained_frames) * 1000.0 / obtained_out.freq;
@@ -1149,9 +1161,9 @@ int SessionDeviceManager::InitializeAudioOutput() {
           static_cast<int64_t>(std::llround(period_ms * buffers * 1000.0)),
           4'000, 120'000);
     }
-    LOG_INFO("Audio output opened: freq={} channels={} sample_frames={} est_latency_us={}",
-             obtained_out.freq, obtained_out.channels, obtained_frames,
-             sdl_output_latency_us_);
+    LOG_INFO("Audio output opened: freq={} device_channels={} stream_channels={} sample_frames={} est_latency_us={}",
+             obtained_out.freq, obtained_out.channels, output_audio_channels_,
+             obtained_frames, sdl_output_latency_us_);
   }
 
   if (!SDL_ResumeAudioDevice(output_device_)) {
@@ -1176,7 +1188,14 @@ int SessionDeviceManager::DestroyAudioOutput() {
   return 0;
 }
 
+void SessionDeviceManager::ClearVideoTiming(const std::string& remote_id) {
+  if (remote_id.empty()) return;
+  std::lock_guard lock(av_sync_mutex_);
+  video_timings_.erase(remote_id);
+}
+
 void SessionDeviceManager::ClearAudio(const std::string& remote_id) {
+  ClearVideoTiming(remote_id);
   const auto found = output_streams_.find(remote_id);
   if (found == output_streams_.end()) return;
   output_streams_.erase(found);
@@ -1199,7 +1218,8 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
                                      const char *data, size_t size,
                                      int64_t audio_captured_us,
                                      int64_t local_now_us) {
-  if (!data || !size || size % sizeof(int16_t) || owner_.unattended_host_) return;
+  if (!data || !size || size % PeerAudioStream::kSampleFrameBytes ||
+      owner_.unattended_host_) return;
 
   PeerAudioStream::VideoTimingSnapshot video_timing{};
   const PeerAudioStream::VideoTimingSnapshot* video_timing_ptr = nullptr;
@@ -1219,7 +1239,8 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
       LOG_WARN("macOS AudioUnit init failed for {}; falling back to SDL3",
                remote_id);
       if (InitializeAudioOutput() != 0 ||
-          !it->second.Open(output_device_, sdl_output_latency_us_)) {
+          !it->second.Open(output_device_, sdl_output_latency_us_,
+                           output_audio_channels_)) {
         LOG_ERROR("Failed to open peer audio stream: {}", SDL_GetError());
         ClearAudio(remote_id);
         return;
@@ -1227,7 +1248,8 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
     }
 #else
     if (InitializeAudioOutput() != 0 ||
-        !it->second.Open(output_device_, sdl_output_latency_us_)) {
+        !it->second.Open(output_device_, sdl_output_latency_us_,
+                         output_audio_channels_)) {
       LOG_ERROR("Failed to open peer audio stream: {}", SDL_GetError());
       ClearAudio(remote_id);
       return;
@@ -1243,7 +1265,8 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
                remote_id);
       it->second.CloseNative();
       if (InitializeAudioOutput() == 0 &&
-          it->second.Open(output_device_, sdl_output_latency_us_) &&
+          it->second.Open(output_device_, sdl_output_latency_us_,
+                          output_audio_channels_) &&
           it->second.Push(data, size, audio_captured_us, local_now_us,
                           video_timing_ptr)) {
         return;

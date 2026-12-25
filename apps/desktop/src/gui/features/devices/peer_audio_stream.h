@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "features/devices/mac_audio_unit_output.h"
 
@@ -24,11 +25,14 @@ namespace crossdesk {
 // One bound stream per remote. Its address stays fixed for the SDL callback.
 class PeerAudioStream {
  public:
-  // Shared mono 48 kHz S16 playback latency parameters (exposed for unit tests).
+  // Shared stereo 48 kHz 2ch S16 playback latency parameters (exposed for unit tests).
   static constexpr int kSampleRate = 48000;
-  static constexpr int kBytesPerMs =
-      (kSampleRate / 1000) * static_cast<int>(sizeof(int16_t));
+  static constexpr int kChannels = 2;
   static constexpr int kSamplesPerMs = kSampleRate / 1000;
+  static constexpr int kSampleFrameBytes =
+      kChannels * static_cast<int>(sizeof(int16_t));
+  static constexpr int kBytesPerMs = kSamplesPerMs * kSampleFrameBytes;
+  static constexpr int kFrameBytes = 10 * kBytesPerMs;
 
   // Adaptive prebuffer tiers: clean LAN starts at 11 ms (matching 10 ms Opus
   // frame cadence plus 5.33 ms CoreAudio callback phase margin) and steps up
@@ -438,17 +442,33 @@ class PeerAudioStream {
                                           int retain_ms = kResetRetainMs) {
     const int retain_bytes = retain_ms * kBytesPerMs;
     if (incoming_bytes <= retain_bytes) return incoming_bytes;
-    return retain_bytes - (retain_bytes % static_cast<int>(sizeof(int16_t)));
+    return retain_bytes - (retain_bytes % kSampleFrameBytes);
   }
 
-  static void ApplyLinearFadeIn(int16_t* samples, size_t sample_count) {
-    const size_t ramp = std::min(sample_count, kFadeInSamples);
+  static void ApplyLinearFadeIn(int16_t* samples, size_t sample_count,
+                                int channels = kChannels) {
+    const size_t ch = channels <= 1 ? 1u : static_cast<size_t>(kChannels);
+    const size_t frames = sample_count / ch;
+    const size_t ramp = std::min(frames, kFadeInSamples);
     for (size_t i = 0; i < ramp; ++i) {
-      const int32_t scaled =
-          static_cast<int32_t>(samples[i]) * static_cast<int32_t>(i + 1) /
-          static_cast<int32_t>(kFadeInSamples);
-      samples[i] = static_cast<int16_t>(scaled);
+      for (size_t c = 0; c < ch; ++c) {
+        const size_t idx = i * ch + c;
+        const int32_t scaled =
+            static_cast<int32_t>(samples[idx]) * static_cast<int32_t>(i + 1) /
+            static_cast<int32_t>(kFadeInSamples);
+        samples[idx] = static_cast<int16_t>(scaled);
+      }
     }
+  }
+
+  static size_t DownmixStereoToMono(const int16_t* stereo, size_t frame_count,
+                                    int16_t* mono_out) noexcept {
+    for (size_t i = 0; i < frame_count; ++i) {
+      const int32_t sum = static_cast<int32_t>(stereo[i * 2]) +
+                          static_cast<int32_t>(stereo[i * 2 + 1]);
+      mono_out[i] = static_cast<int16_t>(sum / 2);
+    }
+    return frame_count;
   }
 
   PeerAudioStream() = default;
@@ -462,7 +482,8 @@ class PeerAudioStream {
   bool IsUsingNativeOutput() const noexcept { return native_output_ != nullptr; }
 #endif
 
-  bool Open(uint32_t device, int64_t output_device_latency_us = 10'000);
+  bool Open(uint32_t device, int64_t output_device_latency_us = 10'000,
+            int output_channels = kChannels);
   bool Push(const char* data, size_t size, int64_t audio_captured_us = 0,
             int64_t local_now_us = 0,
             const VideoTimingSnapshot* video_timing = nullptr);
@@ -613,6 +634,8 @@ class PeerAudioStream {
   bool PutStreamData(const char* data, int size);
   void OnGet(int missing_bytes);
 #endif
+  std::vector<int16_t> mono_downmix_scratch_;
+  int output_channels_ = kChannels;
 };
 
 }  // namespace crossdesk

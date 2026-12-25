@@ -420,8 +420,10 @@ int ConfigCenter::Load(LoadMode mode) {
     ini_->SetLongValue(section_, "port_forward_mode", clamped_port_forward_mode);
     persist_config_migration = true;
   }
-  keep_awake_ = ParseKeepAwakeMode(ini_->GetValue(section_, "keep_awake", "off"))
-                    .value_or(KeepAwakeMode::off);
+  keep_awake_ = ParseKeepAwakeMode(
+                    ini_->GetValue(section_, "keep_awake",
+                                   KeepAwakeName(KeepAwakeMode::ac)))
+                    .value_or(KeepAwakeMode::ac);
   roughtime_enabled_.store(ini_->GetBoolValue(section_, "enable_roughtime", false));
   trusted_devices_only_.store(
       ini_->GetValue(section_, "trusted_devices_only", nullptr) != nullptr &&
@@ -479,6 +481,9 @@ int ConfigCenter::Load(LoadMode mode) {
   portable_service_prompt_suppressed_ =
       ini_->GetBoolValue(section_, "portable_service_prompt_suppressed",
                         portable_service_prompt_suppressed_);
+  wayland_notice_suppressed_ =
+      ini_->GetBoolValue(section_, "wayland_notice_suppressed",
+                         wayland_notice_suppressed_);
   last_presented_release_ = ini_->GetValue(
       section_, "last_presented_release",
       ini_->GetValue(section_, "sponsorship_prompt_dismissed_version", ""));
@@ -501,20 +506,38 @@ int ConfigCenter::Load(LoadMode mode) {
   } else {
     update_mirror_.store(updater::UpdateMirror::Auto);
   }
+  const bool migrated_hud_style_default = ini_->GetBoolValue(
+      section_, "game_mode_hud_default_v2_migrated", false);
   const char* raw_hud_style = ini_->GetValue(section_, "game_mode_hud_style", nullptr);
   if (raw_hud_style != nullptr) {
     const auto parsed_style = ParseGameModeHudStyle(raw_hud_style);
-    const int resolved_style = parsed_style.value_or(kDefaultGameModeHudStyle);
-    game_mode_hud_style_.store(resolved_style);
+    int resolved_style = parsed_style.value_or(kDefaultGameModeHudStyle);
     if (!parsed_style) {
-      LOG_WARN("Invalid game_mode_hud_style configuration, falling back to translucent (1)");
+      LOG_WARN("Invalid game_mode_hud_style configuration, falling back to off (0)");
+    } else if (!migrated_hud_style_default &&
+               resolved_style == kGameModeHudStyleTranslucent) {
+      // Earlier builds defaulted game_mode_hud_style to 1 (translucent) and
+      // showed the HUD even in non-game fullscreen. Migrate the old default
+      // once to 0 (off) while preserving explicit future user choices.
+      resolved_style = kDefaultGameModeHudStyle;
+      ini_->SetLongValue(section_, "game_mode_hud_style", resolved_style);
+      ini_->SetBoolValue(section_, "game_mode_hud_default_v2_migrated", true);
+      persist_config_migration = true;
+    } else if (!migrated_hud_style_default) {
+      ini_->SetBoolValue(section_, "game_mode_hud_default_v2_migrated", true);
+      persist_config_migration = true;
     }
+    game_mode_hud_style_.store(resolved_style);
     if (std::to_string(resolved_style) != raw_hud_style) {
       ini_->SetLongValue(section_, "game_mode_hud_style", resolved_style);
       persist_config_migration = true;
     }
   } else {
     game_mode_hud_style_.store(kDefaultGameModeHudStyle);
+    if (!migrated_hud_style_default) {
+      ini_->SetBoolValue(section_, "game_mode_hud_default_v2_migrated", true);
+      persist_config_migration = true;
+    }
   }
   const char* raw_sharpness_mode =
       ini_->GetValue(section_, "render_sharpness_mode", nullptr);
@@ -767,6 +790,8 @@ int ConfigCenter::Save() {
                      GetGameMouseSensitivityPercent());
   ini_->SetBoolValue(section_, "portable_service_prompt_suppressed",
                     portable_service_prompt_suppressed_);
+  ini_->SetBoolValue(section_, "wayland_notice_suppressed",
+                    wayland_notice_suppressed_);
   ini_->SetValue(section_, "last_presented_release",
                 last_presented_release_.c_str());
   ini_->SetBoolValue(section_, "auto_download_updates", auto_download_updates_);
@@ -774,6 +799,7 @@ int ConfigCenter::Save() {
   const std::string update_mirror_key(updater::UpdateMirrorToKey(GetUpdateMirror()));
   ini_->SetValue(section_, "update_mirror", update_mirror_key.c_str());
   ini_->SetLongValue(section_, "game_mode_hud_style", GetGameModeHudStyle());
+  ini_->SetBoolValue(section_, "game_mode_hud_default_v2_migrated", true);
   ini_->SetLongValue(section_, "render_sharpness_mode", GetRenderSharpnessMode());
   ini_->SetLongValue(section_, "render_scale_mode", GetRenderScaleMode());
   ini_->SetBoolValue(section_, "game_mouse_always_lock",
@@ -1672,6 +1698,15 @@ int ConfigCenter::SetPortableServicePromptSuppressed(bool suppressed) {
   return 0;
 }
 
+int ConfigCenter::SetWaylandNoticeSuppressed(bool suppressed) {
+  if (wayland_notice_suppressed_ == suppressed) return 0;
+  if (StoreValues({{"wayland_notice_suppressed", suppressed ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  wayland_notice_suppressed_ = suppressed;
+  return 0;
+}
+
 int ConfigCenter::SetUpdatePreferences(bool download, bool install) {
   if (auto_download_updates_ == download && auto_install_updates_ == install) return 0;
   if (StoreValues({{"auto_download_updates", download ? "true" : "false"},
@@ -1697,8 +1732,12 @@ updater::UpdateMirror ConfigCenter::GetUpdateMirror() const {
 
 int ConfigCenter::SetGameModeHudStyle(int style) {
   const int normalized = NormalizeGameModeHudStyle(style);
-  if (normalized == GetGameModeHudStyle()) return 0;
-  if (StoreValues({{"game_mode_hud_style", std::to_string(normalized)}}) != 0) {
+  if (normalized == GetGameModeHudStyle() &&
+      ini_->GetBoolValue(section_, "game_mode_hud_default_v2_migrated", false)) {
+    return 0;
+  }
+  if (StoreValues({{"game_mode_hud_style", std::to_string(normalized)},
+                   {"game_mode_hud_default_v2_migrated", "true"}}) != 0) {
     return -1;
   }
   game_mode_hud_style_.store(normalized);
@@ -1919,6 +1958,10 @@ bool ConfigCenter::IsEnablePrivacyScreen() const {
 
 bool ConfigCenter::IsPortableServicePromptSuppressed() const {
   return portable_service_prompt_suppressed_;
+}
+
+bool ConfigCenter::IsWaylandNoticeSuppressed() const {
+  return wayland_notice_suppressed_;
 }
 
 std::string ConfigCenter::GetLastPresentedRelease() const {

@@ -2189,7 +2189,7 @@ export component StreamWindow inherits Window {
     in property <bool> gamepad-status-warning: false;
     callback save-gamepad-passthrough(bool);
     callback save-gamepad-rumble(bool);
-    in-out property <int> game-hud-style: 1;
+    in-out property <int> game-hud-style: 0;
     callback game-hud-style-changed(int);
     in property <bool> direct-scanout-active: false;
     in property <string> game-hud-mode-text;
@@ -5119,13 +5119,13 @@ export component StreamWindow inherits Window {
             // Fullscreen compact status HUD (purely visual, 100% click-through).
             if root.fullscreen-enabled && !root.extended-display-mode
                 && !root.modal-visible && root.has-frame
-                && root.game-hud-style > 0 && !root.direct-scanout-active
+                && (root.game-mode-enabled || root.game-hud-style > 0) && !root.direct-scanout-active
                 && !root.fullscreen-transitioning
                 && !(root.stats-visible && root.control-content-visible): GameModeHud {
                 x: parent.width - self.width - 16px;
                 y: 16px;
                 z: 9;
-                hud-style: root.game-hud-style;
+                hud-style: root.game-hud-style > 0 ? root.game-hud-style : 1;
                 mode-text: root.game-hud-mode-text;
                 mode-tone: root.game-hud-mode-tone;
                 video-latency: root.game-hud-video-latency;

@@ -13,14 +13,18 @@
 #include "network/https_request.h"
 #include "rd_log.h"
 #ifndef __OHOS__
+#include <openssl/evp.h>
+
 #include "updater/update_core.h"
 #include "updater/update_platform.h"
 #endif
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -188,7 +192,86 @@ bool ConfigureLinuxCaCerts(CURL* request) {
 }
 #endif
 
-UpdateCheckResult ParseManifest(const std::string& body) {
+#if !defined(__OHOS__) && defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE
+bool DecodeLowerHex(const std::string& value, std::vector<unsigned char>& out,
+                    std::size_t expected_bytes) {
+  if (value.size() != expected_bytes * 2) return false;
+  out.resize(expected_bytes);
+  auto hex_nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  for (std::size_t i = 0; i < expected_bytes; ++i) {
+    const int hi = hex_nibble(value[2 * i]);
+    const int lo = hex_nibble(value[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<unsigned char>((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool VerifyPortableSignedEnvelope(const std::string& envelope,
+                                  const std::string& public_key,
+                                  const std::string& platform,
+                                  const std::string& expected_version,
+                                  const std::string& expected_download_url) {
+  if (envelope.empty() || envelope.size() > 65536 || !WithinJsonDepth(envelope)) {
+    return false;
+  }
+  try {
+    const auto wrapper = nlohmann::json::parse(envelope);
+    if (!wrapper.is_object()) return false;
+    const auto payload = wrapper.at("payload").get<std::string>();
+    if (payload.empty() || payload.size() > 65536 || !WithinJsonDepth(payload)) {
+      return false;
+    }
+    std::vector<unsigned char> signature;
+    std::vector<unsigned char> key_bytes;
+    if (!DecodeLowerHex(wrapper.at("signature").get<std::string>(), signature, 64) ||
+        !DecodeLowerHex(public_key, key_bytes, 32)) {
+      return false;
+    }
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, key_bytes.data(),
+                                    key_bytes.size()),
+        EVP_PKEY_free);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(
+        EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!key || !ctx ||
+        EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1 ||
+        EVP_DigestVerify(ctx.get(), signature.data(), signature.size(),
+                         reinterpret_cast<const unsigned char*>(payload.data()),
+                         payload.size()) != 1) {
+      return false;
+    }
+    const auto value = nlohmann::json::parse(payload);
+    if (!value.is_object() || value.at("schema") != 1) return false;
+    const auto signed_platform = value.at("platform").get<std::string>();
+    const auto signed_version = value.at("version").get<std::string>();
+    const auto signed_filename = value.at("filename").get<std::string>();
+    const auto signed_url = value.at("url").get<std::string>();
+    const auto signed_sha256 = value.at("sha256").get<std::string>();
+    if (!value.at("size").is_number_unsigned()) return false;
+    const auto signed_size = value.at("size").get<std::uint64_t>();
+    std::vector<unsigned char> sha256_bytes;
+    if (signed_platform != platform || signed_version != expected_version ||
+        signed_url != expected_download_url || signed_size == 0 ||
+        signed_size > updater::kMaxPackageSize ||
+        signed_url != updater::ExpectedDownloadUrl(signed_version, signed_filename) ||
+        !DecodeLowerHex(signed_sha256, sha256_bytes, 32)) {
+      return false;
+    }
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+#endif
+
+UpdateCheckResult ParseManifest(const std::string& body,
+                                updater::UpdateMirror active_mirror) {
+  (void)active_mirror;
   try {
     if (!WithinJsonDepth(body)) {
       LOG_WARN("version.json exceeds maximum JSON nesting depth");
@@ -216,19 +299,38 @@ UpdateCheckResult ParseManifest(const std::string& body) {
 #endif
 #ifndef __OHOS__
       const auto platform = updater::PlatformKey(updater::ExecutablePath(),
-#if CROSSDESK_PORTABLE
+#if defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE
                                                  true
 #else
                                                  false
 #endif
       );
+      const std::string manifest_json = manifest.dump();
+      const std::string resolved_download_url =
+          updater::DownloadUrl(manifest_json, platform, info->version);
 #if !defined(__linux__)
-      info->download_url = updater::DownloadUrl(manifest.dump(), platform, info->version);
+      info->download_url = resolved_download_url;
 #endif
-#if !CROSSDESK_PORTABLE
-      if (updater::DownloadUrl(manifest.dump(), platform, info->version) !=
-          updater::kReleasesPageUrl)
-        info->update_envelope = updater::SignedDownload(manifest.dump(), platform);
+      if (resolved_download_url != updater::kReleasesPageUrl) {
+        info->update_envelope = updater::SignedDownload(manifest_json, platform);
+      }
+#if defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE
+      const std::string public_key = updater::PublicKey();
+      if (!public_key.empty()) {
+        if (resolved_download_url == updater::kReleasesPageUrl ||
+            !VerifyPortableSignedEnvelope(info->update_envelope, public_key,
+                                          platform, info->version,
+                                          resolved_download_url)) {
+          LOG_WARN("Portable update manifest failed Ed25519 signature verification "
+                   "(mirror={}, platform={})",
+                   updater::UpdateMirrorToKey(active_mirror), platform);
+          return UpdateCheckError::Failed;
+        }
+      } else if (active_mirror != updater::UpdateMirror::Direct) {
+        LOG_WARN("Rejecting unsigned portable manifest from mirror={} without embedded public key",
+                 updater::UpdateMirrorToKey(active_mirror));
+        return UpdateCheckError::Failed;
+      }
 #endif
 #endif
       LOG_INFO("Fetched version.json: latest_version={}, releaseDate={}, patch={}",
@@ -308,7 +410,7 @@ UpdateCheckOutcome CheckUpdateWithDetails(const HttpProxyRoute& proxy,
       curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
       const std::string active_host = ResolveActiveHost(c, candidate);
       if (code == CURLE_OK && status == 200 && AllowedEffectiveManifestUrl(c, candidate)) {
-        auto parsed = ParseManifest(transfer.body);
+        auto parsed = ParseManifest(transfer.body, candidate);
         if (std::holds_alternative<VersionInfo>(parsed)) {
           outcome.result = std::move(parsed);
           outcome.effective_mirror = candidate;

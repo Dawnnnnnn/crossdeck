@@ -1188,6 +1188,8 @@ export component MainWindow inherits Window {
     in property <bool> screen-recording-granted: true;
     in property <bool> accessibility-granted: true;
     in-out property <bool> wayland-notice-open: false;
+    in-out property <bool> wayland-notice-do-not-remind: true;
+    callback acknowledge-wayland-notice(bool);
     in property <bool> portable-service-settings-visible: false;
     in property <bool> portable-service-dialog-open: false;
     in property <bool> portable-service-suppressed-notice-open: false;
@@ -1752,6 +1754,7 @@ export component MainWindow inherits Window {
                 }
                 if root.wayland-notice-open {
                     if event.text == Key.Return || event.text == Key.Escape {
+                        root.acknowledge-wayland-notice(root.wayland-notice-do-not-remind);
                         root.wayland-notice-open = false;
                     }
                     return accept;
@@ -5463,7 +5466,26 @@ export component MainWindow inherits Window {
 
                 SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
                 HorizontalLayout {
-                    height: 34px; alignment: end;
+                    height: 34px; spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 8px; horizontal-stretch: 1; alignment: start;
+                        ToggleSwitch {
+                            y: (parent.height - self.height) / 2;
+                            checked <=> root.wayland-notice-do-not-remind;
+                            accessible-role: switch;
+                            accessible-label: UiStrings.do-not-remind;
+                            accessible-checked: root.wayland-notice-do-not-remind;
+                            accessible-action-default => {
+                                root.wayland-notice-do-not-remind = !root.wayland-notice-do-not-remind;
+                            }
+                        }
+                        Text {
+                            text: UiStrings.do-not-remind;
+                            color: UiTheme.secondary-text(#59677c);
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
                     PrimaryButton {
                         width: 104px; height: 34px;
                         border-radius: UiRadius.control;
@@ -5471,8 +5493,14 @@ export component MainWindow inherits Window {
                         text: UiStrings.wayland-notice-acknowledge;
                         accessible-role: button;
                         accessible-label: UiStrings.wayland-notice-acknowledge;
-                        accessible-action-default => { root.wayland-notice-open = false; }
-                        clicked => { root.wayland-notice-open = false; }
+                        accessible-action-default => {
+                            root.acknowledge-wayland-notice(root.wayland-notice-do-not-remind);
+                            root.wayland-notice-open = false;
+                        }
+                        clicked => {
+                            root.acknowledge-wayland-notice(root.wayland-notice-do-not-remind);
+                            root.wayland-notice-open = false;
+                        }
                     }
                 }
             }

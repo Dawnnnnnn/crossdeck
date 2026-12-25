@@ -14,10 +14,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 #ifdef __APPLE__
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
+#include <dispatch/dispatch.h>
+#if defined(__BLOCKS__)
+#include <Block.h>
+#endif
 #endif
 
 namespace crossdesk {
@@ -35,9 +40,10 @@ namespace crossdesk {
 class SpscAudioRingBuffer {
  public:
   static constexpr int kSampleRate = 48000;
-  static constexpr size_t kCapacity = 16384;  // Power of two (~341 ms @ 48 kHz).
+  static constexpr int kChannels = 2;
+  static constexpr size_t kCapacity = 16384;  // Power of two (~341 ms @ 48 kHz frames).
   static constexpr size_t kMask = kCapacity - 1;
-  static constexpr size_t kFadeInSamples = 96;  // 2 ms linear ramp @ 48 kHz.
+  static constexpr size_t kFadeInSamples = 96;  // 2 ms linear ramp @ 48 kHz frames.
   static constexpr float kMinRatio = 0.985f;
   static constexpr float kMaxRatio = 1.04f;
 
@@ -45,7 +51,7 @@ class SpscAudioRingBuffer {
 
   SpscAudioRingBuffer() = default;
 
-  void Reset(size_t min_start_samples = 288) noexcept {
+  void Reset(size_t min_start_samples = 528) noexcept {
     write_pos_.store(0, std::memory_order_relaxed);
     read_pos_.store(0, std::memory_order_relaxed);
     trim_to_pos_.store(0, std::memory_order_relaxed);
@@ -80,7 +86,7 @@ class SpscAudioRingBuffer {
     return playback_ratio_.load(std::memory_order_relaxed);
   }
 
-  // Logical queued sample count taking any pending producer trim into account.
+  // Logical queued stereo frame count taking any pending producer trim into account.
   size_t QueuedSamples() const noexcept {
     const uint64_t w = write_pos_.load(std::memory_order_relaxed);
     const uint64_t r = read_pos_.load(std::memory_order_acquire);
@@ -89,7 +95,7 @@ class SpscAudioRingBuffer {
     return static_cast<size_t>(w - effective_r);
   }
 
-  // Physical free slots relative to the consumer's committed read position.
+  // Physical free stereo frame slots relative to the consumer's committed read position.
   size_t FreeSpaceForWrite() const noexcept {
     const uint64_t w = write_pos_.load(std::memory_order_relaxed);
     const uint64_t r = read_pos_.load(std::memory_order_acquire);
@@ -97,8 +103,9 @@ class SpscAudioRingBuffer {
     return used >= kCapacity ? 0 : static_cast<size_t>(kCapacity - used);
   }
 
-  // Producer-side write. Returns the number of samples written (may be less
-  // than count if the consumer has stalled and the physical ring is full).
+  // Producer-side write of interleaved stereo S16 frames (2 int16_t per frame).
+  // Returns the number of stereo frames written (may be less than count if the
+  // consumer has stalled and the physical ring is full).
   size_t Write(const int16_t* samples, size_t count) noexcept {
     if (!samples || count == 0) return 0;
     const uint64_t w = write_pos_.load(std::memory_order_relaxed);
@@ -109,18 +116,19 @@ class SpscAudioRingBuffer {
     const size_t to_write = std::min(count, free_slots);
     const size_t start = static_cast<size_t>(w & kMask);
     const size_t first = std::min(to_write, kCapacity - start);
-    std::memcpy(buffer_.data() + start, samples, first * sizeof(int16_t));
+    std::memcpy(buffer_.data() + start * kChannels, samples,
+                first * kChannels * sizeof(int16_t));
     if (to_write > first) {
-      std::memcpy(buffer_.data(), samples + first,
-                  (to_write - first) * sizeof(int16_t));
+      std::memcpy(buffer_.data(), samples + first * kChannels,
+                  (to_write - first) * kChannels * sizeof(int16_t));
     }
     write_pos_.store(w + to_write, std::memory_order_release);
     return to_write;
   }
 
   // Requests the consumer to fast-forward its read cursor to retain at most
-  // retain_samples of the newest written audio and apply a 2 ms linear fade-in.
-  // Preserves strict SPSC ownership (the producer never mutates read_pos_).
+  // retain_samples stereo frames of the newest written audio and apply a 2 ms
+  // linear fade-in. Preserves strict SPSC ownership (the producer never mutates read_pos_).
   void RequestTrimToLatest(size_t retain_samples) noexcept {
     const uint64_t w = write_pos_.load(std::memory_order_relaxed);
     const uint64_t target = (w > retain_samples) ? (w - retain_samples) : 0;
@@ -145,11 +153,14 @@ class SpscAudioRingBuffer {
     return primed_snapshot_.load(std::memory_order_acquire);
   }
 
-  // Real-time audio callback entry point. Writes exactly frame_count samples
-  // into output (zero-filling any silence/underrun tail) and returns the number
-  // of active media samples rendered.
-  size_t Render(int16_t* output, size_t frame_count) noexcept {
+  // Real-time audio callback entry point. Writes exactly frame_count frames
+  // into output (interleaved 2ch stereo, or mono downmix when output_channels == 1),
+  // zero-filling any silence/underrun tail, and returns the number of active
+  // media frames rendered.
+  size_t Render(int16_t* output, size_t frame_count,
+                int output_channels = kChannels) noexcept {
     if (!output || frame_count == 0) return 0;
+    const size_t out_ch = (output_channels == 1) ? 1u : static_cast<size_t>(kChannels);
 
     const uint64_t w = write_pos_.load(std::memory_order_acquire);
     uint64_t r = read_pos_.load(std::memory_order_relaxed);
@@ -189,7 +200,7 @@ class SpscAudioRingBuffer {
           need_fade_on_resume_ = false;
         }
       } else {
-        std::memset(output, 0, frame_count * sizeof(int16_t));
+        std::memset(output, 0, frame_count * out_ch * sizeof(int16_t));
         if (trimmed) {
           read_pos_.store(r, std::memory_order_release);
         }
@@ -207,7 +218,8 @@ class SpscAudioRingBuffer {
     size_t rendered = 0;
     for (size_t i = 0; i < frame_count; ++i) {
       if (r >= w) {
-        std::memset(output + i, 0, (frame_count - i) * sizeof(int16_t));
+        std::memset(output + i * out_ch, 0,
+                    (frame_count - i) * out_ch * sizeof(int16_t));
         consumer_primed_ = false;
         primed_snapshot_.store(false, std::memory_order_release);
         frac_pos_ = 0.0;
@@ -217,20 +229,26 @@ class SpscAudioRingBuffer {
         break;
       }
 
-      int32_t sample = 0;
+      const size_t idx0 = static_cast<size_t>(r & kMask) * kChannels;
+      int32_t left = buffer_[idx0];
+      int32_t right = buffer_[idx0 + 1];
       if (unity) {
-        sample = buffer_[static_cast<size_t>(r & kMask)];
         ++r;
       } else {
-        const int32_t s0 = buffer_[static_cast<size_t>(r & kMask)];
-        sample = s0;
         if (r + 1 < w) {
-          const int32_t s1 = buffer_[static_cast<size_t>((r + 1) & kMask)];
-          const double interp =
-              static_cast<double>(s0) +
-              static_cast<double>(s1 - s0) * frac_pos_;
-          sample = std::clamp<int32_t>(
-              static_cast<int32_t>(std::lround(interp)), -32768, 32767);
+          const size_t idx1 = static_cast<size_t>((r + 1) & kMask) * kChannels;
+          const int32_t l1 = buffer_[idx1];
+          const int32_t r1 = buffer_[idx1 + 1];
+          const double interp_l =
+              static_cast<double>(left) +
+              static_cast<double>(l1 - left) * frac_pos_;
+          const double interp_r =
+              static_cast<double>(right) +
+              static_cast<double>(r1 - right) * frac_pos_;
+          left = std::clamp<int32_t>(
+              static_cast<int32_t>(std::lround(interp_l)), -32768, 32767);
+          right = std::clamp<int32_t>(
+              static_cast<int32_t>(std::lround(interp_r)), -32768, 32767);
         }
         frac_pos_ += ratio;
         const uint64_t step = static_cast<uint64_t>(frac_pos_);
@@ -244,13 +262,21 @@ class SpscAudioRingBuffer {
 
       if (fade_in_remaining_ > 0) {
         const size_t step_idx = kFadeInSamples - fade_in_remaining_ + 1;
-        sample = static_cast<int32_t>(
-            (static_cast<int64_t>(sample) * static_cast<int64_t>(step_idx)) /
+        left = static_cast<int32_t>(
+            (static_cast<int64_t>(left) * static_cast<int64_t>(step_idx)) /
+            static_cast<int64_t>(kFadeInSamples));
+        right = static_cast<int32_t>(
+            (static_cast<int64_t>(right) * static_cast<int64_t>(step_idx)) /
             static_cast<int64_t>(kFadeInSamples));
         --fade_in_remaining_;
       }
 
-      output[i] = static_cast<int16_t>(sample);
+      if (out_ch == 1) {
+        output[i] = static_cast<int16_t>((left + right) / 2);
+      } else {
+        output[i * 2] = static_cast<int16_t>(left);
+        output[i * 2 + 1] = static_cast<int16_t>(right);
+      }
       ++rendered;
     }
 
@@ -265,12 +291,12 @@ class SpscAudioRingBuffer {
     return samples < kMin ? kMin : (samples > kMax ? kMax : samples);
   }
 
-  std::array<int16_t, kCapacity> buffer_{};
+  std::array<int16_t, kCapacity * kChannels> buffer_{};
   std::atomic<uint64_t> write_pos_{0};
   std::atomic<uint64_t> read_pos_{0};
   std::atomic<uint64_t> trim_to_pos_{0};
   std::atomic<uint64_t> force_release_pos_{0};
-  std::atomic<size_t> min_start_samples_{288};
+  std::atomic<size_t> min_start_samples_{528};
   std::atomic<float> playback_ratio_{1.0f};
   std::atomic<uint64_t> underrun_events_{0};
   std::atomic<bool> primed_snapshot_{false};
@@ -300,10 +326,94 @@ class MacAudioUnitOutput {
   MacAudioUnitOutput(const MacAudioUnitOutput&) = delete;
   MacAudioUnitOutput& operator=(const MacAudioUnitOutput&) = delete;
 
-  bool Open(size_t min_start_samples = 288) {
+  bool Open(size_t min_start_samples = 528) {
+    // Prefer 48 kHz 2ch stereo; safely fall back to 1ch with stereo-to-mono
+    // downmix if the active output device only accepts mono.
+    if (OpenWithChannels(SpscAudioRingBuffer::kChannels, min_start_samples)) {
+      return true;
+    }
+    return OpenWithChannels(1, min_start_samples);
+  }
+
+  int OutputChannels() const noexcept {
+    return output_channels_.load(std::memory_order_acquire);
+  }
+
+  void Close() {
+    UnregisterDefaultDeviceListener();
+    if (audio_unit_) {
+      if (started_) {
+        AudioOutputUnitStop(audio_unit_);
+        started_ = false;
+      }
+      if (initialized_) {
+        AudioUnitUninitialize(audio_unit_);
+        initialized_ = false;
+      }
+      AudioComponentInstanceDispose(audio_unit_);
+      audio_unit_ = nullptr;
+    }
+    if (device_changed_) {
+      device_changed_->store(false, std::memory_order_relaxed);
+    }
+    last_observed_callbacks_ = 0;
+    last_callback_progress_us_ = 0;
+  }
+
+  bool IsOpen() const noexcept { return audio_unit_ != nullptr && started_; }
+
+  // Called on the producer thread before queuing new audio. Rebuilds the
+  // AudioUnit if the macOS default output device changed or the render thread
+  // stopped making progress. Returns false if recovery fails (caller should
+  // fall back to SDL3).
+  bool EnsureHealthy(int64_t steady_now_us, size_t min_start_samples) {
+    if (!IsOpen()) return false;
+
+    const uint64_t cb_count =
+        render_callbacks_.load(std::memory_order_relaxed);
+    if (last_callback_progress_us_ == 0 || cb_count != last_observed_callbacks_) {
+      last_observed_callbacks_ = cb_count;
+      last_callback_progress_us_ = steady_now_us;
+    }
+
+    const bool route_changed =
+        device_changed_ &&
+        device_changed_->exchange(false, std::memory_order_acq_rel);
+    const bool stalled =
+        (steady_now_us > last_callback_progress_us_) &&
+        (steady_now_us - last_callback_progress_us_ >= kStallTimeoutUs);
+
+    if (!route_changed && !stalled) {
+      return true;
+    }
+    return Open(min_start_samples);
+  }
+
+  SpscAudioRingBuffer& Ring() noexcept { return ring_; }
+  const SpscAudioRingBuffer& Ring() const noexcept { return ring_; }
+
+  int64_t OutputLatencyUs() const noexcept {
+    return device_latency_us_.load(std::memory_order_relaxed);
+  }
+
+  int64_t QueuedUs() const noexcept {
+    return static_cast<int64_t>(ring_.QueuedSamples()) * 1'000'000 / kSampleRate;
+  }
+
+ private:
+  static constexpr AudioObjectPropertyElement kMainElement =
+      static_cast<AudioObjectPropertyElement>(0);
+
+  bool OpenWithChannels(int channels, size_t min_start_samples) {
     Close();
     ring_.Reset(min_start_samples);
-    device_changed_.store(false, std::memory_order_relaxed);
+    if (!device_changed_) {
+      device_changed_ = std::make_shared<std::atomic<bool>>(false);
+    } else {
+      device_changed_->store(false, std::memory_order_relaxed);
+    }
+    output_channels_.store(channels == 1 ? 1 : SpscAudioRingBuffer::kChannels,
+                           std::memory_order_release);
     render_callbacks_.store(0, std::memory_order_relaxed);
     last_observed_callbacks_ = 0;
     last_callback_progress_us_ = 0;
@@ -324,16 +434,17 @@ class MacAudioUnitOutput {
       return false;
     }
 
+    const UInt32 ch = static_cast<UInt32>(output_channels_.load(std::memory_order_relaxed));
     AudioStreamBasicDescription asbd{};
     asbd.mSampleRate = static_cast<Float64>(kSampleRate);
     asbd.mFormatID = kAudioFormatLinearPCM;
     asbd.mFormatFlags =
         kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
     asbd.mFramesPerPacket = 1;
-    asbd.mChannelsPerFrame = 1;
+    asbd.mChannelsPerFrame = ch;
     asbd.mBitsPerChannel = 16;
-    asbd.mBytesPerFrame = sizeof(int16_t);
-    asbd.mBytesPerPacket = sizeof(int16_t);
+    asbd.mBytesPerFrame = ch * sizeof(int16_t);
+    asbd.mBytesPerPacket = ch * sizeof(int16_t);
 
     if (AudioUnitSetProperty(audio_unit_, kAudioUnitProperty_StreamFormat,
                              kAudioUnitScope_Input, 0, &asbd,
@@ -370,68 +481,6 @@ class MacAudioUnitOutput {
     started_ = true;
     return true;
   }
-
-  void Close() {
-    UnregisterDefaultDeviceListener();
-    if (audio_unit_) {
-      if (started_) {
-        AudioOutputUnitStop(audio_unit_);
-        started_ = false;
-      }
-      if (initialized_) {
-        AudioUnitUninitialize(audio_unit_);
-        initialized_ = false;
-      }
-      AudioComponentInstanceDispose(audio_unit_);
-      audio_unit_ = nullptr;
-    }
-    device_changed_.store(false, std::memory_order_relaxed);
-    last_observed_callbacks_ = 0;
-    last_callback_progress_us_ = 0;
-  }
-
-  bool IsOpen() const noexcept { return audio_unit_ != nullptr && started_; }
-
-  // Called on the producer thread before queuing new audio. Rebuilds the
-  // AudioUnit if the macOS default output device changed or the render thread
-  // stopped making progress. Returns false if recovery fails (caller should
-  // fall back to SDL3).
-  bool EnsureHealthy(int64_t steady_now_us, size_t min_start_samples) {
-    if (!IsOpen()) return false;
-
-    const uint64_t cb_count =
-        render_callbacks_.load(std::memory_order_relaxed);
-    if (last_callback_progress_us_ == 0 || cb_count != last_observed_callbacks_) {
-      last_observed_callbacks_ = cb_count;
-      last_callback_progress_us_ = steady_now_us;
-    }
-
-    const bool route_changed =
-        device_changed_.exchange(false, std::memory_order_acq_rel);
-    const bool stalled =
-        (steady_now_us > last_callback_progress_us_) &&
-        (steady_now_us - last_callback_progress_us_ >= kStallTimeoutUs);
-
-    if (!route_changed && !stalled) {
-      return true;
-    }
-    return Open(min_start_samples);
-  }
-
-  SpscAudioRingBuffer& Ring() noexcept { return ring_; }
-  const SpscAudioRingBuffer& Ring() const noexcept { return ring_; }
-
-  int64_t OutputLatencyUs() const noexcept {
-    return device_latency_us_.load(std::memory_order_relaxed);
-  }
-
-  int64_t QueuedUs() const noexcept {
-    return static_cast<int64_t>(ring_.QueuedSamples()) * 1'000'000 / kSampleRate;
-  }
-
- private:
-  static constexpr AudioObjectPropertyElement kMainElement =
-      static_cast<AudioObjectPropertyElement>(0);
 
   static AudioDeviceID QueryDefaultOutputDevice() {
     AudioDeviceID device_id = kAudioObjectUnknown;
@@ -549,36 +598,51 @@ class MacAudioUnitOutput {
   }
 
   void RegisterDefaultDeviceListener() {
+#if defined(__BLOCKS__)
     if (listener_registered_) return;
+    if (!device_changed_) {
+      device_changed_ = std::make_shared<std::atomic<bool>>(false);
+    }
     const AudioObjectPropertyAddress addr{
         kAudioHardwarePropertyDefaultOutputDevice,
         kAudioObjectPropertyScopeGlobal, kMainElement};
-    if (AudioObjectAddPropertyListener(
-            kAudioObjectSystemObject, &addr,
-            &MacAudioUnitOutput::DefaultDeviceListener, this) == noErr) {
+    auto changed_flag = device_changed_;
+    AudioObjectPropertyListenerBlock block = Block_copy(
+        ^(UInt32 /*inNumberAddresses*/,
+          const AudioObjectPropertyAddress* /*inAddresses*/) {
+          if (changed_flag) {
+            changed_flag->store(true, std::memory_order_release);
+          }
+        });
+    if (!block) return;
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    if (AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr,
+                                            queue, block) == noErr) {
+      device_listener_block_ = block;
+      listener_queue_ = queue;
       listener_registered_ = true;
+    } else {
+      Block_release(block);
     }
+#endif
   }
 
   void UnregisterDefaultDeviceListener() {
+#if defined(__BLOCKS__)
     if (!listener_registered_) return;
     const AudioObjectPropertyAddress addr{
         kAudioHardwarePropertyDefaultOutputDevice,
         kAudioObjectPropertyScopeGlobal, kMainElement};
-    AudioObjectRemovePropertyListener(
-        kAudioObjectSystemObject, &addr,
-        &MacAudioUnitOutput::DefaultDeviceListener, this);
-    listener_registered_ = false;
-  }
-
-  static OSStatus DefaultDeviceListener(
-      AudioObjectID /*inObjectID*/, UInt32 /*inNumberAddresses*/,
-      const AudioObjectPropertyAddress* /*inAddresses*/, void* inClientData) {
-    auto* self = static_cast<MacAudioUnitOutput*>(inClientData);
-    if (self) {
-      self->device_changed_.store(true, std::memory_order_release);
+    if (device_listener_block_) {
+      AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addr,
+                                             listener_queue_,
+                                             device_listener_block_);
+      Block_release(device_listener_block_);
+      device_listener_block_ = nullptr;
     }
-    return noErr;
+    listener_queue_ = nullptr;
+    listener_registered_ = false;
+#endif
   }
 
   static OSStatus RenderCallback(void* inRefCon,
@@ -593,9 +657,13 @@ class MacAudioUnitOutput {
     }
     self->render_callbacks_.fetch_add(1, std::memory_order_relaxed);
 
+    const int channels =
+        self->output_channels_.load(std::memory_order_acquire);
     AudioBuffer& primary = ioData->mBuffers[0];
     const size_t required_bytes =
-        static_cast<size_t>(inNumberFrames) * sizeof(int16_t);
+        static_cast<size_t>(inNumberFrames) *
+        static_cast<size_t>(channels == 1 ? 1 : SpscAudioRingBuffer::kChannels) *
+        sizeof(int16_t);
     if (!primary.mData || primary.mDataByteSize < required_bytes) {
       for (UInt32 i = 0; i < ioData->mNumberBuffers; ++i) {
         if (ioData->mBuffers[i].mData && ioData->mBuffers[i].mDataByteSize > 0) {
@@ -610,8 +678,8 @@ class MacAudioUnitOutput {
     }
 
     auto* out = static_cast<int16_t*>(primary.mData);
-    const size_t rendered =
-        self->ring_.Render(out, static_cast<size_t>(inNumberFrames));
+    const size_t rendered = self->ring_.Render(
+        out, static_cast<size_t>(inNumberFrames), channels);
     for (UInt32 i = 1; i < ioData->mNumberBuffers; ++i) {
       if (ioData->mBuffers[i].mData && ioData->mBuffers[i].mDataByteSize > 0) {
         std::memset(ioData->mBuffers[i].mData, 0,
@@ -629,7 +697,13 @@ class MacAudioUnitOutput {
   bool initialized_ = false;
   bool started_ = false;
   bool listener_registered_ = false;
-  std::atomic<bool> device_changed_{false};
+#if defined(__BLOCKS__)
+  AudioObjectPropertyListenerBlock device_listener_block_ = nullptr;
+  dispatch_queue_t listener_queue_ = nullptr;
+#endif
+  std::shared_ptr<std::atomic<bool>> device_changed_ =
+      std::make_shared<std::atomic<bool>>(false);
+  std::atomic<int> output_channels_{SpscAudioRingBuffer::kChannels};
   std::atomic<uint64_t> render_callbacks_{0};
   std::atomic<int64_t> device_latency_us_{kDefaultLatencyUs};
   uint64_t last_observed_callbacks_ = 0;

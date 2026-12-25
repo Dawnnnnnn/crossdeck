@@ -26,6 +26,7 @@ void GuiRuntime::RegisterStreams(MiniRtcPeerPtr* peer, size_t displays) {
   }
   MiniRtcAddAudioStreamWithContentType(peer, audio_label_.c_str(),
                                        MiniRtcAudioContentTypeSystemAudio);
+  MiniRtcSetAudioOutputChannels(peer, audio_label_.c_str(), 2);
   MiniRtcAddDataStream(peer, data_label_.c_str(), false);
   for (const auto& label :
        {mouse_label_, std::string(kCursorImageStream), keyboard_label_, control_data_label_, file_label_,

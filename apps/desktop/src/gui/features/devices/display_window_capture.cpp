@@ -82,6 +82,7 @@ std::vector<std::string> SessionDeviceManager::DisplayViewers(
   std::shared_lock lock(owner_.connection_status_mutex_);
   for (const auto& [id, sub] : owner_.controller_displays_) {
     if (owner_.extended_display_.SuppressesDesktopVideo(id)) continue;
+    if (owner_.remote_app_.SuppressesDesktopVideo(id)) continue;
     if (!sub.Wants(slot)) continue;
     // The primary backend handles cursor presentation itself. Independent
     // captures have distinct versions with and without an embedded cursor.
@@ -127,6 +128,7 @@ void SessionDeviceManager::UpdateDisplayCaptures() {
     for (const auto& [id, sub] : owner_.controller_displays_) {
       if (owner_.UsesHostMirror(id)) continue;
       if (owner_.extended_display_.SuppressesDesktopVideo(id)) continue;
+      if (owner_.remote_app_.SuppressesDesktopVideo(id)) continue;
       if (sub.Wants(primary)) primary_needed = true;
       if (sub.main_slot != primary)
         requested[{sub.main_slot, sub.separate_main_cursor, *revision}] = true;
@@ -269,6 +271,7 @@ bool SessionDeviceManager::StartDisplayWindowCapture(
     for (const auto& id : DisplayViewers(key.slot, key.separate_cursor)) {
       if (owner_.UsesHostMirror(id)) continue;
       if (owner_.extended_display_.SuppressesDesktopVideo(id)) continue;
+      if (owner_.remote_app_.SuppressesDesktopVideo(id)) continue;
       if (!owner_.DisplayResolutionsReadyForCapture(id) ||
           !owner_.preview_subscriptions_.ShouldSend(id, std::chrono::steady_clock::now(), wire_stream))
         continue;

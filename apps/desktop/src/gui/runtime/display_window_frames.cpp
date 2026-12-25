@@ -30,15 +30,30 @@ void DisplayWindowFrame::Update(const MiniRtcVideoFrame& frame) {
   const auto* data = reinterpret_cast<const uint8_t*>(frame.data);
   if (!native && (!data || frame.size < bytes)) return;
 
+  VideoRenderer::VideoColorSpace cpu_color{};
+  if (native) {
+    const MiniRtcVideoColorSpace cs =
+        MiniRtcNativeVideoFrameGetColorSpace(native);
+    const bool is_sdr = (cs.transfer == MiniRtcColorTransferSdr);
+    cpu_color.full_range = is_sdr && cs.range == MiniRtcColorRangeFull;
+    cpu_color.bt709 = is_sdr && cs.matrix == MiniRtcColorMatrixBt709;
+  }
+  const VideoRenderer::VideoColorSpace native_color =
+      native ? VideoRenderer::ColorSpaceFromMiniRtc(native) : cpu_color;
+
   {
     std::lock_guard lock(mutex);
     if (now < updated) return;
     auto result = VideoRenderer::SubmitResult::failed;
+    bool used_cpu_fallback = !native;
     if (renderer->IsActive()) {
-      result = native ? renderer->SubmitNativeFrame(stream, *native)
-                      : renderer->SubmitNv12(stream, data, bytes, w, h);
+      result = native
+                   ? renderer->SubmitNativeFrame(stream, *native)
+                   : renderer->SubmitNv12WithColor(stream, data, bytes, w, h,
+                                                   cpu_color);
     }
     if (result == VideoRenderer::SubmitResult::failed) {
+      used_cpu_fallback = true;
       // Keep a packed frame for software presentation and for seeding a
       // native surface that is still being attached. The UI may own a snapshot.
       if (scratch_.use_count() != 1)
@@ -52,7 +67,8 @@ void DisplayWindowFrame::Update(const MiniRtcVideoFrame& frame) {
         std::memcpy(scratch_->data(), data, bytes);
       }
       if (renderer->IsActive())
-        result = renderer->SubmitNv12(stream, scratch_->data(), bytes, w, h);
+        result = renderer->SubmitNv12WithColor(stream, scratch_->data(), bytes,
+                                               w, h, cpu_color);
     }
     if (result == VideoRenderer::SubmitResult::dropped ||
         result == VideoRenderer::SubmitResult::not_selected) return;
@@ -60,6 +76,7 @@ void DisplayWindowFrame::Update(const MiniRtcVideoFrame& frame) {
     else latest.nv12.swap(scratch_);
     latest.width = w;
     latest.height = h;
+    latest.color = used_cpu_fallback ? cpu_color : native_color;
     ++latest.sequence;
     updated = now;
   }

@@ -782,7 +782,14 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
 #else
   auto snapshot = Clipboard::GetFiles();
 #endif
-  if (!snapshot) return;
+  // std::nullopt denotes a transient clipboard lock/read failure; retry soon
+  // without advancing sampled_change_. An engaged empty vector means no valid
+  // shareable local files (e.g. non-file:// URI or >128 files), so proceed to
+  // revoke stale offers, fall back to image/text, and advance sampled_change_.
+  if (!snapshot) {
+    if (update != LocalUpdate::Poll) next_poll_ = now + std::chrono::milliseconds(16);
+    return;
+  }
   auto files = std::move(*snapshot);
   ClipboardImage image;
   // Do not materialize a pre-session image.
@@ -863,15 +870,23 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
     next_poll_ = {};
     return;
   }
-  const bool new_copy = change ? change != sampled_change_ : update == LocalUpdate::ExternalChange;
+  const auto effective_change =
+#ifndef __OHOS__
+      file_sequence ? file_sequence : change;
+#else
+      change;
+#endif
+  const bool new_copy = effective_change ? effective_change != sampled_change_
+                                         : update == LocalUpdate::ExternalChange;
   auto paused = std::exchange(paused_text_, {});
   const bool copied_while_paused = baseline &&
-      ((change && paused.change && *paused.change != change) || paused.external_copy ||
+      ((effective_change && paused.change && *paused.change != effective_change) ||
+       paused.external_copy ||
        (poll_contents && paused.had_sample && text != last_text_));
   const auto excluded = std::exchange(excluded_text_changes_, {});
   if (text.empty()) {
     oversized_text_bytes_ = 0;
-    sampled_change_ = change;
+    sampled_change_ = effective_change;
     // A new image or other non-text format supersedes queued file offers too.
     if (!baseline && (new_copy || !last_text_.empty())) ++clipboard_revision_;
     last_text_.clear();
@@ -880,7 +895,7 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
   }
 
   const size_t bytes = text.size();
-  sampled_change_ = change;
+  sampled_change_ = effective_change;
   if (bytes > ClipboardTextChannels::kMaxTextBytes) {
     if (!baseline && (new_copy || bytes != oversized_text_bytes_)) {
       ++clipboard_revision_;

@@ -13,6 +13,7 @@
 #include <tinyfiledialogs.h>
 
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -2502,6 +2503,7 @@ struct GuiApplication::SlintUi {
 #if _WIN32
   SessionEndObserver session_end;
   WindowsStreamFullscreen wall_fullscreen;
+  std::bitset<256> local_ime_suppressed_window_keys;
 #endif
   gallery::Workspace gallery;
   std::filesystem::path gallery_path;
@@ -3464,8 +3466,10 @@ void GuiApplication::InitializeUi() {
   ui_->ConfigureLinuxTitlebar(ui_->main, use_x11_custom_titlebar_);
   ui_->main->set_x11_resize_supported(use_x11_custom_titlebar_ &&
                                       ui_->x11_window_resize);
-  // Set this only at startup so dismissing the notice lasts until exit.
-  ui_->main->set_wayland_notice_open(is_wayland_session);
+  // Show the Wayland notice at startup unless the user has suppressed it.
+  ui_->main->set_wayland_notice_do_not_remind(true);
+  ui_->main->set_wayland_notice_open(
+      is_wayland_session && !config_center_->IsWaylandNoticeSuppressed());
 #endif
   ui_->main->set_release_note_blocks(ui_->release_note_blocks_model);
   RegisterFontAwesome(ui_->main->window());
@@ -4766,12 +4770,12 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_open_manual_download([this] {
     const auto& latest = update_checker_->latest();
     const std::string raw_url =
-        (latest && !latest->download_url.empty())
+        (latest && !latest->download_url.empty() &&
+         updater::IsCanonicalGitHubDownloadUrl(latest->download_url))
             ? latest->download_url
             : std::string(kUpdateReleasesPageUrl);
     OpenUrl(updater::RewriteManualDownloadUrl(
-        raw_url, config_center_->GetUpdateMirror(),
-        update_checker_->last_effective_mirror()));
+        raw_url, updater::UpdateMirror::Direct, std::nullopt));
   });
   main->on_open_download([this, main] {
 #if CROSSDESK_HAS_UPDATER
@@ -5066,6 +5070,15 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #if _WIN32
     if (!IsPortableBuild()) return;
     show_portable_service_prompt_suppressed_window_ = false;
+#endif
+  });
+  main->on_acknowledge_wayland_notice([this](bool suppress) {
+#if defined(__linux__) && !defined(__OHOS__)
+    if (suppress) {
+      config_center_->SetWaylandNoticeSuppressed(true);
+    }
+#else
+    (void)suppress;
 #endif
   });
 }
@@ -6097,8 +6110,9 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     const bool keep_game_hud =
         view.window->get_fullscreen_enabled() &&
         !view.window->get_extended_display_mode() &&
-        ConfigCenter::NormalizeGameModeHudStyle(view.window->get_game_hud_style()) !=
-            ConfigCenter::kGameModeHudStyleOff;
+        (view.window->get_game_mode_enabled() ||
+         ConfigCenter::NormalizeGameModeHudStyle(view.window->get_game_hud_style()) !=
+             ConfigCenter::kGameModeHudStyleOff);
     if (!view.session->net_traffic_stats_button_pressed_ && !keep_game_hud) {
       view.presenter.UpdateDirectScanoutStatsOverlay({});
     }
@@ -8533,7 +8547,13 @@ void GuiApplication::SyncPlatformDialogs() {
 #endif
 #if _WIN32
   if (IsPortableBuild()) {
+    const bool first_auto_check = !portable_service_prompt_checked_;
     CheckPortableWindowsService();
+    if (first_auto_check && !portable_service_needs_repair_) {
+      // Do not block first startup of portable builds with a modal service
+      // install prompt; users can install on demand from Settings.
+      show_portable_service_install_window_ = false;
+    }
     const PortableServiceInstallState state =
         portable_service_install_state_.load(std::memory_order_acquire);
     if (state == PortableServiceInstallState::succeeded) {
@@ -8597,8 +8617,7 @@ void GuiApplication::SyncPlatformDialogs() {
   const bool permissions_missing = !mac_screen_recording_permission_granted_ ||
                                    !mac_accessibility_permission_granted_;
   show_request_permission_window_ = !mac_permission_dialog_dismissed_ &&
-      (mac_permission_dialog_requested_ || permissions_missing ||
-       mac_microphone_state_ != MacMicrophoneState::ready);
+      (mac_permission_dialog_requested_ || permissions_missing);
   ui_->main->set_microphone_installer_available(mac_microphone_installer_available_);
   ui_->main->set_microphone_installed(mac_microphone_state_ != MacMicrophoneState::missing);
   ui_->main->set_microphone_restart_required(mac_microphone_state_ == MacMicrophoneState::restart_required);
@@ -11472,6 +11491,9 @@ void GuiApplication::SyncLocalImeState() {
     local_ime_hwnd_enabled_ = false;
     local_ime_remote_id_.clear();
   }
+  if (!effective && ui_) {
+    ui_->local_ime_suppressed_window_keys.reset();
+  }
 
   if (effective && target_hwnd != nullptr) {
     if (local_ime_hwnd_ != static_cast<void*>(target_hwnd) ||
@@ -11712,7 +11734,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     }
 
     const bool can_control_update =
-        connected && ru_supported && !props->view_only_.load();
+        connected && ru_supported && !props->view_only_.load() &&
+        !props->used_temporary_password_;
     stream->set_remote_update_banner_can_upgrade(can_control_update);
     stream->set_remote_update_action_visible(can_control_update);
 
@@ -12615,7 +12638,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   const bool game_hud_enabled =
       connected && stream->get_fullscreen_enabled() &&
       !extended_display_only &&
-      game_hud_style != ConfigCenter::kGameModeHudStyleOff &&
+      (stream->get_game_mode_enabled() ||
+       game_hud_style != ConfigCenter::kGameModeHudStyleOff) &&
       !stream->get_fullscreen_transitioning();
   const bool show_stats_panel =
       props->net_traffic_stats_button_pressed_ && connected;
@@ -15701,6 +15725,7 @@ void GuiApplication::SendRemoteUpdateCommand(StreamView& view,
                                              RemoteUpdateAction command_action) {
   const auto& props = view.session;
   if (!props || !props->peer_ || props->closing_ || props->view_only_.load() ||
+      props->used_temporary_password_ ||
       props->connection_status_.load() != MiniRtcConnectionConnected) {
     return;
   }
@@ -17781,8 +17806,9 @@ void GuiApplication::EndGameMouse(StreamView& view) {
   const bool keep_fullscreen_hud =
       view.window->get_fullscreen_enabled() &&
       !view.window->get_extended_display_mode() &&
-      ConfigCenter::NormalizeGameModeHudStyle(view.window->get_game_hud_style()) !=
-          ConfigCenter::kGameModeHudStyleOff;
+      (view.window->get_game_mode_enabled() ||
+       ConfigCenter::NormalizeGameModeHudStyle(view.window->get_game_hud_style()) !=
+           ConfigCenter::kGameModeHudStyleOff);
   if (!view.session->net_traffic_stats_button_pressed_ && !keep_fullscreen_hud) {
     view.presenter.UpdateDirectScanoutStatsOverlay({});
   }
@@ -18318,6 +18344,51 @@ void GuiApplication::SendKeyInput(const std::string& text, bool pressed,
   if (IsMacCrossDeskKeyboardEvent()) return;
 #endif
   const int virtual_key = SlintKeyToWindowsVk(text);
+#ifdef _WIN32
+  if (ui_) {
+    const bool local_ime_active = devices_.IsLocalImeEnabled();
+    const bool local_ime_composing = devices_.IsLocalImeComposing();
+    const bool vk_valid = virtual_key > 0 && virtual_key < 256;
+    if (vk_valid &&
+        ui_->local_ime_suppressed_window_keys.test(
+            static_cast<size_t>(virtual_key))) {
+      if (!pressed) {
+        ui_->local_ime_suppressed_window_keys.reset(
+            static_cast<size_t>(virtual_key));
+      }
+      return;
+    }
+    if (local_ime_active && pressed &&
+        (!vk_valid || !keyboard_.HasWindowPress(virtual_key))) {
+      const bool alt_gr =
+          (keyboard_.HasWindowPress(VK_RMENU) || GetKeyState(VK_RMENU) < 0) &&
+          !keyboard_.HasWindowPress(VK_LMENU) && GetKeyState(VK_LMENU) >= 0 &&
+          !keyboard_.HasWindowPress(VK_RCONTROL) &&
+          GetKeyState(VK_RCONTROL) >= 0;
+      const bool ctrl_held =
+          control || (GetKeyState(VK_CONTROL) < 0 && !alt_gr);
+      const bool alt_held = alt || (GetKeyState(VK_MENU) < 0 && !alt_gr);
+      const bool win_held =
+          meta || GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0;
+      if (ShouldPassKeyToLocalIme(local_ime_active, local_ime_composing,
+                                  static_cast<uint32_t>(virtual_key),
+                                  ctrl_held, alt_held, win_held, alt_gr)) {
+        if (vk_valid) {
+          ui_->local_ime_suppressed_window_keys.set(
+              static_cast<size_t>(virtual_key));
+        }
+        return;
+      }
+      if (virtual_key == 0 && !ctrl_held && !alt_held && !win_held) {
+        const auto cp = DecodeFirstUtf8CodePoint(text);
+        if (cp >= 0x20 && !(cp >= 0x7f && cp <= 0x9f) &&
+            !(cp >= 0xF700 && cp <= 0xF8FF)) {
+          return;
+        }
+      }
+    }
+  }
+#endif
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   const auto character = DecodeFirstUtf8CodePoint(text);
   MappedTypingKeys mapped_keys;
@@ -18646,6 +18717,9 @@ void GuiApplication::ReleasePressedInput(bool preserve_local_ui) {
   ui_->pending_move.reset();
   ui_->pointer_timer.stop();
   ui_->next_pointer_send = {};
+#if _WIN32
+  ui_->local_ime_suppressed_window_keys.reset();
+#endif
   {
     std::shared_lock lock(remote_sessions_mutex_);
     for (const auto& [_, session] : remote_sessions_) session->scroll_ = {};

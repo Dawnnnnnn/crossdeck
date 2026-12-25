@@ -357,23 +357,19 @@ inline std::string RewriteDownloadUrl(std::string_view canonical_url,
   return rewritten;
 }
 
-// Rewrites a browser/manual download URL according to the configured mirror and
-// (for Auto mode) the last successful concrete mirror. Non-asset URLs such as
-// the GitHub releases page are returned unchanged.
+// Manual browser downloads bypass in-app Ed25519 + SHA-256 verification and
+// must never be rewritten through untrusted third-party proxy mirrors. Always
+// keep the canonical official GitHub URL (third-party proxies are restricted
+// strictly to the built-in verified downloader).
 inline std::string RewriteManualDownloadUrl(
     std::string_view url, UpdateMirror configured_mirror,
     std::optional<UpdateMirror> effective_mirror = std::nullopt) {
+  (void)configured_mirror;
+  (void)effective_mirror;
   if (!IsCanonicalGitHubDownloadUrl(url)) {
     return std::string(url);
   }
-  const auto normalized = NormalizeUpdateMirror(configured_mirror);
-  UpdateMirror chosen = UpdateMirror::Direct;
-  if (IsConcreteUpdateMirror(normalized)) {
-    chosen = normalized;
-  } else if (effective_mirror && IsConcreteUpdateMirror(*effective_mirror)) {
-    chosen = *effective_mirror;
-  }
-  return RewriteDownloadUrl(url, chosen);
+  return RewriteDownloadUrl(url, UpdateMirror::Direct);
 }
 
 // Manual selection strictly returns a single concrete mirror with no silent

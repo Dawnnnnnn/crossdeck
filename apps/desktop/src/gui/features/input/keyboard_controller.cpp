@@ -897,21 +897,51 @@ InputOutcome KeyboardController::ApplyRemoteTextLocked(const std::string& remote
 #if defined(__linux__) && !defined(__OHOS__)
   const bool wayland = IsWaylandSession();
   if (wayland && LinuxUnicodeHexInputEnabled()) {
-    // The shortcut must not run with a key held by any remote peer.
+    // The shortcut must not run with a key held by another remote peer or with
+    // a non-modifier key held by this peer. If this peer only holds modifiers
+    // (e.g. Shift / AltGr during text commit), temporarily release and restore.
     if (!pending_key_releases_.Empty()) return InputOutcome::failed;
-    for (const auto& peer : remote_states_) {
-      if (!peer.second.pressed_keys.empty()) return InputOutcome::failed;
+    for (const auto& [peer_id, peer_state] : remote_states_) {
+      if (peer_id != remote_id) {
+        if (!peer_state.pressed_keys.empty()) return InputOutcome::failed;
+        continue;
+      }
+      for (const auto& [_, key] : peer_state.pressed_keys) {
+        if (!IsKeyboardModifier(key.key_code)) return InputOutcome::failed;
+      }
     }
-    TextInputContext context;
-    context.can_continue = [&] {
-      return owner_.remote_input_.CanContinueInput(remote_id) &&
-             owner_.IsAuthorizedController(remote_id);
-    };
-    context.defer_release = [&](int vk, std::function<bool()> retry) {
-      pending_key_releases_.Queue(remote_id, KeyboardKey{vk}, std::move(retry));
-    };
-    return owner_.devices_.SendTextCommand(text, context)
-               ? InputOutcome::applied : InputOutcome::failed;
+    auto& state = remote_states_[remote_id];
+    state.last_seen_tick = static_cast<uint32_t>(SDL_GetTicks());
+    std::vector<KeyboardKey> released;
+    bool ready = true;
+    for (const auto& [_, key] : state.pressed_keys) {
+      if (!InjectRemoteKey(key.key_code, false, key.scan_code, key.extended)) {
+        ready = false;
+        break;
+      }
+      released.push_back(key);
+    }
+    InputOutcome outcome = InputOutcome::failed;
+    if (ready) {
+      TextInputContext context;
+      context.can_continue = [&] {
+        return owner_.remote_input_.CanContinueInput(remote_id) &&
+               owner_.IsAuthorizedController(remote_id);
+      };
+      context.defer_release = [&](int vk, std::function<bool()> retry) {
+        pending_key_releases_.Queue(remote_id, KeyboardKey{vk}, std::move(retry));
+      };
+      outcome = owner_.devices_.SendTextCommand(text, context)
+                    ? InputOutcome::applied
+                    : InputOutcome::failed;
+    }
+    for (const auto& key : released) {
+      if (!InjectRemoteKey(key.key_code, true, key.scan_code, key.extended)) {
+        state.pressed_keys.erase(key.Id());
+        outcome = InputOutcome::failed;
+      }
+    }
+    return outcome;
   }
 #endif
 #if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
