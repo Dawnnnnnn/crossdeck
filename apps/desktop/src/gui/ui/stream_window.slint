@@ -7150,13 +7150,13 @@ export component StreamWindow inherits Window {
                     ? max(12px, root.file-panel-y - self.height - 10px)
                     : max(12px, video.height - self.height - 18px);
                 width: min(360px, video.width - 36px);
-                height: conflict-layout.preferred-height + 20px;
+                height: file-conflict-layout.preferred-height + 20px;
                 background: UiTheme.surface;
                 outline-color: UiSurface.focus;
                 border-radius: UiRadius.surface;
                 z: 14;
                 TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
-                conflict-layout := VerticalLayout {
+                file-conflict-layout := VerticalLayout {
                     x: 12px; y: 10px; width: parent.width - 24px; spacing: 8px;
                     HorizontalLayout {
                         spacing: 6px;
