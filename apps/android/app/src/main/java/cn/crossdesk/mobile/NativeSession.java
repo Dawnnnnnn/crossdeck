@@ -12,17 +12,18 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
+import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
+import java.util.Enumeration;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.TrustManagerFactory;
-import javax.net.ssl.X509TrustManager;
 
 final class NativeSession implements AutoCloseable {
     static final int MAX_CLIPBOARD_BYTES = 128 * 1024;
@@ -48,6 +49,7 @@ final class NativeSession implements AutoCloseable {
         default void disconnectLockChanged() { }
         default void microphoneChanged() { }
         default void hostAudioChanged() { }
+        default void audioPausedByNoisy() { }
         default void windowsUnlockChanged() { }
         default void interactiveStageChanged() { }
         default void privacyChanged() { }
@@ -138,7 +140,9 @@ final class NativeSession implements AutoCloseable {
     }
 
     private final int port;
+    private final Object handleLock = new Object();
     private long handle;
+    private long surfaceSequence;
     private boolean remoteUnresponsive;
     // Main-thread state follows the retained peer across Activity recreation.
     private boolean signalingResumePending;
@@ -147,6 +151,10 @@ final class NativeSession implements AutoCloseable {
         boolean afterBackground = signalingResumePending && canResume;
         if (afterBackground) signalingResumePending = false;
         execute(() -> { if (handle != 0) nVerifySignaling(handle, afterBackground); });
+    }
+    void onNetworkChanged(boolean hasActiveNetwork) {
+        signalingResumePending = !hasActiveNetwork;
+        execute(() -> { if (handle != 0) nNetworkChanged(handle, hasActiveNetwork); });
     }
     private boolean signalReady, joining, started;
     private volatile boolean connected, supportsTextInput, supportsRelativeMouse, supportsNativeTouch, supportsNativePen;
@@ -594,6 +602,9 @@ final class NativeSession implements AutoCloseable {
         }, delaySeconds, TimeUnit.SECONDS);
     }
     private volatile AudioPlayer audio;
+    private AudioPlayer createAudioPlayer() {
+        return new AudioPlayer(context, () -> ui(() -> listener.audioPausedByNoisy()));
+    }
     private final SessionDocuments documents;
     private volatile boolean supportsFileBrowser;
     String remoteDirectory = "";
@@ -658,11 +669,16 @@ final class NativeSession implements AutoCloseable {
                 String certificates = controllerOnly ? "" : exportTrust().getAbsolutePath();
                 File logs = new File(context.getNoBackupFilesDir(), "logs");
                 if (!logs.isDirectory() && !logs.mkdirs()) throw new IllegalStateException("Log directory unavailable");
-                handle = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly);
-                if (handle == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
-                nFileDirectory(handle,new File(documents.directory,"received").getAbsolutePath());
+                long created = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly);
+                synchronized (handleLock) {
+                    handle = created;
+                }
+                if (created == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
+                nFileDirectory(created, new File(documents.directory, "received").getAbsolutePath());
                 if (direct) join("");
-                if (surface != null && surface.isValid()) nSurface(handle, surface);
+                synchronized (handleLock) {
+                    if (handle != 0 && surface != null && surface.isValid()) nSurface(handle, surface);
+                }
             } catch (Exception error) { fail(L10n.tr("安全存储或证书初始化失败，请重试或清除应用数据")); }
         });
     }
@@ -707,21 +723,39 @@ final class NativeSession implements AutoCloseable {
         ui(() -> listener.signaling(state, deviceId));
     }
     private File exportTrust() throws Exception {
-        TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        factory.init((KeyStore) null);
+        KeyStore keyStore = KeyStore.getInstance("AndroidCAStore");
+        keyStore.load(null, null);
         StringBuilder pem = new StringBuilder();
-        for (TrustManager manager : factory.getTrustManagers()) {
-            if (manager instanceof X509TrustManager trust) {
-                for (X509Certificate certificate : trust.getAcceptedIssuers()) {
-                    pem.append("-----BEGIN CERTIFICATE-----\n")
-                            .append(Base64.encodeToString(certificate.getEncoded(), Base64.NO_WRAP))
-                            .append("\n-----END CERTIFICATE-----\n");
-                }
+        Enumeration<String> aliases = keyStore.aliases();
+        while (aliases.hasMoreElements()) {
+            String alias = aliases.nextElement();
+            if (alias == null || !alias.startsWith("system:")) continue;
+            Certificate certificate = keyStore.getCertificate(alias);
+            if (certificate instanceof X509Certificate x509) {
+                pem.append("-----BEGIN CERTIFICATE-----\n")
+                        .append(Base64.encodeToString(x509.getEncoded(), Base64.NO_WRAP))
+                        .append("\n-----END CERTIFICATE-----\n");
             }
         }
-        if (pem.length() == 0) throw new IllegalStateException("Empty Android trust store");
-        File output = new File(context.getNoBackupFilesDir(), "trusted-roots.pem");
-        Files.write(output.toPath(), pem.toString().getBytes(StandardCharsets.US_ASCII));
+        if (pem.length() == 0) throw new IllegalStateException("Empty Android system trust store");
+        File directory = context.getNoBackupFilesDir();
+        if (!directory.isDirectory() && !directory.mkdirs()) {
+            throw new IllegalStateException("Trust directory unavailable");
+        }
+        File output = new File(directory, "trusted-roots.pem");
+        File temp = File.createTempFile("trusted-roots-", ".tmp", directory);
+        try {
+            Files.write(temp.toPath(), pem.toString().getBytes(StandardCharsets.US_ASCII));
+            try {
+                Files.move(temp.toPath(), output.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                Files.move(temp.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception error) {
+            temp.delete();
+            throw error;
+        }
         return output;
     }
     private void execute(Runnable task) { RTC.execute(() -> { if (!closed) task.run(); }); }
@@ -806,7 +840,7 @@ final class NativeSession implements AutoCloseable {
                         if (!noScreen) {
                             scheduleFirstFrameRetry(1);
                             if (!extDisplay) {
-                                audio = new AudioPlayer();
+                                audio = createAudioPlayer();
                                 nControl(handle, 2, 1);
                             }
                         }
@@ -1165,10 +1199,31 @@ final class NativeSession implements AutoCloseable {
         });
     }
     void surface(Surface value) {
+        final long sequence;
+        synchronized (handleLock) {
+            sequence = ++surfaceSequence;
+            if (value == null) surface = null;
+        }
         execute(() -> {
-            surface = value;
-            if (handle != 0) nSurface(handle, value);
+            synchronized (handleLock) {
+                if (sequence != surfaceSequence) return;
+                surface = value;
+                if (handle != 0 && (value == null || value.isValid())) nSurface(handle, value);
+            }
             scheduleFirstFrameRetry(1);
+        });
+    }
+    void surfaceDestroyedSync() {
+        synchronized (handleLock) {
+            ++surfaceSequence;
+            surface = null;
+            if (handle != 0) nSurface(handle, null);
+        }
+        RTC.execute(() -> {
+            if (firstFrameRetry != null) {
+                firstFrameRetry.cancel(false);
+                firstFrameRetry = null;
+            }
         });
     }
     void pointer(float x, float y, int flag, int wheel, boolean compatibilityClick) {
@@ -1397,7 +1452,7 @@ final class NativeSession implements AutoCloseable {
             if (!connected || handle == 0) return;
             byte[] prefs = resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8);
             nPromoteToDesktop(handle, BuildConfig.VERSION_NAME, prefs);
-            if (audio == null) audio = new AudioPlayer();
+            if (audio == null) audio = createAudioPlayer();
             nControl(handle, 2, audio.isEnabled() ? 1 : 0);
             scheduleFirstFrameRetry(1);
             ui(() -> {
@@ -1508,9 +1563,15 @@ final class NativeSession implements AutoCloseable {
             if (firstFrameRetry != null) firstFrameRetry.cancel(false);
             if (audio != null) { audio.close(); audio = null; }
             password = "";
-            if (handle != 0) { nDestroy(handle); handle = 0; }
+            long toDestroy;
+            synchronized (handleLock) {
+                ++surfaceSequence;
+                surface = null;
+                toDestroy = handle;
+                handle = 0;
+            }
+            if (toDestroy != 0) nDestroy(toDestroy);
             documents.close();
-            surface = null;
         });
     }
     static native boolean nValidAppVersion(String version);
@@ -1572,5 +1633,6 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nRefreshWaitingVideo(long handle);
     private static native void nSurface(long handle, Surface surface);
     private static native void nVerifySignaling(long handle, boolean afterBackground);
+    private static native void nNetworkChanged(long handle, boolean hasActiveNetwork);
     private static native void nDestroy(long handle);
 }

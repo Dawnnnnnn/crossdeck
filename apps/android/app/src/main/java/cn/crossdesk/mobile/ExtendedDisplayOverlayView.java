@@ -52,6 +52,7 @@ final class ExtendedDisplayOverlayView extends FrameLayout {
     private boolean currentAllowInput = true;
     private boolean active;
     private boolean expanded = true;
+    private AlertDialog placementDialog;
 
     private final Runnable autoCollapse = () -> {
         if (active && expanded) {
@@ -199,20 +200,33 @@ final class ExtendedDisplayOverlayView extends FrameLayout {
 
     private void showPlacementPicker() {
         main.removeCallbacks(autoCollapse);
+        dismissDialogs();
         String[] labels = RemoteExtendedDisplay.placementLabels();
-        new AlertDialog.Builder(getContext())
+        AlertDialog dialog = new AlertDialog.Builder(getContext())
                 .setTitle(RemoteExtendedDisplay.bi("相对主机位置", "Position Relative to Host"))
-                .setSingleChoiceItems(labels, currentPlacement, (dialog, which) -> {
-                    dialog.dismiss();
+                .setSingleChoiceItems(labels, currentPlacement, (d, which) -> {
+                    d.dismiss();
                     if (which != currentPlacement) {
                         currentPlacement = which;
                         refreshLabels();
                         callbacks.onChangePlacement(which);
                     }
-                    scheduleAutoCollapse();
                 })
-                .setNegativeButton(L10n.tr("取消"), (d, w) -> scheduleAutoCollapse())
-                .show();
+                .setNegativeButton(L10n.tr("取消"), null)
+                .create();
+        placementDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (placementDialog == dialog) placementDialog = null;
+            scheduleAutoCollapse();
+        });
+        dialog.show();
+    }
+
+    private void dismissDialogs() {
+        if (placementDialog != null) {
+            placementDialog.dismiss();
+            placementDialog = null;
+        }
     }
 
     private void setExpanded(boolean value) {
@@ -276,6 +290,12 @@ final class ExtendedDisplayOverlayView extends FrameLayout {
 
     void release() {
         main.removeCallbacks(autoCollapse);
+        dismissDialogs();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        release();
+        super.onDetachedFromWindow();
     }
 
     private void refreshLabels() {

@@ -12,6 +12,7 @@ final class RemoteVideoSettings {
     static final int LEGACY_MAX_QUALITY = 2;
     static final int MAX_QUALITY = 4;
     static final int DEFAULT_FALLBACK_QUALITY = 2;
+    static final int DEFAULT_FRAME_RATE_VALUE = 60;
     static final String DEFAULT_QUALITY = "defaultVideoQuality";
     static final String DEFAULT_FRAME_RATE = "defaultVideoFrameRate";
     static final int SAVE_QUALITY = 1, SAVE_FRAME_RATE = 2, SAVE_PREFERENCE = 4;
@@ -57,8 +58,8 @@ final class RemoteVideoSettings {
     }
 
     static String settingsQualityHint() {
-        return bi("默认选择高 (20M)。连接旧版被控端时，超清/原画将自动按 高 (20M) 协商。",
-                "Defaults to High (20M). On legacy hosts, Ultra/Original automatically negotiate as High (20M).");
+        return bi("默认按屏幕尺寸推荐画质。连接旧版被控端时，超清/原画将自动按 高 (20M) 协商。",
+                "Defaults to a screen-appropriate quality. On legacy hosts, Ultra/Original automatically negotiate as High (20M).");
     }
 
     static String[] preferences(){return new String[]{L10n.tr("帧率优先"),L10n.tr("画质优先"),L10n.tr("平衡")};}
@@ -91,13 +92,13 @@ final class RemoteVideoSettings {
 
     RemoteVideoSettings(SharedPreferences defaults, int displayLongEdge) {
         this(defaults.getInt("videoPreference", 1), displayLongEdge,
-                defaults.getInt(DEFAULT_QUALITY, DEFAULT_FALLBACK_QUALITY),
-                defaults.getInt(DEFAULT_FRAME_RATE, 30));
+                defaults.getInt(DEFAULT_QUALITY, UNSET_QUALITY),
+                defaults.getInt(DEFAULT_FRAME_RATE, DEFAULT_FRAME_RATE_VALUE));
         this.defaults = defaults;
     }
     RemoteVideoSettings(int preference){this(preference,1920);}
     RemoteVideoSettings(int preference,int displayLongEdge){
-        this(preference, displayLongEdge, UNSET_QUALITY, 30);
+        this(preference, displayLongEdge, UNSET_QUALITY, DEFAULT_FRAME_RATE_VALUE);
     }
     RemoteVideoSettings(int preference, int displayLongEdge, int quality, int frameRate) {
         // Start within common mobile decoder limits. Hardware availability and
@@ -105,9 +106,9 @@ final class RemoteVideoSettings {
         // Small screens need no more than 720p; larger screens start at 1080p.
         recommendedQuality = displayLongEdge > 0 && displayLongEdge <= 1280 ? 0 : 1;
         int policy = preference >= 0 && preference <= 2 ? preference : 1;
-        applied = new Values(recommendedQuality, 30, policy);
+        applied = new Values(recommendedQuality, DEFAULT_FRAME_RATE_VALUE, policy);
         initial = new Values(quality >= MIN_QUALITY && quality <= MAX_QUALITY ? quality : recommendedQuality,
-                validFrameRate(frameRate) ? frameRate : 30, policy);
+                validFrameRate(frameRate) ? frameRate : DEFAULT_FRAME_RATE_VALUE, policy);
         selection = initial;
     }
     boolean isLegacyQualityHost() { return supported && !extendedQuality; }

@@ -32,9 +32,9 @@ final class VirtualMousePreference {
                 .putBoolean(FOLLOW_POINTER_KEY, mode == Mode.FOLLOW).apply();
     }
 
-    /** Upgrading installs have no saved value and stay visible as before. */
+    /** Fresh installs start hidden so the bar does not cover the remote taskbar. */
     boolean visible() {
-        return preferences.getBoolean(KEY, true);
+        return preferences.getBoolean(KEY, false);
     }
 
     void setVisible(boolean value) {

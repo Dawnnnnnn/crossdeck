@@ -1,7 +1,13 @@
 package cn.crossdesk.mobile;
 
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Build;
 import android.os.Process;
@@ -11,20 +17,178 @@ import java.util.concurrent.TimeUnit;
 
 final class AudioPlayer implements AutoCloseable {
     private static final int SAMPLE_RATE = 48_000;
-    private static final int BYTES_PER_FRAME = 2;
+    private static final int CHANNEL_COUNT = 2;
+    private static final int CHANNEL_MASK = AudioFormat.CHANNEL_OUT_STEREO;
+    private static final int BYTES_PER_FRAME = CHANNEL_COUNT * 2;
     private static final int START_FRAMES = SAMPLE_RATE * 12 / 1000;
     private static final int MAX_QUEUED_BYTES = SAMPLE_RATE * BYTES_PER_FRAME * 80 / 1000;
+    private static final float NORMAL_VOLUME = 1.0f;
+    private static final float DUCKED_VOLUME = 0.2f;
+
+    private final Context appContext;
+    private final AudioManager audioManager;
+    private final AudioFocusRequest focusRequest;
+    private final Runnable onBecomingNoisy;
+    private final Object focusLock = new Object();
+    private boolean receiverRegistered;
+    private boolean hasFocus;
+
     private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
     private int queuedBytes;
     private boolean enabled = true;
+    private boolean focusPaused;
+    private volatile float volume = NORMAL_VOLUME;
     private volatile boolean closed;
     private volatile long generation;
     private final Thread thread = new Thread(this::play, "CrossDeck audio");
 
-    AudioPlayer() { thread.start(); }
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (intent == null || !AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) return;
+            synchronized (AudioPlayer.this) {
+                if (closed || !enabled) return;
+                focusPaused = true;
+                invalidate();
+            }
+            abandonFocus();
+            if (onBecomingNoisy != null) onBecomingNoisy.run();
+        }
+    };
+
+    AudioPlayer() {
+        this(null, null);
+    }
+
+    AudioPlayer(Context context, Runnable onBecomingNoisy) {
+        this.appContext = context == null ? null : context.getApplicationContext();
+        this.onBecomingNoisy = onBecomingNoisy;
+        this.audioManager = appContext == null ? null : appContext.getSystemService(AudioManager.class);
+        this.focusRequest = audioManager == null ? null : new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(audioAttributes())
+                .setAcceptsDelayedFocusGain(true)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(this::onAudioFocusChange)
+                .build();
+        registerNoisyReceiver();
+        requestFocus();
+        thread.start();
+    }
+
+    private void registerNoisyReceiver() {
+        if (appContext == null) return;
+        synchronized (focusLock) {
+            if (closed || receiverRegistered) return;
+            IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appContext.registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+                } else {
+                    appContext.registerReceiver(noisyReceiver, filter);
+                }
+                receiverRegistered = true;
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void unregisterNoisyReceiver() {
+        if (appContext == null) return;
+        synchronized (focusLock) {
+            if (!receiverRegistered) return;
+            receiverRegistered = false;
+            try {
+                appContext.unregisterReceiver(noisyReceiver);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+    }
+
+    private void requestFocus() {
+        if (audioManager == null || focusRequest == null) return;
+        synchronized (focusLock) {
+            if (closed) return;
+            int result;
+            try {
+                result = audioManager.requestAudioFocus(focusRequest);
+            } catch (RuntimeException ignored) {
+                return;
+            }
+            if (closed) {
+                try {
+                    audioManager.abandonAudioFocusRequest(focusRequest);
+                } catch (RuntimeException ignored) {
+                }
+                hasFocus = false;
+                return;
+            }
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                hasFocus = true;
+                synchronized (this) {
+                    if (!closed && enabled) {
+                        focusPaused = false;
+                        volume = NORMAL_VOLUME;
+                        notifyAll();
+                    }
+                }
+            } else {
+                hasFocus = false;
+                synchronized (this) {
+                    if (!closed) {
+                        focusPaused = true;
+                        invalidate();
+                    }
+                }
+            }
+        }
+    }
+
+    private void abandonFocus() {
+        if (audioManager == null || focusRequest == null) return;
+        synchronized (focusLock) {
+            if (!hasFocus && !closed) return;
+            hasFocus = false;
+            try {
+                audioManager.abandonAudioFocusRequest(focusRequest);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void onAudioFocusChange(int focusChange) {
+        synchronized (this) {
+            if (closed) return;
+            switch (focusChange) {
+                case AudioManager.AUDIOFOCUS_GAIN -> {
+                    volume = NORMAL_VOLUME;
+                    focusPaused = false;
+                    notifyAll();
+                }
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    volume = DUCKED_VOLUME;
+                    notifyAll();
+                }
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                     AudioManager.AUDIOFOCUS_LOSS -> {
+                    focusPaused = true;
+                    invalidate();
+                }
+                default -> {
+                }
+            }
+        }
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            synchronized (focusLock) {
+                hasFocus = false;
+            }
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            synchronized (focusLock) {
+                if (!closed) hasFocus = true;
+            }
+        }
+    }
 
     synchronized void offer(byte[] pcm) {
-        if (!enabled || closed || pcm == null || pcm.length == 0 ||
+        if (!enabled || focusPaused || closed || pcm == null || pcm.length == 0 ||
                 pcm.length % BYTES_PER_FRAME != 0 || pcm.length > MAX_QUEUED_BYTES) return;
         while (queuedBytes + pcm.length > MAX_QUEUED_BYTES) queuedBytes -= queue.removeFirst().length;
         queue.addLast(pcm);
@@ -34,10 +198,26 @@ final class AudioPlayer implements AutoCloseable {
 
     synchronized boolean isEnabled() { return enabled; }
 
-    synchronized void setEnabled(boolean value) {
-        if (enabled == value || closed) return;
-        enabled = value;
-        if (!value) invalidate();
+    void setEnabled(boolean value) {
+        boolean needsFocus = false;
+        synchronized (this) {
+            if (closed) return;
+            boolean changed = enabled != value;
+            enabled = value;
+            if (!value) {
+                focusPaused = false;
+                invalidate();
+            } else if (changed || focusPaused) {
+                focusPaused = false;
+                volume = NORMAL_VOLUME;
+                needsFocus = true;
+            }
+        }
+        if (!value) {
+            abandonFocus();
+        } else if (needsFocus) {
+            requestFocus();
+        }
     }
 
     // Called under this player's monitor. Wake the writer even when no more PCM arrives.
@@ -48,19 +228,57 @@ final class AudioPlayer implements AutoCloseable {
         notifyAll();
     }
 
+    private static AudioAttributes audioAttributes() {
+        return new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build();
+    }
+
     private static AudioTrack createTrack(int performanceMode) {
-        int minimum = AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO,
+        int minimum = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_MASK,
                 AudioFormat.ENCODING_PCM_16BIT);
         int bufferBytes = Math.max(minimum, START_FRAMES * BYTES_PER_FRAME);
-        return new AudioTrack.Builder()
-                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
-                .setAudioFormat(new AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+        AudioTrack track = new AudioTrack.Builder()
+                .setAudioAttributes(audioAttributes())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(CHANNEL_MASK)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build())
                 .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(performanceMode)
                 .build();
+        if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+            track.release();
+            throw new IllegalStateException("AudioTrack failed to initialize");
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            int capacity = track.getBufferCapacityInFrames();
+            track.setStartThresholdInFrames(capacity > 0 ? Math.min(START_FRAMES, capacity) : START_FRAMES);
+        }
+        return track;
+    }
+
+    private static AudioTrack openTrackSafely() {
+        try {
+            return createTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException ignored) {
+            try {
+                return createTrack(AudioTrack.PERFORMANCE_MODE_NONE);
+            } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException ignoredFallback) {
+                return null;
+            }
+        }
+    }
+
+    private static void releaseTrack(AudioTrack track) {
+        if (track == null) return;
+        try {
+            track.release();
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private synchronized byte[] take(long current, boolean playing) throws InterruptedException {
@@ -84,60 +302,135 @@ final class AudioPlayer implements AutoCloseable {
     private void play() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         AudioTrack track = null;
+        float appliedVolume = -1f;
         try {
-            try {
-                track = createTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-            } catch (UnsupportedOperationException ignored) {
-                track = createTrack(AudioTrack.PERFORMANCE_MODE_NONE);
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                int capacity = track.getBufferCapacityInFrames();
-                track.setStartThresholdInFrames(capacity > 0 ? Math.min(START_FRAMES, capacity) : START_FRAMES);
-            }
             long current = 0;
             boolean playing = false;
             while (true) {
                 byte[] data = take(current, playing);
                 if (closed || current != generation) {
-                    track.pause();
-                    track.flush();
+                    if (track != null) {
+                        try {
+                            track.pause();
+                            track.flush();
+                        } catch (IllegalStateException ignored) {
+                            releaseTrack(track);
+                            track = null;
+                            appliedVolume = -1f;
+                        }
+                    }
                     if (closed) break;
                     playing = false;
                     current = generation;
                     continue;
                 }
                 if (data == null) {
-                    track.stop();
+                    if (track != null) {
+                        try {
+                            track.stop();
+                        } catch (IllegalStateException ignored) {
+                            releaseTrack(track);
+                            track = null;
+                            appliedVolume = -1f;
+                        }
+                    }
                     playing = false;
                     continue;
                 }
+                if (track == null) {
+                    track = openTrackSafely();
+                    appliedVolume = -1f;
+                    if (track == null) {
+                        synchronized (this) {
+                            queue.clear();
+                            queuedBytes = 0;
+                            if (!closed && current == generation) wait(250);
+                        }
+                        continue;
+                    }
+                }
+                float targetVolume = volume;
+                if (targetVolume != appliedVolume) {
+                    try {
+                        track.setVolume(targetVolume);
+                        appliedVolume = targetVolume;
+                    } catch (IllegalStateException ignored) {
+                        releaseTrack(track);
+                        track = null;
+                        playing = false;
+                        appliedVolume = -1f;
+                        continue;
+                    }
+                }
                 if (!playing) {
-                    track.play();
-                    playing = true;
+                    try {
+                        track.play();
+                        playing = true;
+                    } catch (IllegalStateException ignored) {
+                        releaseTrack(track);
+                        track = null;
+                        playing = false;
+                        appliedVolume = -1f;
+                        synchronized (this) {
+                            queue.clear();
+                            queuedBytes = 0;
+                            if (!closed && current == generation) wait(100);
+                        }
+                        continue;
+                    }
                 }
                 int offset = 0;
-                while (offset < data.length && current == generation) {
+                boolean deadTrack = false;
+                while (offset < data.length && current == generation && !closed) {
+                    float latestVolume = volume;
+                    if (latestVolume != appliedVolume) {
+                        try {
+                            track.setVolume(latestVolume);
+                            appliedVolume = latestVolume;
+                        } catch (IllegalStateException ignored) {
+                            deadTrack = true;
+                            break;
+                        }
+                    }
                     int written = track.write(data, offset, data.length - offset, AudioTrack.WRITE_NON_BLOCKING);
+                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                        deadTrack = true;
+                        break;
+                    }
                     if (written < 0) break;
                     if (written == 0) {
                         synchronized (this) {
-                            if (current == generation) wait(2);
+                            if (!closed && current == generation) wait(2);
                         }
                     }
                     offset += written;
                 }
+                if (deadTrack) {
+                    releaseTrack(track);
+                    track = null;
+                    playing = false;
+                    appliedVolume = -1f;
+                    synchronized (this) {
+                        queue.clear();
+                        queuedBytes = 0;
+                        if (!closed && current == generation) wait(80);
+                    }
+                }
             }
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
-        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException ignored) {
-            // An unavailable output must not end the remote session.
         } finally {
-            if (track != null) track.release();
+            releaseTrack(track);
         }
     }
 
-    @Override public synchronized void close() {
-        closed = true;
-        invalidate();
+    @Override public void close() {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            invalidate();
+        }
+        unregisterNoisyReceiver();
+        abandonFocus();
     }
 }

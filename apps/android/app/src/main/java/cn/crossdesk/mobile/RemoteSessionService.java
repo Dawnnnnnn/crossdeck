@@ -22,6 +22,13 @@ public final class RemoteSessionService extends Service {
     private static RemoteSessionService running;
     private BackgroundSession owned;
     private PowerManager.WakeLock wakeLock;
+    private boolean foregrounded;
+    private final CrossDeskApplication.NetworkListener networkListener = hasActiveNetwork -> {
+        BackgroundSession value = owned != null ? owned : current;
+        if (value != null && !value.ended && value.view == null) {
+            value.onNetworkChanged(hasActiveNetwork);
+        }
+    };
 
     static BackgroundSession current() { return current; }
     static boolean retain(Context context, BackgroundSession value) {
@@ -54,21 +61,70 @@ public final class RemoteSessionService extends Service {
                 new NotificationChannel(CHANNEL, L10n.tr("远程连接"), NotificationManager.IMPORTANCE_LOW));
         wakeLock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CrossDeck:RemoteSession");
         wakeLock.setReferenceCounted(false);
+        CrossDeskApplication.addNetworkListener(networkListener);
+    }
+    private Notification fallbackNotification() {
+        PendingIntent open = PendingIntent.getActivity(this, 0,
+                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_remote_session)
+                .setContentTitle(L10n.tr("CrossDesk 远程连接"))
+                .setContentText(L10n.tr("远程连接"))
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .build();
+    }
+    private void promoteForeground(Notification notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIFICATION, notification);
+        }
+        foregrounded = true;
     }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        boolean isStopAction = intent != null && STOP.equals(intent.getAction());
         BackgroundSession value = current;
-        if (value == null || value.ended || value.session.isClosed()) { stopSelf(startId); return START_NOT_STICKY; }
-        if (intent == null || !value.token.equals(intent.getStringExtra("session"))) return START_NOT_STICKY;
+        if (value == null || value.ended || value.session.isClosed()) {
+            if (!isStopAction && !foregrounded) {
+                try {
+                    promoteForeground(fallbackNotification());
+                } catch (RuntimeException error) {
+                    Log.w("CrossDeck", "Fallback foreground promotion failed", error);
+                }
+            }
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        if (intent == null || !value.token.equals(intent.getStringExtra("session"))) {
+            if (!isStopAction && !foregrounded) {
+                try {
+                    promoteForeground(owned != null && !owned.ended ? notification() : fallbackNotification());
+                } catch (RuntimeException error) {
+                    Log.w("CrossDeck", "Fallback foreground promotion failed", error);
+                }
+            }
+            if (owned == null || owned != value) stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         owned = value;
-        if (STOP.equals(intent.getAction())) { value.finish(L10n.tr("已从通知断开远程连接")); return START_NOT_STICKY; }
+        if (isStopAction) {
+            value.finish(L10n.tr("已从通知断开远程连接"));
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         try {
-            Notification notification = notification();
-            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            else startForeground(NOTIFICATION, notification);
+            promoteForeground(notification());
             update();
         } catch (RuntimeException error) {
             Log.w("CrossDeck", "Background session foreground promotion failed", error);
             value.finish(L10n.tr("后台保活未能启动，请保持应用在前台后重新连接"));
+            stopSelf(startId);
         }
         return START_NOT_STICKY;
     }
@@ -128,9 +184,12 @@ public final class RemoteSessionService extends Service {
         stopSelf();
     }
     @Override public void onDestroy() {
+        CrossDeskApplication.removeNetworkListener(networkListener);
         if (running == this) running = null;
+        foregrounded = false;
         releaseWakeLock(); stopForeground(STOP_FOREGROUND_REMOVE);
         BackgroundSession value = owned;
+        owned = null;
         if (current == value && value != null) { current = null; value.finish(L10n.tr("后台连接服务已停止，请重新连接")); }
         super.onDestroy();
     }

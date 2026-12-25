@@ -75,6 +75,17 @@ public class AppUpdateCheckerTest {
         assertNull(NativeSession.nCheckMobileUpdate("1.6.0", "{\"version\":\"99.0.0\"}".getBytes(StandardCharsets.UTF_8)));
     }
 
+    @Test public void updatePackageRejectsMismatchedArtifactVersion() {
+        String sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        byte[] manifest = ("{\"downloads\":{\"android-arm64\":{\"version\":\"1.7.0\","
+                + "\"filename\":\"crossdeck-android-arm64-v1.7.0.apk\","
+                + "\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.0/crossdeck-android-arm64-v1.7.0.apk\","
+                + "\"size\":1024,\"sha256\":\"" + sha + "\"}}}").getBytes(StandardCharsets.UTF_8);
+        assertNotNull(AppUpdatePackage.fromManifest(manifest, "1.7.0"));
+        assertNull(AppUpdatePackage.fromManifest(manifest, "1.8.0"));
+        assertNull(AppUpdatePackage.fromManifest(manifest, ""));
+    }
+
     @Test public void settingsAndAboutReflectUpdatesWithoutReopeningThePage() {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         var preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE);

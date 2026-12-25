@@ -43,6 +43,7 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         default void releaseCompatibilityClick(float x, float y) { pointer(x, y, 2, 0); }
         default void pointerRelative(int flag, float dx, float dy, int wheel) {}
         void surface(Surface surface);
+        default void surfaceDestroyedSync() { surface(null); }
         void touch(float[] points);
         // dev 分支的查看模式由真实会话提供；测试替身未实现时按可控制处理。
         default boolean isViewOnly() { return false; }
@@ -392,6 +393,7 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
                 session.pointerRelative(flag, dx, dy, wheel);
             }
             @Override public void surface(Surface surface) { session.surface(surface); }
+            @Override public void surfaceDestroyedSync() { session.surfaceDestroyedSync(); }
             @Override public void touch(float[] points) { session.touch(points, false); }
             @Override public boolean isViewOnly() { return session.isViewOnly(); }
         }, HuaweiHonorInputCompat.isSupportedDevice());
@@ -1567,8 +1569,15 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         applySurfaceFrameRate(video.getHolder().getSurface());
     }
     private void applySurfaceFrameRate(Surface surface) {
-        if (Build.VERSION.SDK_INT >= 30 && surface.isValid())
+        if (Build.VERSION.SDK_INT >= 30 && surface != null && surface.isValid())
             surface.setFrameRate(preferredFrameRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+    }
+    void attachSurfaceIfValid() {
+        Surface surface = video.getHolder().getSurface();
+        if (surface != null && surface.isValid()) {
+            if (preferredFrameRate != 0) applySurfaceFrameRate(surface);
+            session.surface(surface);
+        }
     }
     @Override public void surfaceCreated(SurfaceHolder holder) {
         Surface surface = holder.getSurface();
@@ -1576,7 +1585,7 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         session.surface(surface);
     }
     @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height) { }
-    @Override public void surfaceDestroyed(SurfaceHolder holder) { releaseMouse(); session.surface(null); }
+    @Override public void surfaceDestroyed(SurfaceHolder holder) { releaseMouse(); session.surfaceDestroyedSync(); }
     @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
         if (!hasWindowFocus) {

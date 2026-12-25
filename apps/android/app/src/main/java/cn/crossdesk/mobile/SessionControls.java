@@ -57,7 +57,7 @@ final class SessionControls extends FrameLayout {
     private final RemoteKeyboard keyboard;
     private final IntConsumer keyboardInsetChanged;
     private VirtualMouseBar mouseBar;
-    private boolean regularMouseVisible = true, gameMouseVisible, pictureInPicture;
+    private boolean regularMouseVisible, gameMouseVisible, pictureInPicture;
     private ScrollView menuScroll;
     private int menuColumns=3;
     private final ViewTreeObserver.OnGlobalLayoutListener legacyKeyboardLayout=this::legacyKeyboardLayout;
@@ -644,11 +644,15 @@ final class SessionControls extends FrameLayout {
         label.setVisibility(status.isEmpty() ? GONE : VISIBLE);
     }
 
+    void dismissDialogs() {
+        if (resolutionDialog != null) { resolutionDialog.dismiss(); resolutionDialog = null; }
+        if (dpiDialog != null) { dpiDialog.dismiss(); dpiDialog = null; }
+    }
+
     private void closeMenu(){closeMenu(true);}
     private void closeMenu(boolean restoreMouse){
         if (remoteList != null) { remoteList.close(); remoteList = null; }
-        if (resolutionDialog != null) { resolutionDialog.dismiss(); resolutionDialog = null; }
-        if (dpiDialog != null) { dpiDialog.dismiss(); dpiDialog = null; }
+        dismissDialogs();
         resolutionButton = resolutionFeedback = null;
         dpiSection = null;
         dpiButton = dpiFeedback = null;
@@ -1032,12 +1036,16 @@ final class SessionControls extends FrameLayout {
         if(display==null||resolutions.pending||display.modes.isEmpty())return;
         String[] labels=new String[display.modes.size()];int selected=-1;
         for(int i=0;i<labels.length;i++){labels[i]=display.modes.get(i).label();if(display.current.same(display.modes.get(i)))selected=i;}
-        resolutionDialog=new android.app.AlertDialog.Builder(getContext()).setTitle(L10n.tr("被控端分辨率"))
-            .setSingleChoiceItems(labels,selected,(dialog,index)->{
-                dialog.dismiss();resolutionDialog=null;
+        if (resolutionDialog != null) { resolutionDialog.dismiss(); resolutionDialog = null; }
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(getContext()).setTitle(L10n.tr("被控端分辨率"))
+            .setSingleChoiceItems(labels,selected,(d,index)->{
+                d.dismiss();
                 RemoteDisplayResolutions.Display current=resolutions.display(resolutionDisplay);
                 if(current!=null&&current.id==display.id&&current.key.equals(display.key))actions.displayResolution(display.modes.get(index));
-            }).setNegativeButton(L10n.tr("取消"),null).show();
+            }).setNegativeButton(L10n.tr("取消"),null).create();
+        resolutionDialog = dialog;
+        dialog.setOnDismissListener(d -> { if (resolutionDialog == dialog) resolutionDialog = null; });
+        dialog.show();
     }
     private void renderAutoMatch() {
         if (autoMatchSwitch == null || autoMatchFeedback == null) return;
@@ -1077,15 +1085,18 @@ final class SessionControls extends FrameLayout {
             labels[i] = RemoteDisplayDpi.scaleLabel(scale, entry.recommendedDpiPercent);
             if (scale == entry.currentDpiPercent) selected = i;
         }
-        dpiDialog = new android.app.AlertDialog.Builder(getContext())
+        if (dpiDialog != null) { dpiDialog.dismiss(); dpiDialog = null; }
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(getContext())
                 .setTitle(L10n.tr("缩放比例 (DPI)"))
-                .setSingleChoiceItems(labels, selected, (dialog, index) -> {
-                    dialog.dismiss();
-                    dpiDialog = null;
+                .setSingleChoiceItems(labels, selected, (d, index) -> {
+                    d.dismiss();
                     actions.displayDpi(scales.get(index));
                 })
                 .setNegativeButton(L10n.tr("取消"), null)
-                .show();
+                .create();
+        dpiDialog = dialog;
+        dialog.setOnDismissListener(d -> { if (dpiDialog == dialog) dpiDialog = null; });
+        dialog.show();
     }
     private void renderRemoteUpdate() {
         if (remoteUpdateSection == null || remoteUpdateButton == null) return;
@@ -1540,7 +1551,7 @@ final class SessionControls extends FrameLayout {
         else updateOrbIdleTimer();
     }
     @Override protected void onAttachedToWindow(){super.onAttachedToWindow();if(android.os.Build.VERSION.SDK_INT<30)getViewTreeObserver().addOnGlobalLayoutListener(legacyKeyboardLayout);updateOrbIdleTimer();}
-    @Override protected void onDetachedFromWindow(){removeCallbacks(hideIdleOrb);getViewTreeObserver().removeOnGlobalLayoutListener(legacyKeyboardLayout);cancelMouseInput();super.onDetachedFromWindow();}
+    @Override protected void onDetachedFromWindow(){removeCallbacks(hideIdleOrb);getViewTreeObserver().removeOnGlobalLayoutListener(legacyKeyboardLayout);dismissDialogs();cancelMouseInput();super.onDetachedFromWindow();}
     @Override protected void onSizeChanged(int width,int height,int oldWidth,int oldHeight){super.onSizeChanged(width,height,oldWidth,oldHeight);post(this::constrainPanels);}
     private static float bound(float value,float min,float max){return Math.max(min,Math.min(value,Math.max(min,max)));}
 }

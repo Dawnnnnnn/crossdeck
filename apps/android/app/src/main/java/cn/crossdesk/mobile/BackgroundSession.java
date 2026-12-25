@@ -45,10 +45,19 @@ final class BackgroundSession implements NativeSession.Listener {
         // With no visible window, release rendering buffers and stop remote
         // audio. The RTC/control connection, file transfers and tunnels remain alive.
         if (!tunnelOnly && !fileTransferOnly && !remoteUpdateOnly) {
-            if (value) session.surface(null);
+            if (value) session.surfaceDestroyedSync();
             if (!extendedDisplayOnly) session.control(2, value || muted ? 0 : 1);
         }
         RemoteSessionService.refresh(this);
+    }
+    void onNetworkChanged(boolean hasActiveNetwork) {
+        if (ended) return;
+        if (signaling != null && !signaling.isClosed()) {
+            signaling.onNetworkChanged(hasActiveNetwork);
+        }
+        if (session != null && !session.isClosed()) {
+            session.onNetworkChanged(hasActiveNetwork);
+        }
     }
     void finish(String reason) {
         if (ended) return;
@@ -90,7 +99,12 @@ final class BackgroundSession implements NativeSession.Listener {
         if (info != null) {
             platform = info.optString("platform", "");
             JSONArray values = info.optJSONArray("displays"); if (values != null) displays = values;
-            if (videoSettings != null) videoSettings.setSupported(info.optBoolean("supports_video_settings", false), info.optBoolean("supports_high_frame_rate", false));
+            if (videoSettings != null) {
+                videoSettings.setSupported(
+                        info.optBoolean("supports_video_settings", false),
+                        info.optBoolean("supports_high_frame_rate", false),
+                        info.optBoolean("supports_extended_video_quality", false));
+            }
         }
     }
     @Override public void videoSize(int w, int h) {
@@ -116,6 +130,13 @@ final class BackgroundSession implements NativeSession.Listener {
     @Override public void autoMatchResolutionFailed(long requestId) { if (view != null) view.autoMatchResolutionFailed(requestId); else autoMatchResolution.expire(requestId); }
     @Override public void microphoneChanged() { if (view != null) view.microphoneChanged(); }
     @Override public void hostAudioChanged() { if (view != null) view.hostAudioChanged(); }
+    @Override public void audioPausedByNoisy() {
+        muted = true;
+        if (!tunnelOnly && !fileTransferOnly && !remoteUpdateOnly && !extendedDisplayOnly) {
+            session.control(2, 0);
+        }
+        if (view != null) view.audioPausedByNoisy();
+    }
     @Override public void windowsUnlockChanged() { if (view != null) view.windowsUnlockChanged(); }
     @Override public void interactiveStageChanged() { if (view != null) view.interactiveStageChanged(); }
     @Override public void privacyChanged() { if (view != null) view.privacyChanged(); }

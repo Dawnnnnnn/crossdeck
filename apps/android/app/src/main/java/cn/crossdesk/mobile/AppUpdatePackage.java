@@ -14,11 +14,13 @@ record AppUpdatePackage(String version, String url, long size, String sha256) {
     private static final Pattern TAG = Pattern.compile("(?:android-)?v[0-9]+(?:\\.[0-9]+){1,3}(?:-[0-9]+){0,2}");
 
     static AppUpdatePackage fromManifest(byte[] data, String version) {
+        if (data == null || version == null || version.isEmpty()) return null;
         try {
             JSONObject entry = new JSONObject(new String(data, StandardCharsets.UTF_8))
                     .getJSONObject("downloads").getJSONObject("android-arm64");
             String artifactVersion = entry.optString("version");
             if (artifactVersion.length() > 63 || !VERSION.matcher(artifactVersion).matches()) return null;
+            if (!artifactVersion.equals(version)) return null;
             String filename = entry.optString("filename");
             String signedName = "crossdeck-android-arm64-v" + artifactVersion + ".apk";
             if (!signedName.equals(filename)) return null;
