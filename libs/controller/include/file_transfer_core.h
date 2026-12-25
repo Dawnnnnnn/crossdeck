@@ -817,7 +817,8 @@ class Session {
       }
       const auto drain = gap * static_cast<int64_t>(file.window / kFileChunkSize);
       if (gap >= file.horizon * 2) {
-        file.window = 2 * kFileChunkSize;
+        file.window =
+            (std::max<uint64_t>)(4 * kFileChunkSize, file.window / 2);
       } else if (drain < file.horizon) {
         file.window = (std::min<uint64_t>)(file.max_window, file.window + kFileChunkSize);
       } else if (drain > file.horizon * 2) {

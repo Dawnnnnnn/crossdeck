@@ -202,6 +202,7 @@ class RtpVideoReceiver : public ThreadBase {
   bool IsReceivingKeyFrame();
   void OnCompleteRecoveryFrame(uint32_t timestamp, bool is_keyframe,
                                int64_t now_ms, uint64_t request_generation);
+  void OnDecodedFrameProgress(bool clean_frame);
   struct FailedKeyFrame {
     int64_t arrival_ms;
     uint64_t request_generation;
@@ -311,6 +312,12 @@ class RtpVideoReceiver : public ThreadBase {
   std::atomic<bool> keyframe_request_pending_{false};
   std::atomic<int64_t> keyframe_request_started_ms_{0};
   std::atomic<int64_t> next_keyframe_request_ms_{0};
+  // Independent exponential backoff for speculative soft-FIRs so low-RTT jitter
+  // cannot trigger an IDR storm, while real hard_timeout recovery remains
+  // governed solely by next_keyframe_request_ms_.
+  std::atomic<int64_t> next_soft_fir_request_ms_{0};
+  std::atomic<int> soft_fir_backoff_level_{0};
+  std::atomic<int> healthy_frames_since_soft_fir_{0};
   // A repaired delta ends its recovery event, but the FIR it already caused
   // can still produce a keyframe. Track that attempt independently. Publish
   // generations under pending_frames_mtx_ before sending, including failures,

@@ -1,6 +1,7 @@
 #include "congestion_control.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -128,6 +129,12 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   delay_based_bwe_ = std::make_unique<DelayBasedBwe>();
   probe_bitrate_estimator_ = std::make_unique<ProbeBitrateEstimator>();
   alr_detector_ = std::make_unique<AlrDetector>();
+  {
+    const DataRate effective_start = EffectiveAlrTargetRate(start);
+    alr_detector_->SetEstimatedBitrate(static_cast<int>(
+        (std::min<int64_t>)(effective_start.bps(),
+                            (std::numeric_limits<int>::max)())));
+  }
   probe_controller_->Reset(at_time);
   loss_tracker_.Reset(at_time);
   pending_relay_probe_.reset();
@@ -416,6 +423,30 @@ void CongestionControl::ResetDirectFeedback() {
 
 void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
   probe_controller_->SetMaxTotalAllocatedBitrate(bitrate);
+}
+
+DataRate CongestionControl::EffectiveAlrTargetRate(DataRate target_rate) const {
+  if (video_rate_ceiling_ && video_rate_ceiling_->IsFinite() &&
+      *video_rate_ceiling_ > DataRate::Zero()) {
+    return (std::min)(target_rate, *video_rate_ceiling_);
+  }
+  return target_rate;
+}
+
+void CongestionControl::SetVideoRateCeiling(DataRate ceiling) {
+  std::optional<DataRate> next;
+  if (ceiling.IsFinite() && ceiling > DataRate::Zero()) {
+    next = ceiling;
+  }
+  if (video_rate_ceiling_ == next) return;
+  video_rate_ceiling_ = next;
+  if (alr_detector_ && last_loss_based_target_rate_ > DataRate::Zero()) {
+    const DataRate effective =
+        EffectiveAlrTargetRate(last_loss_based_target_rate_);
+    alr_detector_->SetEstimatedBitrate(static_cast<int>(
+        (std::min<int64_t>)(effective.bps(),
+                            (std::numeric_limits<int>::max)())));
+  }
 }
 
 void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
@@ -981,13 +1012,15 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   // Pace a refresh against the observed delivery rate while the GCC
   // estimate is stale. A sparse ACK rate is not a capacity measurement:
   // allow for a refresh burst and leave the BWE untouched.
+  const DataRate effective_target_rate =
+      EffectiveAlrTargetRate(loss_based_target_rate);
   const DataRate old_limit = alr_pacing_limit_;
   alr_pacing_limit_ = DataRate::PlusInfinity();
   if (hold && in_alr && at_time < alr_queue_until_ && starting_rate_) {
     const auto ack = acknowledged_bitrate_estimator_->bitrate();
-    if (ack && *ack * 2 < loss_based_target_rate &&
-        loss_based_target_rate > *starting_rate_)
-      alr_pacing_limit_ = std::max(*starting_rate_, *ack * 1.25);
+    if (ack && *ack * 2 < effective_target_rate &&
+        effective_target_rate > *starting_rate_)
+      alr_pacing_limit_ = (std::max)(*starting_rate_, *ack * 1.25);
   }
 
   if (auto resume = VideoResumeLimit(at_time))
@@ -1032,25 +1065,35 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
             ? kDirectRttHeadroom
             : kLowQueueDelay;
     const bool untested = starting_rate_ &&
-        loss_based_target_rate > *starting_rate_ * 2 &&
+        effective_target_rate > *starting_rate_ * 2 &&
         queue_delay > untested_queue_threshold &&
         !last_transient_rtt_spike_;
     const bool severe_queue =
         queue_delay > TimeDelta::Millis(35) && !last_transient_rtt_spike_;
     if (starting_rate_ && (lossy || untested || severe_queue)) {
       const auto ack = acknowledged_bitrate_estimator_->bitrate();
-      if (ack && *ack * 4 < loss_based_target_rate &&
+      if (ack && *ack * 4 < effective_target_rate &&
           (untested || *ack * 5 < *starting_rate_ || recent.lost ||
            delivery_limiter_.ReorderingWithoutBacklog(at_time))) {
         const auto allowance = untested && !lossy
                                    ? *starting_rate_
-                                   : std::min(*starting_rate_, kRefreshAllowance);
-        const DataRate capped_rate = std::max(allowance, *ack * 2);
-        alr_pacing_limit_ = std::min(alr_pacing_limit_, capped_rate);
-        // Synchronize encoder pushback whenever ALR actively caps pacing so a
-        // high-rate encoder does not flood a throttled pacer and stall admission.
-        pushback_target_rate =
-            std::min(pushback_target_rate, capped_rate);
+                                   : (std::min)(*starting_rate_, kRefreshAllowance);
+        const DataRate capped_rate = (std::max)(allowance, *ack * 2);
+        alr_pacing_limit_ = (std::min)(alr_pacing_limit_, capped_rate);
+        // Keep alr_pacing_limit_ as a smooth pacer/encoder recovery guardrail,
+        // but only apply CWND pushback (which drops frames and cuts the
+        // already-capped encoder budget a second time) on genuine overuse or
+        // sustained high packet loss.
+        const bool real_overuse =
+            delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
+        const bool high_loss =
+            (recent.packets >= 40 && recent.lost >= 3 &&
+             recent.lost * 20 >= recent.packets) ||
+            fraction_loss >= 13;
+        if (real_overuse || high_loss) {
+          pushback_target_rate =
+              (std::min)(pushback_target_rate, capped_rate);
+        }
       }
     }
   }
@@ -1151,33 +1194,44 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   last_adaptive_burst_enabled_ = adaptive_burst_enabled;
   last_burst_backoff_ = burst_backoff;
 
+  const DataRate cwnd_base_rate = effective_target_rate;
+  const DataRate effective_pushback = (std::min)(
+      pushback_target_rate,
+      (std::max)(min_data_rate_, cwnd_base_rate * encoding_rate_ratio_));
+  const double cwnd_reduce_ratio =
+      cwnd_base_rate.IsZero()
+          ? 0.0
+          : std::clamp(1.0 - effective_pushback.bps<double>() /
+                                 cwnd_base_rate.bps<double>(),
+                       0.0, 1.0);
+
   if ((loss_based_target_rate != last_loss_based_target_rate_) ||
       cause_changed || in_alr != last_reported_in_alr_ ||
       (loss_based_state != last_loss_base_state_) ||
       (fraction_loss != last_estimated_fraction_loss_) ||
       (round_trip_time != last_estimated_round_trip_time_) ||
       (pushback_target_rate != last_pushback_target_rate_) ||
+      (cwnd_reduce_ratio != last_cwnd_reduce_ratio_) ||
       (stable_target_rate != last_stable_target_rate_)) {
     last_loss_based_target_rate_ = loss_based_target_rate;
     last_pushback_target_rate_ = pushback_target_rate;
+    last_cwnd_reduce_ratio_ = cwnd_reduce_ratio;
     last_estimated_fraction_loss_ = fraction_loss;
     last_estimated_round_trip_time_ = round_trip_time;
     last_stable_target_rate_ = stable_target_rate;
     last_loss_base_state_ = loss_based_state;
     last_reported_in_alr_ = in_alr;
 
-    alr_detector_->SetEstimatedBitrate(loss_based_target_rate.bps());
+    alr_detector_->SetEstimatedBitrate(static_cast<int>(
+        (std::min<int64_t>)(effective_target_rate.bps(),
+                            (std::numeric_limits<int>::max)())));
 
     TimeDelta bwe_period = delay_based_bwe_->GetExpectedBwePeriod();
 
     TargetTransferRate target_rate_msg;
     target_rate_msg.at_time = at_time;
     target_rate_msg.target_rate = loss_based_target_rate;
-    target_rate_msg.cwnd_reduce_ratio =
-        loss_based_target_rate.IsZero()
-            ? 0.0
-            : 1.0 - pushback_target_rate.bps<double>() /
-                        loss_based_target_rate.bps<double>();
+    target_rate_msg.cwnd_reduce_ratio = cwnd_reduce_ratio;
     target_rate_msg.stable_target_rate = stable_target_rate;
     target_rate_msg.network_estimate.at_time = at_time;
     target_rate_msg.network_estimate.bandwidth = loss_based_target_rate;

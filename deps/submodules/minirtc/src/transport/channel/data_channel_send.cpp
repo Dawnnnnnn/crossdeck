@@ -38,6 +38,7 @@ DataChannelSend::DataChannelSend(
       bulk_(use_reliable && IsBulkDataChannel(channel_name)),
       ice_agent_(ice_agent),
       ice_io_statistics_(ice_io_statistics),
+      bulk_pacer_(bulk_ ? bulk_pacer : nullptr),
       rtp_data_sender_(std::make_shared<RtpDataSender>(
           data_queue, ice_io_statistics, bulk_, std::move(bulk_pacer))) {}
 
@@ -87,9 +88,9 @@ int DataChannelSend::SendReliableData(const char* data, size_t size) {
     if (pending + segments > 2 * kBulkWindowSegments) return MiniRtcSendWouldBlock;
     // After an idle second, probe again before reusing a fast path's rate.
     if (!pending && now - kcp_->current >= 1000) {
-      bulk_rate_ = kInitialBulkBytesPerSecond;
+      bulk_rate_state_ = {};
       baseline_rtt_ = 0;
-      bulk_startup_ = true;
+      bulk_throttled_in_sample_ = false;
     }
   }
   int ret = ikcp_send(kcp_, data, static_cast<int>(size));
@@ -212,6 +213,7 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   if (!ikcp_waitsnd(kcp_)) {
     sample_start_.reset();
     delivered_bytes_ = 0;
+    bulk_throttled_in_sample_ = false;
     return;
   }
   const int32_t rtt = kcp_->rx_srtt;
@@ -225,11 +227,17 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
     recent_min_rtt_ = rtt;
     rtt_window_start_ = now;
   }
-  recent_min_rtt_ = std::min(recent_min_rtt_, rtt);
-  baseline_rtt_ = std::min(baseline_rtt_, rtt);
+  recent_min_rtt_ = (std::min)(recent_min_rtt_, rtt);
+  baseline_rtt_ = (std::min)(baseline_rtt_, rtt);
   // Keep KCP's 30 ms low-latency RTO floor as headroom above the path RTT
   // so a video burst need not trigger a burst of file retransmissions.
   kcp_->rx_minrto = baseline_rtt_ + 30;
+
+  const bool externally_throttled =
+      bulk_paused_ ||
+      (bulk_pacer_ &&
+       bulk_pacer_->IsThrottling(GetSsrc(), bulk_rate_state_.rate));
+  if (externally_throttled) bulk_throttled_in_sample_ = true;
 
   // The first ACK establishes the left edge of the delivery interval.
   if (!sample_start_) {
@@ -238,30 +246,29 @@ void DataChannelSend::UpdateBulkRateLocked(uint32_t now, unsigned delivered) {
   }
   delivered_bytes_ += uint64_t(delivered) * kcp_->mss;
   const uint32_t elapsed = now - *sample_start_;
-  const int sample_ms = std::clamp(rtt, bulk_startup_ ? 4 : 40, 250);
+  const int sample_ms =
+      std::clamp(rtt, bulk_rate_state_.startup ? 4 : 40, 250);
   if (elapsed < static_cast<uint32_t>(sample_ms)) return;
 
   const uint64_t rate = delivered_bytes_ * 1000 / elapsed;
   sample_start_ = now;
   delivered_bytes_ = 0;
-  const int margin = std::clamp(baseline_rtt_ / 4, 10, 20);
-  if (rtt > baseline_rtt_ + margin) {
-    // Leave room for interactive traffic and use smaller probes after a cut.
-    bulk_startup_ = false;
-    bulk_rate_ = std::clamp<uint64_t>(rate * 85 / 100, 64 * 1024, bulk_rate_);
-  } else if (!bulk_paused_ && kcp_->nsnd_que) {
-    // Grow only on demonstrated delivery. A short RTT alone says nothing
-    // about capacity, particularly on a bandwidth-limited local link.
-    const unsigned gain = bulk_startup_ ? (rtt < 10 ? 150 : 130) : 106;
-    const auto target = std::min<uint64_t>(bulk_rate_, rate) * gain / 100;
-    bulk_rate_ = std::clamp<uint64_t>(target, bulk_rate_, 512ULL * 1024 * 1024);
-  }
+  UpdateBulkDeliveryRate(bulk_rate_state_, rtt, baseline_rtt_, rate,
+                         kcp_->nsnd_que != 0,
+                         externally_throttled || bulk_throttled_in_sample_);
+  bulk_throttled_in_sample_ = externally_throttled;
 }
 
 void DataChannelSend::FlushBulkLocked(uint32_t now) {
-  const auto allowance = rtp_data_sender_->BulkAllowance(bulk_rate_, kcp_->mtu);
+  const auto allowance =
+      rtp_data_sender_->BulkAllowance(bulk_rate_state_.rate, kcp_->mtu);
   if (!allowance) return;
   bulk_paused_ = *allowance == 0;
+  if (bulk_paused_ ||
+      (bulk_pacer_ &&
+       bulk_pacer_->IsThrottling(GetSsrc(), bulk_rate_state_.rate))) {
+    bulk_throttled_in_sample_ = true;
+  }
   // A zero allowance still services KCP timers for outstanding segments.
   if (bulk_paused_ && !kcp_->nsnd_buf) return;
   // Start KCP's retransmission clock close to the actual socket send. Leave

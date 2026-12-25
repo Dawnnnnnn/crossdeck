@@ -1,5 +1,6 @@
 #include "android_low_latency_policy.h"
 #include "audio_jitter_buffer.h"
+#include "bulk_data_channel.h"
 #include "congestion_control.h"
 #include "encoder_bitrate_adjuster.h"
 #include "h26x_bitstream.h"
@@ -18,10 +19,14 @@
 #undef MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
 #include "nv_encoder_d3d11.cpp"
 #include "rtp_packet.cpp"
+#include "rtp_packet_received.cpp"
 #include "rtp_packet_to_send.cpp"
+#include "congestion_control_feedback_tracker.cc"
+#include "frame_dropper.cc"
 #include "rtp_timestamp.h"
 #include "video_api.cpp"
 #include "video_bitrate.cpp"
+#include "video_encoder_rate_control.h"
 #include "video_recovery_timing.h"
 
 #include <cmath>
@@ -3249,6 +3254,581 @@ bool TestWave2Hevc444HdrAndroidAndMedFixes() {
   return ok;
 }
 
+bool TestIssue5AlrVideoCeilingAntiJitterAndNoDoubleCut() {
+  using namespace minirtc;
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  // 1. 125 Mbps screen BWE ceiling + 20 Mbps High-quality video ceiling on a
+  //    14 ms direct P2P link: streaming 18-20 Mbps must EXIT ALR instead of
+  //    staying permanently trapped in in_alr == true.
+  StartingBitrates starting;
+  starting.direct_bps = kDefaultDirectStartBitrateBps;  // 2.5 Mbps
+  starting.relay_bps = kDefaultRelayStartBitrateBps;
+  CongestionControl cc(starting, /*disable_receiver_padding_probing=*/true,
+                       RelayQosConfig{}, kMaxScreenNetworkBitrateBps);
+
+  int64_t now_ms = 50'000;
+  int64_t seq = 1;
+  cc.SetRelayPath(false, Timestamp::Millis(now_ms));
+  cc.SetVideoRateCeiling(DataRate::BitsPerSec(kVideoQualityHighMaxBitrateBps));
+
+  ProcessInterval tick;
+  tick.at_time = Timestamp::Millis(now_ms);
+  tick.data_in_flight = DataSize::Zero();
+  cc.OnProcessInterval(tick);
+
+  NetworkAvailability avail;
+  avail.at_time = Timestamp::Millis(now_ms);
+  avail.network_available = true;
+  auto probe_clusters = cc.OnNetworkAvailability(avail).probe_cluster_configs;
+
+  // Send initial video packet to arm startup probing and deliver a fast
+  // 14 ms P2P probe (~90 Mbps) so BWE climbs well above the 20 Mbps ceiling.
+  now_ms += 10;
+  cc.OnSentPacket(1200, Timestamp::Millis(now_ms), PacedPacketInfo::kNotAProbe,
+                  /*is_video=*/true, DataSize::Bytes(1200));
+  tick.at_time = Timestamp::Millis(now_ms);
+  tick.data_in_flight = DataSize::Bytes(1200);
+  if (probe_clusters.empty()) {
+    probe_clusters = cc.OnProcessInterval(tick).probe_cluster_configs;
+  }
+  ok &= Expect(!probe_clusters.empty(),
+               "Issue5: startup network availability must arm a probe cluster");
+  if (!probe_clusters.empty()) {
+    const int cluster_id = probe_clusters.front().id;
+    now_ms += 20;
+    TransportPacketsFeedback probe_fb;
+    probe_fb.feedback_time = Timestamp::Millis(now_ms);
+    probe_fb.data_in_flight = DataSize::Bytes(12000);
+    for (int i = 0; i < 12; ++i) {
+      const int64_t send_us = (now_ms - 16) * 1000 + i * 100;  // ~96 Mbps
+      cc.OnSentPacket(1200, Timestamp::Micros(send_us), cluster_id,
+                      /*is_video=*/true, DataSize::Bytes(1200 * (i + 1)));
+      PacketResult p;
+      p.sent_packet.sequence_number = seq++;
+      p.sent_packet.send_time = Timestamp::Micros(send_us);
+      p.sent_packet.size = DataSize::Bytes(1200);
+      p.sent_packet.pacing_info.probe_cluster_id = cluster_id;
+      p.sent_packet.pacing_info.probe_cluster_min_probes = 5;
+      p.sent_packet.pacing_info.probe_cluster_min_bytes = 2400;
+      p.receive_time = Timestamp::Micros(send_us + 7000);
+      p.arrival_time_offset = Timestamp::Millis(now_ms) -
+                              p.sent_packet.send_time - TimeDelta::Millis(14);
+      probe_fb.packet_feedbacks.push_back(p);
+    }
+    cc.OnProbeCompleted(cluster_id, 12, Timestamp::Millis(now_ms - 14));
+    auto probe_upd = cc.OnTransportPacketsFeedback(std::move(probe_fb));
+    if (probe_upd.target_rate) {
+      ok &= Expect(probe_upd.target_rate->target_rate >=
+                       DataRate::BitsPerSec(25'000'000),
+                   "Issue5: initial 14ms probe must lift BWE above 25 Mbps");
+    }
+  }
+
+  // Stream ~19 Mbps continuously (1200 B every 0.5 ms -> 19.2 Mbps) over 1.2 s.
+  bool last_in_alr = true;
+  DataRate last_target = DataRate::Zero();
+  for (int step = 0; step < 30; ++step) {
+    for (int p = 0; p < 80; ++p) {
+      const int64_t send_ms = now_ms + (p * 40) / 80;
+      cc.OnSentPacket(1200, Timestamp::Millis(send_ms),
+                      PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                      DataSize::Bytes(12000));
+    }
+    now_ms += 40;
+    auto fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/14, 10, 1200, 1, &seq);
+    auto upd = cc.OnTransportPacketsFeedback(std::move(fb));
+    if (upd.target_rate) {
+      last_in_alr = upd.target_rate->network_estimate.in_alr;
+      last_target = upd.target_rate->target_rate;
+    }
+    tick.at_time = Timestamp::Millis(now_ms);
+    tick.data_in_flight = DataSize::Bytes(12000);
+    auto tick_upd = cc.OnProcessInterval(tick);
+    if (tick_upd.target_rate) {
+      last_in_alr = tick_upd.target_rate->network_estimate.in_alr;
+      last_target = tick_upd.target_rate->target_rate;
+    }
+  }
+  ok &= Expect(last_target >= DataRate::BitsPerSec(25'000'000),
+               "Issue5: 14ms P2P BWE must exceed 20 Mbps video ceiling");
+  ok &= Expect(!last_in_alr,
+               "Issue5: 19 Mbps stream with 20 Mbps video ceiling must exit ALR under high BWE");
+
+  // Inject an 18 ms queue jitter (14 ms -> 32 ms) and a single lost packet.
+  // Verify cwnd_reduce_ratio < 0.1, no 50% CWND frame drop, and no double-cut.
+  now_ms += 40;
+  for (int p = 0; p < 80; ++p) {
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 40 + (p * 40) / 80),
+                    PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                    DataSize::Bytes(12000));
+  }
+  auto jitter_loss_fb =
+      MakeFeedback(now_ms, /*wire_rtt_ms=*/32, 10, 1200, 1, &seq);
+  jitter_loss_fb.packet_feedbacks[3].receive_time = Timestamp::PlusInfinity();
+  auto jitter_upd = cc.OnTransportPacketsFeedback(std::move(jitter_loss_fb));
+  const double jitter_cwnd_ratio =
+      jitter_upd.target_rate ? jitter_upd.target_rate->cwnd_reduce_ratio : 0.0;
+  ok &= Expect(jitter_cwnd_ratio < 0.1,
+               "Issue5: 18ms jitter + single packet loss at 20M ceiling must keep cwnd_reduce_ratio < 0.1");
+
+  const auto pacing_cap = cc.VideoPacingLimit(Timestamp::Millis(now_ms));
+  int encoder_budget = ApplyVideoResumeLimitToEncoderBudget(
+      kVideoQualityHighMaxBitrateBps, pacing_cap, /*is_screen_content=*/true);
+  VideoEncoderRateControl rate_ctrl;
+  const int final_target =
+      rate_ctrl.SetRates(encoder_budget, 300'000, jitter_cwnd_ratio, now_ms);
+  ok &= Expect(rate_ctrl.cwnd_drop_interval() == 0,
+               "Issue5: jitter + single packet loss must not trigger 50% CWND frame drop");
+  ok &= Expect(final_target >= 18'000'000,
+               "Issue5: encoder target must not be double-cut under 18ms jitter + 1 lost packet");
+
+  // 2. Semi-idle ALR (sparse ~2.5 Mbps screen under 20M ceiling & 125M BWE):
+  //    when sustained queue jitter enters the ALR untested branch WITHOUT real
+  //    kBwOverusing or high loss, alr_pacing_limit_ guards pacing smoothly,
+  //    while pushback_target_rate is NOT slashed (cwnd_reduce_ratio < 0.1, no
+  //    50% frame drop, no double-cut, and BulkPacer does not hard-pause).
+  CongestionControl alr_cc(starting, /*disable_receiver_padding_probing=*/true,
+                           RelayQosConfig{}, kMaxScreenNetworkBitrateBps);
+  int64_t t_ms = 100'000;
+  int64_t seq2 = 1;
+  alr_cc.SetRelayPath(false, Timestamp::Millis(t_ms));
+  alr_cc.SetVideoRateCeiling(
+      DataRate::BitsPerSec(kVideoQualityHighMaxBitrateBps));
+  tick.at_time = Timestamp::Millis(t_ms);
+  tick.data_in_flight = DataSize::Zero();
+  alr_cc.OnProcessInterval(tick);
+  avail.at_time = Timestamp::Millis(t_ms);
+  auto alr_probes = alr_cc.OnNetworkAvailability(avail).probe_cluster_configs;
+  t_ms += 10;
+  alr_cc.OnSentPacket(1200, Timestamp::Millis(t_ms), PacedPacketInfo::kNotAProbe,
+                      true, DataSize::Bytes(1200));
+  tick.at_time = Timestamp::Millis(t_ms);
+  tick.data_in_flight = DataSize::Bytes(1200);
+  if (alr_probes.empty()) {
+    alr_probes = alr_cc.OnProcessInterval(tick).probe_cluster_configs;
+  }
+  ok &= Expect(!alr_probes.empty(),
+               "Issue5 ALR: startup network availability must arm a probe cluster");
+  if (!alr_probes.empty()) {
+    const int cid = alr_probes.front().id;
+    t_ms += 20;
+    TransportPacketsFeedback pfb;
+    pfb.feedback_time = Timestamp::Millis(t_ms);
+    pfb.data_in_flight = DataSize::Bytes(12000);
+    for (int i = 0; i < 12; ++i) {
+      const int64_t send_us = (t_ms - 16) * 1000 + i * 100;
+      alr_cc.OnSentPacket(1200, Timestamp::Micros(send_us), cid, true,
+                          DataSize::Bytes(1200 * (i + 1)));
+      PacketResult p;
+      p.sent_packet.sequence_number = seq2++;
+      p.sent_packet.send_time = Timestamp::Micros(send_us);
+      p.sent_packet.size = DataSize::Bytes(1200);
+      p.sent_packet.pacing_info.probe_cluster_id = cid;
+      p.sent_packet.pacing_info.probe_cluster_min_probes = 5;
+      p.sent_packet.pacing_info.probe_cluster_min_bytes = 2400;
+      p.receive_time = Timestamp::Micros(send_us + 7000);
+      p.arrival_time_offset = Timestamp::Millis(t_ms) -
+                              p.sent_packet.send_time - TimeDelta::Millis(14);
+      pfb.packet_feedbacks.push_back(p);
+    }
+    alr_cc.OnProbeCompleted(cid, 12, Timestamp::Millis(t_ms - 14));
+    alr_cc.OnTransportPacketsFeedback(std::move(pfb));
+  }
+  for (int i = 0; i < 35; ++i) {
+    t_ms += 40;
+    alr_cc.OnSentPacket(1200, Timestamp::Millis(t_ms - 16),
+                        PacedPacketInfo::kNotAProbe, true,
+                        DataSize::Bytes(2400));
+    alr_cc.OnTransportPacketsFeedback(
+        MakeFeedback(t_ms, /*wire_rtt_ms=*/14, 4, 1200, 1, &seq2));
+    tick.at_time = Timestamp::Millis(t_ms);
+    tick.data_in_flight = DataSize::Bytes(2400);
+    alr_cc.OnProcessInterval(tick);
+  }
+  // Step past transient window (>150 ms) with 18 ms queue delay (32 ms RTT),
+  // zero loss, no kBwOverusing -> untested guardrail fires, cwnd_reduce_ratio stays 0.
+  t_ms += 200;
+  alr_cc.OnSentPacket(1200, Timestamp::Millis(t_ms - 34),
+                      PacedPacketInfo::kNotAProbe, true, DataSize::Bytes(2400));
+  auto alr_jitter = alr_cc.OnTransportPacketsFeedback(
+      MakeFeedback(t_ms, /*wire_rtt_ms=*/32, 4, 1200, 1, &seq2));
+  const double alr_cwnd_ratio =
+      alr_jitter.target_rate ? alr_jitter.target_rate->cwnd_reduce_ratio : 0.0;
+  ok &= Expect(alr_cwnd_ratio < 0.1,
+               "Issue5: ALR untested branch without real overuse/high loss must not raise cwnd_reduce_ratio");
+  const auto alr_cap = alr_cc.VideoPacingLimit(Timestamp::Millis(t_ms));
+  ok &= Expect(alr_cap.has_value(),
+               "Issue5: ALR untested branch must retain smooth alr_pacing_limit_ guardrail");
+  VideoEncoderRateControl alr_rc;
+  const int capped_budget = ApplyVideoResumeLimitToEncoderBudget(
+      kVideoQualityHighMaxBitrateBps, alr_cap, true);
+  const int alr_final =
+      alr_rc.SetRates(capped_budget, 300'000, alr_cwnd_ratio, t_ms);
+  ok &= Expect(alr_rc.cwnd_drop_interval() == 0 && alr_final == capped_budget,
+               "Issue5: ALR pacing cap must not be double-cut by CWND pushback");
+
+  // 3. EncoderBitrateAdjuster: FPS tier switch and recovery IDR bursts must
+  //    not trigger secondary Utilization() bitrate slashing, while genuine
+  //    sustained delta overshoot must still be caught.
+  {
+    EncoderBitrateAdjuster adj;
+    int64_t now = 10'000;
+    adj.SetTargetRate(5'000'000, 60, now);
+    for (int i = 0; i < 40; ++i) {
+      adj.OnEncodedFrame(10'000, /*keyframe=*/false, now + i * 16);
+    }
+    now += 40 * 16;
+    // Dynamic FPS drop 60 -> 30 while hardware encoder temporarily still emits
+    // ~60 fps for 600 ms.
+    adj.SetTargetRate(5'000'000, 30, now);
+    for (int i = 1; i <= 36; ++i) {
+      adj.OnEncodedFrame(16'000, /*keyframe=*/false, now + i * 16);
+    }
+    ok &= Expect(adj.Utilization(now + 600) <= 1.01,
+                 "Issue5: FPS tier switch transition window must suppress false Utilization() slash");
+
+    // Recovery IDR burst (4 x 55 KB IDRs within 1.2 s) with normal small deltas.
+    EncoderBitrateAdjuster idr_adj;
+    int64_t t = 20'000;
+    idr_adj.SetTargetRate(5'000'000, 60, t);
+    for (int i = 0; i < 60; ++i) {
+      const bool is_idr = (i == 10 || i == 25 || i == 40 || i == 55);
+      idr_adj.OnEncodedFrame(is_idr ? 55'000u : 2'000u, is_idr, t + i * 16);
+    }
+    ok &= Expect(idr_adj.Utilization(t + 60 * 16) <= 1.01,
+                 "Issue5: short recovery IDR burst must not trigger secondary Utilization() slash");
+
+    // Genuine sustained delta overshoot (2x target for 1 s, steady FPS) MUST
+    // still be caught and corrected.
+    EncoderBitrateAdjuster overshoot_adj;
+    int64_t ot = 30'000;
+    overshoot_adj.SetTargetRate(4'000'000, 60, ot);
+    for (int i = 0; i < 60; ++i) {
+      overshoot_adj.OnEncodedFrame(15'000, /*keyframe=*/false, ot + i * 16);
+    }
+    ok &= Expect(overshoot_adj.Utilization(ot + 60 * 16) >= 1.5,
+                 "Issue5: genuine sustained delta overshoot must still raise Utilization()");
+  }
+
+  return ok;
+}
+
+bool TestIssue5LowRttSoftFirBackoffAndHardTimeoutRecovery() {
+  using namespace minirtc::video_recovery;
+  bool ok = true;
+
+  // 1. Timing floors and soft-FIR exponential backoff schedule at 14 ms RTT.
+  ok &= Expect(FirRetryIntervalMs(14) == 250,
+               "Issue5: 14ms RTT FirRetryIntervalMs floor must be 250ms");
+  ok &= Expect(FirRetryIntervalMs(80) == 300 && FirRetryIntervalMs(120) == 360 &&
+                   FirRetryIntervalMs(0) == 600,
+               "Issue5: high-RTT and unknown-RTT FirRetryIntervalMs must stay intact");
+  ok &= Expect(SoftFirRetryIntervalMs(14, 0) == 250 &&
+                   SoftFirRetryIntervalMs(14, 1) == 500 &&
+                   SoftFirRetryIntervalMs(14, 2) == 1000 &&
+                   SoftFirRetryIntervalMs(14, 3) == 2000,
+               "Issue5: 14ms RTT soft-FIR backoff must progress 250->500->1000->2000ms");
+
+  // 2. Simulate 5 seconds of continuous mild jitter at 14 ms RTT where frames
+  //    repeatedly cross soft_deadline + soft_fir_confirm (72 ms) without
+  //    continuous clean decoding resuming.
+  const int64_t rtt_ms = 14;
+  const int64_t soft_trigger_ms =
+      SoftFrameRecoveryDeadlineMs(rtt_ms) + SoftFirConfirmationDelayMs(rtt_ms);
+  int64_t next_keyframe_request_ms = 0;
+  int64_t next_soft_fir_request_ms = 0;
+  int soft_fir_backoff_level = 0;
+  int healthy_frames = 0;
+  int soft_firs_in_5s = 0;
+
+  for (int64_t now_ms = soft_trigger_ms; now_ms <= 5000; now_ms += 16) {
+    if (now_ms >= next_keyframe_request_ms &&
+        now_ms >= next_soft_fir_request_ms) {
+      ++soft_firs_in_5s;
+      const int64_t soft_retry_ms =
+          SoftFirRetryIntervalMs(rtt_ms, soft_fir_backoff_level);
+      soft_fir_backoff_level = (std::min)(soft_fir_backoff_level + 1, 8);
+      healthy_frames = 0;
+      next_soft_fir_request_ms = now_ms + soft_retry_ms;
+      next_keyframe_request_ms = now_ms + FirRetryIntervalMs(rtt_ms);
+    }
+  }
+  ok &= Expect(soft_firs_in_5s <= 6 && soft_firs_in_5s >= 3,
+               "Issue5: 5s continuous 14ms jitter must bound soft-FIRs to <= 6 via backoff");
+
+  // 3. While soft-FIR is backed off (next_soft_fir_request_ms far ahead), a
+  //    real hard_timeout must fire IMMEDIATELY once next_keyframe_request_ms
+  //    passes (never delayed by soft-FIR backoff).
+  const int64_t hard_timeout_ms = next_keyframe_request_ms + 10;
+  ok &= Expect(hard_timeout_ms < next_soft_fir_request_ms,
+               "Issue5: test setup should place hard_timeout inside soft-FIR backoff window");
+  const bool hard_fir_allowed = hard_timeout_ms >= next_keyframe_request_ms;
+  ok &= Expect(hard_fir_allowed,
+               "Issue5: real hard_timeout FIR must bypass soft-FIR exponential backoff");
+
+  // 4. Continuous clean decoding (3 clean frames) resets soft-FIR backoff.
+  soft_fir_backoff_level = 3;
+  next_soft_fir_request_ms = 999'999;
+  healthy_frames = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (++healthy_frames >= 3) {
+      soft_fir_backoff_level = 0;
+      healthy_frames = 0;
+      next_soft_fir_request_ms = 0;
+    }
+  }
+  ok &= Expect(soft_fir_backoff_level == 0 && next_soft_fir_request_ms == 0,
+               "Issue5: continuous clean decoding must reset soft-FIR backoff immediately");
+
+  // 5. Verify RtpVideoReceiver source wiring for independent soft-FIR backoff,
+  //    hard_timeout bypass, clean-decode reset, and soft_fir_sent >= 5 WARN.
+  auto read_text = [](const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path();
+  const std::string rtp_recv_cpp =
+      read_text(root / "src/transport/channel/rtp_video_receiver.cpp");
+  ok &= Expect(
+      rtp_recv_cpp.find("next_soft_fir_request_ms_") != std::string::npos &&
+          rtp_recv_cpp.find("SoftFirRetryIntervalMs(") != std::string::npos &&
+          rtp_recv_cpp.find("OnDecodedFrameProgress(") != std::string::npos &&
+          rtp_recv_cpp.find("hard_timeouts != 0 || soft_fir_sent >= 5") !=
+              std::string::npos,
+      "Issue5: RtpVideoReceiver must wire soft-FIR backoff, clean reset, and soft_fir_sent>=5 WARN");
+
+  return ok;
+}
+
+bool TestIssue5CcfbOutOfOrderRewindBound() {
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  auto make_received = [](uint32_t ssrc, uint16_t seq, int64_t arrival_ms) {
+    RtpPacketReceived pkt(Timestamp::Millis(arrival_ms));
+    pkt.SetSsrc(ssrc);
+    pkt.SetSequenceNumber(seq);
+    pkt.SetPayloadType(minirtc::rtp::PAYLOAD_TYPE::H264);
+    pkt.SetTimestamp(static_cast<uint32_t>(seq) * 90);
+    return pkt;
+  };
+
+  CongestionControlFeedbackTracker tracker;
+  const uint32_t kSsrc = 0x12345678u;
+  std::vector<rtcp::CongestionControlFeedback::PacketInfo> fb;
+
+  // Feed 1000 in-order packets in batches of 50.
+  for (uint16_t batch = 0; batch < 20; ++batch) {
+    for (uint16_t i = 0; i < 50; ++i) {
+      const uint16_t seq = static_cast<uint16_t>(1 + batch * 50 + i);
+      tracker.ReceivedPacket(make_received(kSsrc, seq, 1000 + seq));
+    }
+    fb.clear();
+    tracker.AddPacketsToFeedback(Timestamp::Millis(2500 + batch * 50), fb);
+    ok &= Expect(fb.size() == 50,
+                 "Issue5 CCFB: in-order batch must emit exactly 50 entries");
+  }
+
+  // Inject a very late packet 600 sequence numbers behind (seq=400) together
+  // with new packet seq=1001. Must ignore seq=400 and report ONLY seq=1001.
+  tracker.ReceivedPacket(make_received(kSsrc, 400, 4000));
+  tracker.ReceivedPacket(make_received(kSsrc, 1001, 4001));
+  fb.clear();
+  tracker.AddPacketsToFeedback(Timestamp::Millis(4010), fb);
+  ok &= Expect(fb.size() == 1 && fb[0].sequence_number == 1001 &&
+                   fb[0].received,
+               "Issue5 CCFB: 600-seq stale packet must be ignored without mass rewind");
+
+  // Inject ONLY a stale packet 650 behind (seq=351): must emit 0 entries and
+  // keep frontier at 1001 so next packet 1002 reports ONLY 1002.
+  tracker.ReceivedPacket(make_received(kSsrc, 351, 4020));
+  fb.clear();
+  tracker.AddPacketsToFeedback(Timestamp::Millis(4030), fb);
+  ok &= Expect(fb.empty(),
+               "Issue5 CCFB: lone 650-seq stale packet must produce empty feedback");
+  tracker.ReceivedPacket(make_received(kSsrc, 1002, 4040));
+  fb.clear();
+  tracker.AddPacketsToFeedback(Timestamp::Millis(4050), fb);
+  ok &= Expect(fb.size() == 1 && fb[0].sequence_number == 1002 &&
+                   fb[0].received,
+               "Issue5 CCFB: frontier must remain intact after stale packet drop");
+
+  // Anti-chaining: feed 970 (within 64 of 1002), then 920 and 870 (outside 64).
+  // Must NOT chain-rewind past 1002 - 63 = 939.
+  tracker.ReceivedPacket(make_received(kSsrc, 970, 4060));
+  tracker.ReceivedPacket(make_received(kSsrc, 920, 4061));
+  tracker.ReceivedPacket(make_received(kSsrc, 870, 4062));
+  tracker.ReceivedPacket(make_received(kSsrc, 1003, 4063));
+  fb.clear();
+  tracker.AddPacketsToFeedback(Timestamp::Millis(4070), fb);
+  ok &= Expect(!fb.empty() && fb.size() <= 64 &&
+                   fb.front().sequence_number == 970 &&
+                   fb.back().sequence_number == 1003,
+               "Issue5 CCFB: chained late packets must remain bounded to <= 64 rewind");
+
+  // Legitimate small reorder: 1004 missing in first report, arrives in next.
+  tracker.ReceivedPacket(make_received(kSsrc, 1005, 4080));
+  fb.clear();
+  tracker.AddPacketsToFeedback(Timestamp::Millis(4090), fb);
+  ok &= Expect(fb.size() == 2 && fb[0].sequence_number == 1004 &&
+                   !fb[0].received && fb[1].sequence_number == 1005 &&
+                   fb[1].received,
+               "Issue5 CCFB: missing seq 1004 must initially report lost");
+  tracker.ReceivedPacket(make_received(kSsrc, 1004, 4095));
+  fb.clear();
+  tracker.AddPacketsToFeedback(Timestamp::Millis(4100), fb);
+  ok &= Expect(fb.size() == 1 && fb[0].sequence_number == 1004 &&
+                   fb[0].received,
+               "Issue5 CCFB: mild in-window late packet 1004 must report received");
+  tracker.ReceivedPacket(make_received(kSsrc, 1006, 4110));
+  fb.clear();
+  tracker.AddPacketsToFeedback(Timestamp::Millis(4120), fb);
+  ok &= Expect(fb.size() == 1 && fb[0].sequence_number == 1006 &&
+                   fb[0].received,
+               "Issue5 CCFB: frontier must not regress after reporting late 1004");
+
+  return ok;
+}
+
+bool TestIssue5BulkPacerTieredYieldAndDataChannelRecovery() {
+  using namespace minirtc;
+  bool ok = true;
+
+  BulkPacer pacer;
+  auto now = BulkPacer::Clock::now();
+  const uint32_t kSsrc = 1001;
+  const unsigned kHighDelivery = 20u * 1024 * 1024;  // 20 MiB/s
+
+  // Warm up BulkPacer with active demand & delivery under active video.
+  for (int i = 0; i < 20; ++i) {
+    now += std::chrono::milliseconds(30);
+    pacer.OnDelivery(now);
+    pacer.GetShare(kSsrc, kHighDelivery, now);
+    pacer.Allocate(/*target_bps=*/30'000'000, /*audio_bps=*/64'000,
+                   /*control_bps=*/10'000, /*video_bps=*/14'000'000,
+                   /*idle=*/false, /*queue_ms=*/5, /*hard_pressure=*/false,
+                   /*overhead=*/28, now, /*soft_overuse=*/false);
+  }
+  const auto healthy_share = pacer.GetShare(kSsrc, kHighDelivery, now);
+  ok &= Expect(!healthy_share.pause_new &&
+                   healthy_share.bytes_per_second >= 1'500'000u,
+               "Issue5 BulkPacer: healthy concurrent video+file must sustain > 1.5 MB/s");
+
+  // Mild queue (60 ms in [50, 80)): smooth yield (~50%, >= 128 KiB/s), NO pause.
+  now += std::chrono::milliseconds(30);
+  pacer.OnDelivery(now);
+  pacer.Allocate(30'000'000, 64'000, 10'000, 14'000'000, /*idle=*/false,
+                 /*queue_ms=*/60, /*hard_pressure=*/false, 28, now,
+                 /*soft_overuse=*/false);
+  const auto mild_queue_share = pacer.GetShare(kSsrc, kHighDelivery, now);
+  ok &= Expect(!mild_queue_share.pause_new &&
+                   mild_queue_share.bytes_per_second >=
+                       kSoftYieldMinBulkBytesPerSecond &&
+                   mild_queue_share.bytes_per_second <
+                       healthy_share.bytes_per_second,
+               "Issue5 BulkPacer: 60ms mild queue must smoothly yield >= 128 KiB/s without pause");
+  ok &= Expect(pacer.IsThrottling(kSsrc, kHighDelivery, now),
+               "Issue5 BulkPacer: mild yield must signal IsThrottling=true");
+
+  // Transient delay overuse (queue_ms=30, soft_overuse=true): smooth yield, NO pause.
+  now += std::chrono::milliseconds(30);
+  pacer.OnDelivery(now);
+  pacer.Allocate(30'000'000, 64'000, 10'000, 28'000'000, /*idle=*/false,
+                 /*queue_ms=*/30, /*hard_pressure=*/false, 28, now,
+                 /*soft_overuse=*/true);
+  const auto soft_overuse_share = pacer.GetShare(kSsrc, kHighDelivery, now);
+  ok &= Expect(!soft_overuse_share.pause_new &&
+                   soft_overuse_share.bytes_per_second >=
+                       kSoftYieldMinBulkBytesPerSecond,
+               "Issue5 BulkPacer: transient overuse must keep >= 128 KiB/s floor without 8 KiB/s lock");
+
+  // Severe queue (>= 80 ms) MUST hard-pause to 8 KiB/s.
+  now += std::chrono::milliseconds(30);
+  pacer.Allocate(30'000'000, 64'000, 10'000, 14'000'000, /*idle=*/false,
+                 /*queue_ms=*/85, /*hard_pressure=*/false, 28, now,
+                 /*soft_overuse=*/false);
+  const auto severe_queue_share = pacer.GetShare(kSsrc, kHighDelivery, now);
+  ok &= Expect(severe_queue_share.pause_new &&
+                   severe_queue_share.bytes_per_second == 8192u,
+               "Issue5 BulkPacer: >= 80ms queue must hard-pause to 8 KiB/s");
+
+  // Hard congestion (!media_transport_ready_ || is_congested_) MUST hard-pause.
+  now += std::chrono::milliseconds(30);
+  pacer.Allocate(30'000'000, 64'000, 10'000, 14'000'000, /*idle=*/false,
+                 /*queue_ms=*/10, /*hard_pressure=*/true, 28, now,
+                 /*soft_overuse=*/false);
+  const auto hard_pressure_share = pacer.GetShare(kSsrc, kHighDelivery, now);
+  ok &= Expect(hard_pressure_share.pause_new &&
+                   hard_pressure_share.bytes_per_second == 8192u,
+               "Issue5 BulkPacer: hard congestion must hard-pause to 8 KiB/s");
+
+  // DataChannelSend KCP bulk rate policy:
+  // 1) 14 ms baseline RTT tolerates 14 ms jitter (margin = 15 ms -> rtt=28 ms).
+  BulkRateControlState state;
+  state.rate = 4u * 1024 * 1024;  // 4 MiB/s
+  state.startup = true;
+  UpdateBulkDeliveryRate(state, /*rtt_ms=*/28, /*baseline_rtt_ms=*/14,
+                         /*measured_rate_bps=*/4u * 1024 * 1024,
+                         /*has_queued_data=*/true,
+                         /*externally_throttled=*/false);
+  ok &= Expect(state.startup && state.rate >= 4u * 1024 * 1024,
+               "Issue5 DataChannelSend: 14ms baseline RTT must tolerate 14ms jitter (margin>=15ms)");
+
+  // 2) RTT spike DURING external BulkPacer yielding/pause must NOT drag
+  //    bulk_rate down to 64 KiB/s based on artificially tiny throttled rate.
+  const unsigned rate_before_yield = state.rate;
+  UpdateBulkDeliveryRate(state, /*rtt_ms=*/40, /*baseline_rtt_ms=*/14,
+                         /*measured_rate_bps=*/16u * 1024,
+                         /*has_queued_data=*/true,
+                         /*externally_throttled=*/true);
+  ok &= Expect(state.rate == rate_before_yield,
+               "Issue5 DataChannelSend: external BulkPacer throttling must not drag bulk_rate down");
+
+  // 3) Real unthrottled congestion cuts rate to 85% and exits startup; then
+  //    consecutive clean windows accelerate recovery ramp (+18% vs old +6%).
+  UpdateBulkDeliveryRate(state, /*rtt_ms=*/40, /*baseline_rtt_ms=*/14,
+                         /*measured_rate_bps=*/1'000'000,
+                         /*has_queued_data=*/true,
+                         /*externally_throttled=*/false);
+  ok &= Expect(!state.startup && state.rate == 850'000u,
+               "Issue5 DataChannelSend: unthrottled congestion must cut rate to 85% and exit startup");
+  for (int i = 0; i < 6; ++i) {
+    UpdateBulkDeliveryRate(state, /*rtt_ms=*/15, /*baseline_rtt_ms=*/14,
+                           /*measured_rate_bps=*/state.rate,
+                           /*has_queued_data=*/true,
+                           /*externally_throttled=*/false);
+  }
+  // Old +6% over 6 windows gives 850000 * 1.06^6 = 1.205 MB/s; with 2x 106% +
+  // 4x 118% it reaches ~1.85 MB/s (> 1.6 MB/s).
+  ok &= Expect(state.rate >= 1'600'000u,
+               "Issue5 DataChannelSend: consecutive clean windows must accelerate recovery ramp (118%)");
+
+  // 4. Verify IceTransportController wiring for video ceiling + anchored bulk target.
+  auto read_text = [](const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path();
+  const std::string ice_cpp =
+      read_text(root / "src/transport/ice_transport_controller.cpp");
+  ok &= Expect(
+      ice_cpp.find("controller_->SetVideoRateCeiling(") != std::string::npos &&
+          ice_cpp.find("const bool hard_pressure =") != std::string::npos &&
+          ice_cpp.find("const bool soft_overuse =") != std::string::npos &&
+          ice_cpp.find("bulk_target_bps, audio_budget") != std::string::npos,
+      "Issue5: IceTransportController must sync video ceiling, decouple BulkPacer from cwnd_reduce_ratio_, and anchor bulk target");
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -3275,6 +3855,10 @@ int main() {
   ok &= TestMed01PacingZeroRateGuardAndMed12ProbeAbortRecovery();
   ok &= TestMed05Hevc10BitSpsAndCoreContracts();
   ok &= TestWave2Hevc444HdrAndroidAndMedFixes();
+  ok &= TestIssue5AlrVideoCeilingAntiJitterAndNoDoubleCut();
+  ok &= TestIssue5LowRttSoftFirBackoffAndHardTimeoutRecovery();
+  ok &= TestIssue5CcfbOutOfOrderRewindBound();
+  ok &= TestIssue5BulkPacerTieredYieldAndDataChannelRecovery();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

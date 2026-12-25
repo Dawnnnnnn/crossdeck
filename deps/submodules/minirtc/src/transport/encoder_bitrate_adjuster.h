@@ -28,13 +28,24 @@ class EncoderBitrateAdjuster {
  public:
   void SetTargetRate(int bps, int fps, int64_t now_ms) {
     Advance(now_ms);
-    target_bps_ = std::max(0, bps);
-    configured_fps_ = std::max(1, fps);
+    target_bps_ = (std::max)(0, bps);
+    const int next_fps = (std::max)(1, fps);
+    if (!samples_.empty() && next_fps != configured_fps_) {
+      fps_change_grace_until_ms_ =
+          (std::max)(fps_change_grace_until_ms_, now_ms + kFpsSwitchGraceMs);
+    }
+    configured_fps_ = next_fps;
     UpdateFrameCadence(now_ms);
   }
 
   void SetFrameCadence(int fps, int cwnd_drop_interval) {
-    configured_fps_ = std::max(1, fps);
+    const int next_fps = (std::max)(1, fps);
+    if (!samples_.empty() && last_update_ms_ >= 0 &&
+        next_fps != configured_fps_) {
+      fps_change_grace_until_ms_ = (std::max)(
+          fps_change_grace_until_ms_, last_update_ms_ + kFpsSwitchGraceMs);
+    }
+    configured_fps_ = next_fps;
     cwnd_drop_interval_ = cwnd_drop_interval;
     UpdateFrameCadence(last_update_ms_);
   }
@@ -71,35 +82,79 @@ class EncoderBitrateAdjuster {
     if (ideal_bits > 0) {
       const double bits = double(bytes) * 8;
       const double excess =
-          std::min(network_buffer_bits_,
-                   std::max(0.0, network_buffer_bits_ + bits - ideal_bits));
-      factor = samples_.empty() && !keyframe ? std::max(1.0, bits / ideal_bits)
+          (std::min)(network_buffer_bits_,
+                     (std::max)(0.0, network_buffer_bits_ + bits - ideal_bits));
+      factor = samples_.empty() && !keyframe ? (std::max)(1.0, bits / ideal_bits)
                                              : 1.0 + excess / ideal_bits;
       network_buffer_bits_ += bits - excess;
     }
-    samples_.push_back({now_ms, bytes, factor, allocated_bits_, keyframe});
-    if (keyframe) last_keyframe_bytes_ = bytes;
+    const bool in_fps_transition = now_ms < fps_change_grace_until_ms_;
+    bool transient_keyframe = false;
+    if (keyframe) {
+      last_keyframe_bytes_ = bytes;
+      if (last_keyframe_ms_ >= 0 && now_ms >= last_keyframe_ms_ &&
+          now_ms - last_keyframe_ms_ <= kRecoveryIdrBurstWindowMs) {
+        transient_keyframe = true;
+        recovery_idr_grace_until_ms_ = (std::max)(
+            recovery_idr_grace_until_ms_, now_ms + kRecoveryIdrGraceMs);
+        for (auto it = samples_.rbegin(); it != samples_.rend(); ++it) {
+          if (now_ms - it->time_ms > kRecoveryIdrBurstWindowMs) break;
+          if (it->keyframe) it->transient_keyframe = true;
+        }
+      } else if (in_fps_transition) {
+        transient_keyframe = true;
+      }
+      last_keyframe_ms_ = now_ms;
+    }
+    samples_.push_back({now_ms, bytes, factor, allocated_bits_, keyframe,
+                        transient_keyframe, in_fps_transition});
     Cull(now_ms);
   }
 
   double Utilization(int64_t now_ms) {
     Advance(now_ms);
     Cull(now_ms);
-    if (samples_.size() < 3 || now_ms - samples_.front().time_ms < 500)
+    // Avoid secondary bitrate slashing while hardware VBV / frame-rate tier
+    // switches are settling.
+    if (now_ms < fps_change_grace_until_ms_) return 1;
+    auto first = samples_.begin();
+    for (auto it = samples_.begin(); it != samples_.end(); ++it) {
+      if (it->in_fps_transition) {
+        first = std::next(it);
+      }
+    }
+    const auto count = std::distance(first, samples_.end());
+    if (count < 3 || now_ms - first->time_ms < 500)
       return 1;
+    const bool in_recovery_idr_grace = now_ms < recovery_idr_grace_until_ms_;
     double produced_bits = 0;
-    for (const auto& sample : samples_)
-      produced_bits += double(sample.bytes) * 8;
+    size_t counted_frames = 0;
+    for (auto it = first; it != samples_.end(); ++it) {
+      // Do not treat short bursts of FIR-driven recovery IDRs as steady-state
+      // codec overshoot; sustained delta overshoot remains fully tracked.
+      if (it->keyframe && (it->transient_keyframe || in_recovery_idr_grace)) {
+        continue;
+      }
+      produced_bits += double(it->bytes) * 8;
+      ++counted_frames;
+    }
+    if (counted_frames < 3) return 1;
     // As in RateUtilizationTracker, allow the final produced frame enough
     // budget to be sent. A single large frame is not evidence of overshoot.
     const auto& last = samples_.back();
     double last_bits = 0;
     for (auto sample = samples_.rbegin();
-         sample != samples_.rend() && sample->time_ms == last.time_ms; ++sample)
+         sample != samples_.rend() && sample->time_ms == last.time_ms;
+         ++sample) {
+      if (sample->keyframe &&
+          (sample->transient_keyframe || in_recovery_idr_grace)) {
+        continue;
+      }
       last_bits += double(sample->bytes) * 8;
+    }
     const double budget =
-        BudgetSince(samples_.front().allocated_bits) +
-        std::max(0.0, last_bits - BudgetSince(last.allocated_bits));
+        BudgetSince(first->allocated_bits) +
+        (std::max)(0.0, last_bits - BudgetSince(last.allocated_bits));
     return budget > 0 ? std::clamp(produced_bits / budget, 1.0, 2.0) : 1;
   }
 
@@ -206,6 +261,9 @@ class EncoderBitrateAdjuster {
     allocated_bits_ = 0;
     last_opportunity_budget_bits_ = 0;
     last_update_ms_ = last_opportunity_ms_ = -1;
+    fps_change_grace_until_ms_ = -1;
+    last_keyframe_ms_ = -1;
+    recovery_idr_grace_until_ms_ = -1;
     last_keyframe_bytes_ = 0;
   }
 
@@ -246,12 +304,17 @@ class EncoderBitrateAdjuster {
             rate_drops_.size() > 720))
       rate_drops_.pop_front();
   }
+  static constexpr int64_t kFpsSwitchGraceMs = 1000;
+  static constexpr int64_t kRecoveryIdrBurstWindowMs = 1500;
+  static constexpr int64_t kRecoveryIdrGraceMs = 1000;
   struct Sample {
     int64_t time_ms;
     size_t bytes;
     double network_factor;
     double allocated_bits;
     bool keyframe;
+    bool transient_keyframe = false;
+    bool in_fps_transition = false;
   };
   struct DroppedOpportunity {
     int64_t time_ms;
@@ -266,6 +329,9 @@ class EncoderBitrateAdjuster {
   int target_bps_ = 0, configured_fps_ = 60, fps_ = 60;
   int cwnd_drop_interval_ = 0;
   int64_t last_update_ms_ = -1, last_opportunity_ms_ = -1;
+  int64_t fps_change_grace_until_ms_ = -1;
+  int64_t last_keyframe_ms_ = -1;
+  int64_t recovery_idr_grace_until_ms_ = -1;
   size_t last_keyframe_bytes_ = 0;
 };
 

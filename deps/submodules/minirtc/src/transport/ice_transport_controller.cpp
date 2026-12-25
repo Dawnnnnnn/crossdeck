@@ -5531,13 +5531,21 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
     UpdateCongestedState();
   }
 
+  if (route_changed) {
+    bulk_probed_capacity_bps_ = 0;
+    bulk_probe_updated_ms_ = -1;
+  }
+
   if (update.target_rate) {
     {
       std::unique_lock lock(stream_senders_mutex_);
       cwnd_reduce_ratio_ = update.target_rate->cwnd_reduce_ratio;
     }
-    available_transport_bitrate_ = std::max<int64_t>(0, update.target_rate->target_rate.bps());
+    available_transport_bitrate_ =
+        (std::max<int64_t>)(0, update.target_rate->target_rate.bps());
     target_bitrate_ = available_transport_bitrate_;
+    stable_target_bitrate_ =
+        (std::max<int64_t>)(0, update.target_rate->stable_target_rate.bps());
     video_network_estimate_ = update.target_rate->network_estimate;
   }
   UpdateFecProtection();
@@ -6036,14 +6044,43 @@ void IceTransportController::UpdateFecProtection() {
     }
     const double protection_fraction = sent_media + sent_protection > 0
         ? double(sent_protection) / (sent_media + sent_protection) : 0;
+    int64_t active_video_ceiling_bps = 0;
     for (const auto &item : stream_senders_) {
       const auto &c = item.second;
       if (!c || !IsStreamActive(*c, now_ms))
         continue;
-      if (c->type == StreamType::kVideo)
+      if (c->type == StreamType::kVideo) {
         ++videos;
+        if (resolution_adapter_) {
+          int w = c->target_width.value_or(c->source_width);
+          int h = c->target_height.value_or(c->source_height);
+          if (c->startup.limit.pixels) {
+            std::tie(w, h) = c->FittedTarget(
+                resolution_adapter_->GetMaxPixelsForQuality());
+          }
+          if (w > 0 && h > 0) {
+            const int stream_ceiling =
+                resolution_adapter_->MaxMediaBitrate(w, h);
+            if (stream_ceiling > 0) {
+              active_video_ceiling_bps += stream_ceiling;
+            }
+          }
+        }
+      }
       if (c->type == StreamType::kAudio)
         ++audio;
+    }
+    if (video_bitrate_limit_bps_ > 0) {
+      if (active_video_ceiling_bps > 0) {
+        active_video_ceiling_bps = (std::min<int64_t>)(
+            active_video_ceiling_bps, video_bitrate_limit_bps_);
+      } else if (videos > 0) {
+        active_video_ceiling_bps = video_bitrate_limit_bps_;
+      }
+    }
+    if (controller_) {
+      controller_->SetVideoRateCeiling(
+          DataRate::BitsPerSec(active_video_ceiling_bps));
     }
     // Audio currently bypasses the video pacer. Reserve its 32 kbit/s Opus
     // payload plus 100 RTP packets/s headers conservatively, per active stream.
@@ -6080,27 +6117,75 @@ void IceTransportController::UpdateFecProtection() {
     }
     const bool idle = queue_ms == 0 && paced_bytes_.load(std::memory_order_relaxed) == 0 &&
         (last_paced_ms_ < 0 || now_ms - last_paced_ms_ >= 350);
-    // Video overuse can outlive the last frame. While idle, keep the GCC
-    // limit in that case without indefinitely pausing file transfers.
-    const bool overuse = controller_->IsOverusing() || cwnd_reduce_ratio_ >= 0.1;
-    const bool pressure = !media_transport_ready_.load() || is_congested_.load() ||
-                          (!idle && overuse);
-    const int64_t audio_budget = std::max(audio_reserve_bps_, audio_bps_);
+    // Gate BulkPacer exclusively on genuine network congestion rather than
+    // synthetic ALR cwnd_reduce_ratio, and distinguish hard congestion from
+    // transient delay overuse so files yield smoothly instead of locking at 8 KiB/s.
+    const bool real_overuse = controller_->IsOverusing();
+    const bool hard_pressure =
+        !media_transport_ready_.load() || is_congested_.load();
+    const bool soft_overuse = !idle && real_overuse;
+    const bool fec_overuse = real_overuse || cwnd_reduce_ratio_ >= 0.1;
+    const int64_t audio_budget = (std::max)(audio_reserve_bps_, audio_bps_);
     const int64_t priority = audio_budget + control_bps_;
     const size_t overhead = network_overhead_bytes_.load() +
         (enable_srtp_ && audio_data_srtp_enabled_ ? 16 : 0);
+    // Anchor concurrent unpaced KCP capacity to verified/stable capacity plus
+    // progressive queue-safe probing rather than unvalidated 125 Mbps BWE peaks.
+    const int64_t ack_bps =
+        (controller_ && controller_->AcknowledgedBitrate().has_value())
+            ? controller_->AcknowledgedBitrate()->bps()
+            : 0;
+    const int64_t route_start_bps = starting_bitrates_.EffectiveStartBitrate(
+        relay_path_state_.load(std::memory_order_acquire) == 1,
+        lan_direct_path_state_.load(std::memory_order_acquire));
+    const int64_t verified_bps = (std::min<int64_t>)(
+        target_bitrate_,
+        (std::max<int64_t>)(
+            {stable_target_bitrate_, ack_bps, route_start_bps}));
+    const int64_t anchor_cap_bps = (std::min<int64_t>)(
+        target_bitrate_,
+        (std::max<int64_t>)(verified_bps + verified_bps / 2,
+                            verified_bps + 4'000'000));
+    const bool bulk_active = bulk_pacer_->HasRecentDemand();
+    if (!bulk_active || hard_pressure || soft_overuse || queue_ms >= 50) {
+      bulk_probed_capacity_bps_ = anchor_cap_bps;
+      bulk_probe_updated_ms_ = now_ms;
+    } else if (queue_ms >= 20) {
+      bulk_probed_capacity_bps_ =
+          bulk_probed_capacity_bps_ > anchor_cap_bps
+              ? (std::max<int64_t>)(anchor_cap_bps,
+                                    bulk_probed_capacity_bps_ * 3 / 4)
+              : anchor_cap_bps;
+      bulk_probe_updated_ms_ = now_ms;
+    } else if (!idle && queue_ms < 15) {
+      if (bulk_probed_capacity_bps_ < anchor_cap_bps) {
+        bulk_probed_capacity_bps_ = anchor_cap_bps;
+        bulk_probe_updated_ms_ = now_ms;
+      } else if (bulk_probe_updated_ms_ < 0 ||
+                 now_ms - bulk_probe_updated_ms_ >= 200) {
+        const int64_t step = (std::max<int64_t>)(
+            bulk_probed_capacity_bps_ / 10, 1'000'000);
+        bulk_probed_capacity_bps_ = (std::min<int64_t>)(
+            target_bitrate_, bulk_probed_capacity_bps_ + step);
+        bulk_probe_updated_ms_ = now_ms;
+      }
+    }
+    const int64_t bulk_target_bps = (std::min<int64_t>)(
+        target_bitrate_,
+        (std::max<int64_t>)(anchor_cap_bps, bulk_probed_capacity_bps_));
     const auto file_reserve = bulk_pacer_->Allocate(
-        target_bitrate_, audio_budget, control_bps_,
-        std::max(sent_media + sent_protection, paced_bps_),
-        idle && !overuse, queue_ms, pressure, overhead);
+        bulk_target_bps, audio_budget, control_bps_,
+        (std::max)(sent_media + sent_protection, paced_bps_),
+        idle && !real_overuse, queue_ms, hard_pressure, overhead,
+        BulkPacer::Clock::now(), soft_overuse);
     // A short burst of control messages must not consume the entire
     // following second of the encoder's budget.
-    const int64_t other = std::max(audio_reserve_bps_,
-        std::min<int64_t>(priority + file_reserve, target_bitrate_ / 2));
-    int64_t video_budget = std::max<int64_t>(0, target_bitrate_ - other);
+    const int64_t other = (std::max)(audio_reserve_bps_,
+        (std::min<int64_t>)(priority + file_reserve, target_bitrate_ / 2));
+    int64_t video_budget = (std::max<int64_t>)(0, target_bitrate_ - other);
     const int limit = video_bitrate_limit_bps_;
-    if (limit > 0) video_budget = std::min<int64_t>(video_budget, limit);
-    const int64_t share = video_budget / std::max(1, videos);
+    if (limit > 0) video_budget = (std::min<int64_t>)(video_budget, limit);
+    const int64_t share = video_budget / (std::max)(1, videos);
     for (const auto &item : stream_senders_) {
       const auto &c = item.second;
       if (!c || c->type != StreamType::kVideo || !c->transceiver)
@@ -6114,7 +6199,7 @@ void IceTransportController::UpdateFecProtection() {
       network.rtx_available = video_rtx_enabled_ && rtx != 0;
       network.congested =
           is_congested_.load() || !media_transport_ready_.load();
-      network.congestion_pressure = !idle && overuse;
+      network.congestion_pressure = !idle && fec_overuse;
       auto feedback = fec_feedback_snapshots_.find(ssrc);
       if (feedback != fec_feedback_snapshots_.end())
         network.feedback = feedback->second;

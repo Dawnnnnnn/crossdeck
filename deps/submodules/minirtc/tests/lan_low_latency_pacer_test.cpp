@@ -316,8 +316,13 @@ int main() {
                  "10ms P2P tail-missing FIR delay should tighten to 60ms");
     ok &= Expect(recovery::HardFrameRecoveryDeadlineMs(10) == 120,
                  "10ms P2P hard deadline should tighten to 120ms");
-    ok &= Expect(recovery::FirRetryIntervalMs(10) == 120,
-                 "10ms P2P FIR retry interval should tighten to 120ms");
+    ok &= Expect(recovery::FirRetryIntervalMs(10) == 250,
+                 "10ms P2P FIR retry interval floor should stay 250ms to prevent low-RTT IDR storms");
+    ok &= Expect(recovery::SoftFirRetryIntervalMs(14, 0) == 250 &&
+                     recovery::SoftFirRetryIntervalMs(14, 1) == 500 &&
+                     recovery::SoftFirRetryIntervalMs(14, 2) == 1000 &&
+                     recovery::SoftFirRetryIntervalMs(14, 3) == 2000,
+                 "14ms P2P soft-FIR backoff must step 250->500->1000->2000ms");
 
     // High-RTT / Relay remains conservative.
     ok &= Expect(recovery::SoftFrameRecoveryDeadlineMs(80) == 180,

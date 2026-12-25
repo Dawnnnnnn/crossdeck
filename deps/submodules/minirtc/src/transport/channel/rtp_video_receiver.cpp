@@ -314,6 +314,7 @@ void RtpVideoReceiver::TryDeliverReadyFramesFastPath() {
 
     std::unique_ptr<ReceivedFrame> completed_frame;
     bool completed_keyframe = false;
+    bool completed_clean = false;
     uint32_t recovery_timestamp = 0;
     uint64_t recovery_request_generation = 0;
     bool soft_fir_avoided = false;
@@ -367,6 +368,8 @@ void RtpVideoReceiver::TryDeliverReadyFramesFastPath() {
           awaiting_keyframe_ = false;
           soft_fir_avoided = it->second.recovery_escalated &&
                              !it->second.soft_fir_requested;
+          completed_clean = !it->second.recovery_escalated &&
+                            !it->second.soft_fir_requested;
           recovery_timestamp = it->first;
           recovery_request_generation = it->second.request_generation;
           completed_keyframe = it->second.is_keyframe;
@@ -390,6 +393,7 @@ void RtpVideoReceiver::TryDeliverReadyFramesFastPath() {
     if (completed_frame) {
       OnCompleteRecoveryFrame(recovery_timestamp, completed_keyframe, now_ms,
                               recovery_request_generation);
+      OnDecodedFrameProgress(completed_clean);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
       if (on_receive_complete_frame_) {
         on_receive_complete_frame_(std::move(completed_frame));
@@ -1003,6 +1007,9 @@ void RtpVideoReceiver::ResetPathTiming() {
     recovery_rtt_ms_.store(0, std::memory_order_relaxed);
     if (nack_->HasPendingNacks()) RequestProcess();
   }
+  soft_fir_backoff_level_.store(0, std::memory_order_relaxed);
+  healthy_frames_since_soft_fir_.store(0, std::memory_order_relaxed);
+  next_soft_fir_request_ms_.store(0, std::memory_order_relaxed);
   if (feedback_) feedback_->OnRttUpdate(0);
 }
 
@@ -1108,7 +1115,7 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
     }
   }
 
-  if (hard_timeouts != 0) {
+  if (hard_timeouts != 0 || soft_fir_sent >= 5) {
     LOG_WARN(
         "Video recovery degraded: channel={} media_ssrc={} interval_ms={} "
         "rtt_ms={} soft_deadline_ms={} soft_fir_delay_ms={} "
@@ -1267,6 +1274,25 @@ void RtpVideoReceiver::OnCompleteRecoveryFrame(uint32_t timestamp,
             response_ms, now_ms - last_keyframe_request_ms_);
 }
 
+void RtpVideoReceiver::OnDecodedFrameProgress(bool clean_frame) {
+  if (!clean_frame) {
+    healthy_frames_since_soft_fir_.store(0, std::memory_order_relaxed);
+    return;
+  }
+  if (soft_fir_backoff_level_.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  // Reset soft-FIR backoff as soon as continuous clean decoding resumes.
+  constexpr int kCleanFramesToResetSoftFirBackoff = 3;
+  if (healthy_frames_since_soft_fir_.fetch_add(1, std::memory_order_relaxed) +
+          1 >=
+      kCleanFramesToResetSoftFirBackoff) {
+    soft_fir_backoff_level_.store(0, std::memory_order_relaxed);
+    healthy_frames_since_soft_fir_.store(0, std::memory_order_relaxed);
+    next_soft_fir_request_ms_.store(0, std::memory_order_relaxed);
+  }
+}
+
 void RtpVideoReceiver::DropFrameAssembly(uint32_t timestamp) {
   std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
   ClearFrameMarkers(timestamp);
@@ -1409,6 +1435,7 @@ bool RtpVideoReceiver::Process() {
     std::optional<uint16_t> tail_nack;
     bool request_soft_fir = false;
     bool completed_keyframe = false;
+    bool completed_clean = false;
     uint32_t recovery_timestamp = 0;
     uint64_t recovery_request_generation = 0;
     bool soft_fir_avoided = false;
@@ -1524,6 +1551,8 @@ bool RtpVideoReceiver::Process() {
           awaiting_keyframe_ = false;
           soft_fir_avoided = it->second.recovery_escalated &&
                              !it->second.soft_fir_requested;
+          completed_clean = !it->second.recovery_escalated &&
+                            !it->second.soft_fir_requested;
           last_complete_frame_ts_ = it->first;
           completed_keyframe = it->second.is_keyframe;
           completed_frame = std::move(it->second.frame);
@@ -1632,11 +1661,15 @@ bool RtpVideoReceiver::Process() {
 
     if (request_soft_fir) {
       if (now_ms >=
-          next_keyframe_request_ms_.load(std::memory_order_relaxed)) {
+              next_keyframe_request_ms_.load(std::memory_order_relaxed) &&
+          now_ms >=
+              next_soft_fir_request_ms_.load(std::memory_order_relaxed)) {
         if (SendKeyFrameRequest(false, std::nullopt, recovery_timestamp)) {
           recovery_soft_fir_sent_.fetch_add(1,
                                              std::memory_order_relaxed);
         }
+      } else {
+        recovery_fir_suppressed_.fetch_add(1, std::memory_order_relaxed);
       }
       RequestProcess();
       return false;
@@ -1649,6 +1682,7 @@ bool RtpVideoReceiver::Process() {
     if (completed_frame) {
       OnCompleteRecoveryFrame(recovery_timestamp, completed_keyframe, now_ms,
                               recovery_request_generation);
+      OnDecodedFrameProgress(completed_clean);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
       if (on_receive_complete_frame_) {
         on_receive_complete_frame_(std::move(completed_frame));
@@ -1968,8 +2002,12 @@ bool RtpVideoReceiver::SendKeyFrameRequest(
       (!keyframe_request_timestamp_floor_ ||
        !webrtc::AheadOf(*keyframe_request_timestamp_floor_,
                        failed_keyframe->timestamp));
-  if (now_ms <
-          next_keyframe_request_ms_.load(std::memory_order_relaxed) &&
+  const bool is_soft_fir = soft_frame_timestamp.has_value();
+  if ((now_ms <
+           next_keyframe_request_ms_.load(std::memory_order_relaxed) ||
+       (is_soft_fir &&
+        now_ms <
+            next_soft_fir_request_ms_.load(std::memory_order_relaxed))) &&
       !retry_failed_keyframe) {
     recovery_fir_suppressed_.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -2015,6 +2053,21 @@ bool RtpVideoReceiver::SendKeyFrameRequest(
   }
   next_keyframe_request_ms_.store(now_ms + fir_retry_interval_ms,
                                   std::memory_order_relaxed);
+  if (is_soft_fir) {
+    const int level = soft_fir_backoff_level_.load(std::memory_order_relaxed);
+    const int64_t soft_retry_ms =
+        video_recovery::SoftFirRetryIntervalMs(measured_rtt_ms, level);
+    soft_fir_backoff_level_.store((std::min)(level + 1, 8),
+                                  std::memory_order_relaxed);
+    healthy_frames_since_soft_fir_.store(0, std::memory_order_relaxed);
+    next_soft_fir_request_ms_.store(now_ms + soft_retry_ms,
+                                    std::memory_order_relaxed);
+  } else {
+    // Hard timeout or explicit sync request leaves speculative soft-FIR backoff.
+    soft_fir_backoff_level_.store(0, std::memory_order_relaxed);
+    healthy_frames_since_soft_fir_.store(0, std::memory_order_relaxed);
+    next_soft_fir_request_ms_.store(0, std::memory_order_relaxed);
+  }
   last_keyframe_request_ms_ = now_ms;
   keyframe_request_in_flight_.store(true, std::memory_order_release);
   if (retry_failed_keyframe) {

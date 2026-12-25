@@ -23,21 +23,29 @@
 
 namespace minirtc {
 namespace webrtc {
+namespace {
+// Bound how far back a late/reordered packet may rewind RFC 8888 feedback.
+// Unbounded rewind triggers mass "Failed to lookup send time" errors and
+// synthetic packet loss when a single stale packet arrives hundreds of
+// sequence numbers behind the frontier.
+constexpr int64_t kMaxFeedbackReorderRewind = 64;
+}  // namespace
 
 void CongestionControlFeedbackTracker::ReceivedPacket(
     const RtpPacketReceived& packet) {
-  int64_t unwrapped_sequence_number =
-      unwrapper_.Unwrap(packet.SequenceNumber());
-  if (last_sequence_number_in_feedback_ &&
-      unwrapped_sequence_number < *last_sequence_number_in_feedback_ + 1) {
-    // LOG_INFO(
-    //     "Received packet unordered between feedback. SSRC: {} Seq: {} last "
-    //     "feedback: {}",
-    //     packet.Ssrc(), packet.SequenceNumber(),
-    //     static_cast<uint16_t>(*last_sequence_number_in_feedback_));
-
-    last_sequence_number_in_feedback_ = unwrapped_sequence_number - 1;
+  const int64_t unwrapped_sequence_number =
+      unwrapper_.PeekUnwrap(packet.SequenceNumber());
+  if (last_sequence_number_in_feedback_) {
+    int64_t min_allowed_seq =
+        *last_sequence_number_in_feedback_ - kMaxFeedbackReorderRewind + 1;
+    if (!history_order_.empty()) {
+      min_allowed_seq = (std::max)(min_allowed_seq, history_order_.front());
+    }
+    if (unwrapped_sequence_number < min_allowed_seq) {
+      return;
+    }
   }
+  (void)unwrapper_.Unwrap(packet.SequenceNumber());
   auto it = history_.find(unwrapped_sequence_number);
   if (it == history_.end()) {
     history_.emplace(unwrapped_sequence_number,
@@ -78,11 +86,30 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
         packets_.front().unwrapped_sequence_number - 1;
   }
 
+  int64_t start_sequence_number = *last_sequence_number_in_feedback_ + 1;
+  if (packets_.front().unwrapped_sequence_number < start_sequence_number) {
+    int64_t min_allowed_seq =
+        *last_sequence_number_in_feedback_ - kMaxFeedbackReorderRewind + 1;
+    if (!history_order_.empty()) {
+      min_allowed_seq = (std::max)(min_allowed_seq, history_order_.front());
+    }
+    start_sequence_number =
+        (std::max)(packets_.front().unwrapped_sequence_number, min_allowed_seq);
+  }
+
   auto packet_it = packets_.begin();
+  while (packet_it != packets_.end() &&
+         packet_it->unwrapped_sequence_number < start_sequence_number) {
+    ++packet_it;
+  }
+  if (packet_it == packets_.end()) {
+    packets_.clear();
+    return;
+  }
   uint32_t ssrc = packet_it->ssrc;
-  for (int64_t sequence_number = *last_sequence_number_in_feedback_ + 1;
-       sequence_number <= packets_.back().unwrapped_sequence_number;
-       ++sequence_number) {
+  const int64_t end_sequence_number = packets_.back().unwrapped_sequence_number;
+  for (int64_t sequence_number = start_sequence_number;
+       sequence_number <= end_sequence_number; ++sequence_number) {
     // RFC 8888: report the earliest copy, even across overlapping reports.
     // A CE mark on any copy takes precedence over the first copy's ECN.
     auto hist = history_.find(sequence_number);
@@ -106,7 +133,8 @@ void CongestionControlFeedbackTracker::AddPacketsToFeedback(
     packet_feedback.push_back(
         {ssrc, seq, true, offset, ce ? EcnMarking::kCe : first->ecn});
   }
-  last_sequence_number_in_feedback_ = packets_.back().unwrapped_sequence_number;
+  last_sequence_number_in_feedback_ =
+      (std::max)(*last_sequence_number_in_feedback_, end_sequence_number);
   packets_.clear();
 }
 

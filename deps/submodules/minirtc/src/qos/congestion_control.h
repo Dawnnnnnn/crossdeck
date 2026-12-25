@@ -53,6 +53,16 @@ class CongestionControl {
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);
   void SetMaxTotalAllocatedBitrate(DataRate bitrate);
+  // Sum of active video stream quality ceilings; when set, ALR and untested
+  // queue checks evaluate against min(network_target, video_ceiling) so a
+  // full-rate 20 Mbps stream does not stay trapped in ALR under a 125 Mbps BWE.
+  void SetVideoRateCeiling(DataRate ceiling);
+  std::optional<DataRate> AcknowledgedBitrate() const {
+    return acknowledged_bitrate_estimator_
+               ? acknowledged_bitrate_estimator_->bitrate()
+               : std::nullopt;
+  }
+  DataRate StableTargetRate() const { return last_stable_target_rate_; }
   PacerConfig GetPacingRates(Timestamp at_time) const;
   // Read on the controller queue before posting an encoder allocation.
   std::optional<DataRate> VideoResumeLimit(Timestamp at_time) const;
@@ -90,6 +100,7 @@ class CongestionControl {
   void UpdatePacketLoss(Timestamp at_time);
   void ResetDirectFeedback();
   bool TryPromoteLanStartupLocked(Timestamp at_time, TimeDelta measured_rtt);
+  DataRate EffectiveAlrTargetRate(DataRate target_rate) const;
 
  private:
   const RelayQosConfig relay_config_;
@@ -127,6 +138,8 @@ class CongestionControl {
   DataRate last_loss_based_target_rate_;
   DataRate last_pushback_target_rate_ = DataRate::Zero();
   DataRate last_stable_target_rate_ = DataRate::Zero();
+  double last_cwnd_reduce_ratio_ = 0.0;
+  std::optional<DataRate> video_rate_ceiling_;
   LossBasedState last_loss_base_state_ = LossBasedState::kDelayBasedEstimate;
 
   uint8_t last_estimated_fraction_loss_ = 0;

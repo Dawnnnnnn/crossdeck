@@ -70,8 +70,20 @@ constexpr int64_t HardFrameRecoveryDeadlineMs(int64_t rtt_ms) {
 
 constexpr int64_t FirRetryIntervalMs(int64_t rtt_ms) {
   if (rtt_ms <= 0) return 600;
-  return std::max<int64_t>(std::clamp<int64_t>(4 * rtt_ms + 80, 120, 300),
-                           3 * rtt_ms);
+  return (std::max<int64_t>)(std::clamp<int64_t>(4 * rtt_ms + 80, 250, 300),
+                             3 * rtt_ms);
+}
+
+// Gentle exponential backoff for repeated speculative soft-FIRs when continuous
+// clean decoding has not resumed (e.g. 250 -> 500 -> 1000 -> 2000 ms on low-RTT
+// direct links). Hard frame timeouts never use this backoff so real frame loss
+// still recovers immediately.
+constexpr int64_t SoftFirRetryIntervalMs(int64_t rtt_ms,
+                                         int consecutive_soft_firs) {
+  const int64_t base_ms = FirRetryIntervalMs(rtt_ms);
+  const int shift = std::clamp(consecutive_soft_firs, 0, 3);
+  const int64_t cap_ms = (std::max<int64_t>)(2000, base_ms);
+  return (std::min<int64_t>)(base_ms << shift, cap_ms);
 }
 
 }  // namespace video_recovery
