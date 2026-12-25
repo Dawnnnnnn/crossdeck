@@ -147,6 +147,9 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
     session.audio_capture_button_pressed_ =
         remote_display_settings_.GetToolbarPreferences(session.device_preference_key_).audio;
   {
+    if (!dll_log_path_.empty()) {
+      MiniRtcSetLogDirectory(dll_log_path_.c_str());
+    }
     MiniRtcVideoCapabilities caps{};
     caps.struct_size = sizeof(caps);
     const bool caps_ok = (MiniRtcQueryVideoCapabilities(&caps) == 0);

@@ -1080,6 +1080,9 @@ void GuiRuntime::TickHostTrueColor444State() {
   }
   if (upgrade_targets.empty()) return;
 
+  if (!dll_log_path_.empty()) {
+    MiniRtcSetLogDirectory(dll_log_path_.c_str());
+  }
   MiniRtcVideoCapabilities caps{};
   caps.struct_size = sizeof(caps);
   const bool caps_ok = (MiniRtcQueryVideoCapabilities(&caps) == 0);
@@ -1957,6 +1960,13 @@ void GuiRuntime::HideDeviceIdentity() {
 
 MiniRtcVideoCodec GuiRuntime::ResolvedPreferredVideoCodec() const {
   if (!config_center_) return MiniRtcVideoCodecH265;
+  if (config_center_->GetVideoEncodeFormat() !=
+      ConfigCenter::VIDEO_ENCODE_FORMAT::AUTO) {
+    return config_center_->GetPreferredVideoCodec();
+  }
+  if (!dll_log_path_.empty()) {
+    MiniRtcSetLogDirectory(dll_log_path_.c_str());
+  }
   MiniRtcVideoCapabilities caps{};
   caps.struct_size = sizeof(caps);
   if (MiniRtcQueryVideoCapabilities(&caps) == 0) {
@@ -2091,6 +2101,9 @@ int GuiRuntime::CreateConnectionPeer() {
 #else
   params_.native_video_output = false;
 #endif
+  if (!dll_log_path_.empty()) {
+    MiniRtcSetLogDirectory(dll_log_path_.c_str());
+  }
   preferred_video_codec_ = ResolvedPreferredVideoCodec();
   params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
   params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();

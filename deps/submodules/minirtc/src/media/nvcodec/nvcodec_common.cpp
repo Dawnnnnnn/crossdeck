@@ -159,7 +159,7 @@ static bool ProbeNvenc(VideoCodecType codec) {
     auto encoder = NvEncoderD3D11::Create(width, height);
     if (encoder && supports(*encoder)) return true;
   } catch (const std::exception& error) {
-    LOG_WARN("D3D11 NVENC capability query failed: {}", error.what());
+    LOG_WARN_IF_CONFIGURED("D3D11 NVENC capability query failed: {}", error.what());
   }
 #endif
 
@@ -180,7 +180,7 @@ static bool ProbeNvenc(VideoCodecType codec) {
     NvEncoderCuda encoder(context, width, height, NV_ENC_BUFFER_FORMAT_NV12, 0);
     available = supports(encoder);
   } catch (const std::exception& error) {
-    LOG_WARN("CUDA NVENC capability query failed: {}", error.what());
+    LOG_WARN_IF_CONFIGURED("CUDA NVENC capability query failed: {}", error.what());
   }
   cuCtxDestroy_ld(context);
   return available;
@@ -219,10 +219,10 @@ static bool ProbeNvencHevc444() {
                                     NV_ENC_CAPS_WIDTH_MAX) >= width &&
         encoder->GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID,
                                     NV_ENC_CAPS_HEIGHT_MAX) >= height;
-    LOG_INFO("D3D11 NVENC HEVC 4:4:4 capability probe: supported={}", ok);
+    LOG_INFO_IF_CONFIGURED("D3D11 NVENC HEVC 4:4:4 capability probe: supported={}", ok);
     return ok;
   } catch (const std::exception& error) {
-    LOG_WARN("D3D11 NVENC HEVC 4:4:4 capability query failed: {}", error.what());
+    LOG_WARN_IF_CONFIGURED("D3D11 NVENC HEVC 4:4:4 capability query failed: {}", error.what());
     return false;
   } catch (...) {
     return false;
@@ -256,13 +256,13 @@ static bool ProbeNvenc10Bit(VideoCodecType codec) {
         width, height, NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
     if (encoder) {
       const bool ok = supports(*encoder);
-      LOG_INFO("D3D11 NVENC {} 10-bit capability probe: supported={}",
-               VideoCodecMime(codec), ok);
+      LOG_INFO_IF_CONFIGURED("D3D11 NVENC {} 10-bit capability probe: supported={}",
+                             VideoCodecMime(codec), ok);
       return ok;
     }
   } catch (const std::exception& error) {
-    LOG_WARN("D3D11 NVENC {} 10-bit capability query failed: {}",
-             VideoCodecMime(codec), error.what());
+    LOG_WARN_IF_CONFIGURED("D3D11 NVENC {} 10-bit capability query failed: {}",
+                           VideoCodecMime(codec), error.what());
   } catch (...) {
   }
 #endif
@@ -279,8 +279,8 @@ static bool ProbeNvenc10Bit(VideoCodecType codec) {
                           NV_ENC_BUFFER_FORMAT_YUV420_10BIT, 0);
     available = supports(encoder);
   } catch (const std::exception& error) {
-    LOG_WARN("CUDA NVENC {} 10-bit capability query failed: {}",
-             VideoCodecMime(codec), error.what());
+    LOG_WARN_IF_CONFIGURED("CUDA NVENC {} 10-bit capability query failed: {}",
+                           VideoCodecMime(codec), error.what());
   } catch (...) {
   }
   cuCtxDestroy_ld(context);
@@ -314,7 +314,7 @@ bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
   CUresult cuResult;
 
   if (LoadNvDecodeApi() != 0 || !CudaInitializer::Init()) {
-    LOG_WARN(
+    LOG_WARN_IF_CONFIGURED(
         "NVIDIA decoding unavailable; trying the next decoder backend");
     cached_result = false;
     return false;
@@ -323,7 +323,7 @@ bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
   int deviceCount = 0;
   cuResult = cuDeviceGetCount_ld(&deviceCount);
   if (cuResult != CUDA_SUCCESS || deviceCount == 0) {
-    LOG_ERROR("No CUDA devices found");
+    LOG_ERROR_IF_CONFIGURED("No CUDA devices found");
     cached_result = false;
     return false;
   }
@@ -331,7 +331,7 @@ bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
   CUdevice cuDevice;
   cuResult = cuDeviceGet_ld(&cuDevice, 0);
   if (cuResult != CUDA_SUCCESS) {
-    LOG_ERROR("cuDeviceGet_ld failed");
+    LOG_ERROR_IF_CONFIGURED("cuDeviceGet_ld failed");
     cached_result = false;
     return false;
   }
@@ -339,7 +339,7 @@ bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
   CUcontext context = nullptr;
   cuResult = cuCtxCreate_ld(&context, 0, cuDevice);
   if (cuResult != CUDA_SUCCESS) {
-    LOG_ERROR("cuCtxCreate_ld failed");
+    LOG_ERROR_IF_CONFIGURED("cuCtxCreate_ld failed");
     cached_result = false;
     return false;
   }
@@ -408,9 +408,9 @@ bool CheckIsCuda10BitDecodeSupported(cudaVideoCodec codec) {
   cached_result = capability_result == CUDA_SUCCESS && caps.bIsSupported &&
                   supports_p016 && pop_result == CUDA_SUCCESS &&
                   destroy_result == CUDA_SUCCESS;
-  LOG_INFO("NVDEC {} 10-bit P010 capability probe: supported={}",
-           codec == cudaVideoCodec_AV1 ? "AV1" : "HEVC",
-           cached_result.value());
+  LOG_INFO_IF_CONFIGURED("NVDEC {} 10-bit P010 capability probe: supported={}",
+                         codec == cudaVideoCodec_AV1 ? "AV1" : "HEVC",
+                         cached_result.value());
   return cached_result.value();
 }
 
@@ -514,8 +514,8 @@ bool CheckIsCudaHevc444DecodeSupported() {
   }
 #endif
   cached_result = supported;
-  LOG_INFO("NVDEC HEVC 4:4:4 YUV444 capability probe: supported={}",
-           cached_result.value());
+  LOG_INFO_IF_CONFIGURED("NVDEC HEVC 4:4:4 YUV444 capability probe: supported={}",
+                         cached_result.value());
   return cached_result.value();
 }
 }  // namespace minirtc

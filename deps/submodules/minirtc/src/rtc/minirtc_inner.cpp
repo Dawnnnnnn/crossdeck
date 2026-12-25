@@ -447,32 +447,48 @@ int MiniRtcRequestRemoteVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
       std::string(remote_id, remote_id_size), stream_id);
 }
 
+int MiniRtcSetLogDirectory(const char* log_directory) {
+  if (!log_directory || !*log_directory) {
+    return -1;
+  }
+  try {
+    minirtc::InitLogger(log_directory);
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 int MiniRtcQueryVideoCapabilities(MiniRtcVideoCapabilities* caps) {
   if (!caps || caps->struct_size < minirtc::kLegacyVideoCapabilitiesStructSize) {
     return -1;
   }
-  minirtc::ProbedVideoCapabilities probed{};
-  probed.hevc_hw_encode =
-      minirtc::VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
-          minirtc::VideoCodecType::H265);
-  probed.hevc_hw_decode =
-      minirtc::VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
-          minirtc::VideoCodecType::H265);
-  probed.hevc_444_hw_encode =
-      minirtc::VideoEncoderFactory::CheckIsHevc444HardwareEncodeSupported();
-  probed.hevc_444_hw_decode =
-      minirtc::VideoDecoderFactory::CheckIsHevc444HardwareDecodeSupported();
-  if (caps->struct_size >= minirtc::kHdrVideoCapabilitiesStructSize) {
-    probed.hevc_10bit_hw_encode =
-        minirtc::VideoEncoderFactory::CheckIsHevc10BitHardwareEncodeSupported();
-    probed.hevc_10bit_hw_decode =
-        minirtc::VideoDecoderFactory::CheckIsHevc10BitHardwareDecodeSupported();
-    probed.av1_10bit_hw_encode =
-        minirtc::VideoEncoderFactory::CheckIsAv1_10BitHardwareEncodeSupported();
-    probed.av1_10bit_hw_decode =
-        minirtc::VideoDecoderFactory::CheckIsAv1_10BitHardwareDecodeSupported();
+  try {
+    minirtc::ProbedVideoCapabilities probed{};
+    probed.hevc_hw_encode =
+        minirtc::VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
+            minirtc::VideoCodecType::H265);
+    probed.hevc_hw_decode =
+        minirtc::VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
+            minirtc::VideoCodecType::H265);
+    probed.hevc_444_hw_encode =
+        minirtc::VideoEncoderFactory::CheckIsHevc444HardwareEncodeSupported();
+    probed.hevc_444_hw_decode =
+        minirtc::VideoDecoderFactory::CheckIsHevc444HardwareDecodeSupported();
+    if (caps->struct_size >= minirtc::kHdrVideoCapabilitiesStructSize) {
+      probed.hevc_10bit_hw_encode =
+          minirtc::VideoEncoderFactory::CheckIsHevc10BitHardwareEncodeSupported();
+      probed.hevc_10bit_hw_decode =
+          minirtc::VideoDecoderFactory::CheckIsHevc10BitHardwareDecodeSupported();
+      probed.av1_10bit_hw_encode =
+          minirtc::VideoEncoderFactory::CheckIsAv1_10BitHardwareEncodeSupported();
+      probed.av1_10bit_hw_decode =
+          minirtc::VideoDecoderFactory::CheckIsAv1_10BitHardwareDecodeSupported();
+    }
+    return minirtc::PopulateVideoCapabilities(caps, probed);
+  } catch (...) {
+    return -1;
   }
-  return minirtc::PopulateVideoCapabilities(caps, probed);
 }
 
 int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,

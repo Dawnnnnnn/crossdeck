@@ -25,11 +25,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
@@ -40,7 +49,9 @@
 #include "fec_decoder.h"
 #include "fec_encoder.h"
 #include "ice_agent.h"
+#include "log.h"
 #include "ltr_rpi_controller.h"
+#include "minirtc.h"
 #include "pacing_policy.h"
 #include "roi_qp_map.h"
 #include "rs_simd_lockfree.h"
@@ -1495,9 +1506,270 @@ void TestVaapiDynamicProbeAndFallback() {
   }
 }
 
+// ============================================================================
+// 6. Read-Only CWD & Unconfigured Logger Startup Resilience
+// ============================================================================
+
+#if !defined(_WIN32)
+bool ReadFileContains(const std::filesystem::path& file_path,
+                      const std::string& needle) {
+  std::ifstream in(file_path, std::ios::binary);
+  if (!in.is_open()) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str().find(needle) != std::string::npos;
+}
+
+template <typename Fn>
+bool RunIsolatedLoggingCase(const char* name, Fn&& fn) {
+  std::fflush(stdout);
+  std::fflush(stderr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    std::fprintf(stderr, "FAIL: fork() failed for %s\n", name);
+    return false;
+  }
+  if (pid == 0) {
+    g_failures = 0;
+    try {
+      fn();
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "FAIL [%s]: uncaught std::exception: %s\n", name,
+                   ex.what());
+      ++g_failures;
+    } catch (...) {
+      std::fprintf(stderr, "FAIL [%s]: uncaught unknown exception\n", name);
+      ++g_failures;
+    }
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(g_failures == 0 ? 0 : 1);
+  }
+  int status = 0;
+  if (::waitpid(pid, &status, 0) < 0) {
+    std::fprintf(stderr, "FAIL: waitpid() failed for %s\n", name);
+    return false;
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    std::fprintf(stderr,
+                 "FAIL: isolated case %s failed (exited=%d code=%d sig=%d)\n",
+                 name, WIFEXITED(status) ? 1 : 0,
+                 WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                 WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    return false;
+  }
+  return true;
+}
+
+struct ScopedTempDirGuard {
+  std::filesystem::path orig_cwd;
+  std::filesystem::path root;
+  std::filesystem::path readonly_dir;
+  bool restore_cwd = false;
+
+  ~ScopedTempDirGuard() {
+    if (restore_cwd && !orig_cwd.empty()) {
+      const int rc = ::chdir(orig_cwd.string().c_str());
+      (void)rc;
+    }
+    if (!readonly_dir.empty()) {
+      const int rc = ::chmod(readonly_dir.string().c_str(), 0755);
+      (void)rc;
+    }
+    if (!root.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(root, ec);
+    }
+  }
+};
+
+void TestReadOnlyCwdLoggingResilience() {
+  std::printf("[Test 6] Read-Only CWD & Unconfigured Logger Resilience...\n");
+  const auto pid_str = std::to_string(static_cast<long long>(::getpid()));
+
+  // Sub-case 1 & 2:
+  //   - chdir into a chmod 0555 read-only directory before any InitLogger call.
+  //   - Call MiniRtcQueryVideoCapabilities(&caps) and LOG_INFO: must not crash,
+  //     must not throw, and must not create <cwd>/logs/.
+  //   - Then call MiniRtcSetLogDirectory(writable_dir) and LOG_INFO: verify
+  //     writable_dir/minirtc.log is created and contains the logged marker
+  //     (proving early unconfigured logging never locks the directory).
+  EXPECT_TRUE(RunIsolatedLoggingCase("readonly_cwd_probe_then_writable_dir", [&]() {
+    std::error_code ec;
+    ScopedTempDirGuard guard;
+    guard.orig_cwd = std::filesystem::current_path(ec);
+    EXPECT_TRUE(!ec);
+    guard.root = std::filesystem::temp_directory_path() /
+                 ("minirtc_ro_cwd_case12_" + pid_str);
+    std::filesystem::remove_all(guard.root, ec);
+    guard.readonly_dir = guard.root / "ro_cwd";
+    const auto writable_dir = guard.root / "writable_logs";
+    EXPECT_TRUE(std::filesystem::create_directories(guard.readonly_dir, ec));
+    EXPECT_TRUE(std::filesystem::create_directories(writable_dir, ec));
+    EXPECT_EQ(::chmod(guard.readonly_dir.string().c_str(), 0555), 0);
+    EXPECT_EQ(::chdir(guard.readonly_dir.string().c_str()), 0);
+    guard.restore_cwd = true;
+
+    // Test 1: before InitLogger, capability query must not trigger default logger.
+    EXPECT_TRUE(minirtc::get_configured_logger() == nullptr);
+    MiniRtcVideoCapabilities caps{};
+    caps.struct_size = sizeof(caps);
+    EXPECT_EQ(MiniRtcQueryVideoCapabilities(&caps), 0);
+    EXPECT_TRUE(minirtc::get_configured_logger() == nullptr);
+    LOG_INFO_IF_CONFIGURED("probe-only log should remain suppressed before init");
+    EXPECT_TRUE(minirtc::get_configured_logger() == nullptr);
+    EXPECT_TRUE(!std::filesystem::exists(guard.readonly_dir / "logs"));
+
+    // Regular LOG_INFO before InitLogger under read-only CWD must degrade
+    // safely to console-only without crashing or creating logs/.
+    LOG_INFO("pre-init log on read-only cwd must not abort");
+    auto pre_logger = minirtc::get_logger();
+    EXPECT_TRUE(pre_logger != nullptr);
+    if (pre_logger) pre_logger->flush();
+    if (::geteuid() != 0) {
+      EXPECT_TRUE(!std::filesystem::exists(guard.readonly_dir / "logs"));
+    }
+
+    // Invalid inputs to MiniRtcSetLogDirectory must fail cleanly without throwing.
+    EXPECT_EQ(MiniRtcSetLogDirectory(nullptr), -1);
+    EXPECT_EQ(MiniRtcSetLogDirectory(""), -1);
+
+    // Test 2: explicitly set a writable log directory after default init.
+    EXPECT_EQ(MiniRtcSetLogDirectory(writable_dir.string().c_str()), 0);
+    constexpr const char* kMarker =
+        "minirtc_writable_log_transition_verified_20261225";
+    LOG_INFO("{}", kMarker);
+    auto post_logger = minirtc::get_logger();
+    EXPECT_TRUE(post_logger != nullptr);
+    if (post_logger) post_logger->flush();
+
+    const auto log_file = writable_dir / "minirtc.log";
+    bool written = false;
+    for (int i = 0; i < 200; ++i) {
+      if (post_logger) post_logger->flush();
+      if (std::filesystem::exists(log_file) &&
+          ReadFileContains(log_file, kMarker)) {
+        written = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(written);
+  }));
+
+  // Sub-case 3a: explicit MiniRtcSetLogDirectory(readonly_dir) + LOG_INFO
+  // must degrade safely without throwing or crashing.
+  EXPECT_TRUE(RunIsolatedLoggingCase("explicit_readonly_log_dir", [&]() {
+    std::error_code ec;
+    ScopedTempDirGuard guard;
+    guard.root = std::filesystem::temp_directory_path() /
+                 ("minirtc_ro_cwd_case3a_" + pid_str);
+    std::filesystem::remove_all(guard.root, ec);
+    guard.readonly_dir = guard.root / "ro_logs";
+    EXPECT_TRUE(std::filesystem::create_directories(guard.readonly_dir, ec));
+    EXPECT_EQ(::chmod(guard.readonly_dir.string().c_str(), 0555), 0);
+
+    EXPECT_EQ(MiniRtcSetLogDirectory(guard.readonly_dir.string().c_str()), 0);
+    LOG_INFO("explicit readonly directory log must degrade safely");
+    auto logger = minirtc::get_logger();
+    EXPECT_TRUE(logger != nullptr);
+    if (logger) logger->flush();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (::geteuid() != 0) {
+      EXPECT_TRUE(!std::filesystem::exists(guard.readonly_dir / "minirtc.log"));
+    }
+  }));
+
+  // Sub-case 3b: path blocked by an existing regular file (fails even as root)
+  // must degrade safely without throwing or crashing.
+  EXPECT_TRUE(RunIsolatedLoggingCase("explicit_file_blocked_log_dir", [&]() {
+    std::error_code ec;
+    ScopedTempDirGuard guard;
+    guard.root = std::filesystem::temp_directory_path() /
+                 ("minirtc_ro_cwd_case3b_" + pid_str);
+    std::filesystem::remove_all(guard.root, ec);
+    EXPECT_TRUE(std::filesystem::create_directories(guard.root, ec));
+    const auto blocker = guard.root / "not_a_directory";
+    {
+      std::ofstream out(blocker);
+      out << "blocker";
+    }
+    const auto blocked_dir = blocker / "nested_logs";
+    EXPECT_EQ(MiniRtcSetLogDirectory(blocked_dir.string().c_str()), 0);
+    LOG_INFO("file-blocked log directory must degrade safely");
+    auto logger = minirtc::get_logger();
+    EXPECT_TRUE(logger != nullptr);
+    if (logger) logger->flush();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }));
+
+  // Sub-case 4: concurrent LOG_INFO + MiniRtcSetLogDirectory transition stress
+  // verifying zero data race / crash during logger replacement.
+  EXPECT_TRUE(RunIsolatedLoggingCase("concurrent_logger_transition_stress", [&]() {
+    std::error_code ec;
+    ScopedTempDirGuard guard;
+    guard.orig_cwd = std::filesystem::current_path(ec);
+    guard.root = std::filesystem::temp_directory_path() /
+                 ("minirtc_ro_cwd_case4_" + pid_str);
+    std::filesystem::remove_all(guard.root, ec);
+    guard.readonly_dir = guard.root / "ro_cwd";
+    const auto writable_dir = guard.root / "writable_logs";
+    EXPECT_TRUE(std::filesystem::create_directories(guard.readonly_dir, ec));
+    EXPECT_TRUE(std::filesystem::create_directories(writable_dir, ec));
+    EXPECT_EQ(::chmod(guard.readonly_dir.string().c_str(), 0555), 0);
+    EXPECT_EQ(::chdir(guard.readonly_dir.string().c_str()), 0);
+    guard.restore_cwd = true;
+
+    std::atomic<bool> start{false};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 6; ++t) {
+      workers.emplace_back([t, &start]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (int i = 0; i < 40; ++i) {
+          LOG_INFO("concurrent_worker_{}_msg_{}", t, i);
+          LOG_INFO_IF_CONFIGURED("concurrent_cfg_worker_{}_msg_{}", t, i);
+        }
+      });
+    }
+    std::thread switcher([&start, &writable_dir]() {
+      while (!start.load(std::memory_order_acquire)) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      EXPECT_EQ(MiniRtcSetLogDirectory(writable_dir.string().c_str()), 0);
+    });
+    start.store(true, std::memory_order_release);
+    switcher.join();
+    for (auto& w : workers) w.join();
+
+    constexpr const char* kFinalMarker = "concurrent_transition_final_marker";
+    LOG_INFO("{}", kFinalMarker);
+    auto logger = minirtc::get_logger();
+    EXPECT_TRUE(logger != nullptr);
+    const auto log_file = writable_dir / "minirtc.log";
+    bool written = false;
+    for (int i = 0; i < 200; ++i) {
+      if (logger) logger->flush();
+      if (std::filesystem::exists(log_file) &&
+          ReadFileContains(log_file, kFinalMarker)) {
+        written = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(written);
+  }));
+}
+#endif
+
 }  // namespace
 
 int main() {
+#if !defined(_WIN32)
+  // Run isolated fork()-based read-only CWD logging tests first while the
+  // process is single-threaded and before any logger initialization occurs.
+  TestReadOnlyCwdLoggingResilience();
+#endif
   TestLockFreeSimdRsFec();
   TestEcnL4sClosedLoop();
   TestLtrRpiStateMachine();

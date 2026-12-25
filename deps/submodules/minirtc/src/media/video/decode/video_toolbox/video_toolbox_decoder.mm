@@ -1152,7 +1152,7 @@ bool VideoToolboxDecoder::IsHardwareHevc444DecodeSupported() {
         kCFAllocatorDefault, 3, param_ptrs, param_sizes, 4, nullptr,
         &format_desc);
     if (fmt_status != noErr || !format_desc) {
-      LOG_WARN(
+      LOG_WARN_IF_CONFIGURED(
           "VideoToolbox HEVC 4:4:4 probe format description failed (status={})",
           fmt_status);
       if (format_desc) CFRelease(format_desc);
@@ -1186,11 +1186,11 @@ bool VideoToolboxDecoder::IsHardwareHevc444DecodeSupported() {
     }
     CFRelease(format_desc);
     if (hw_ok) {
-      LOG_INFO(
+      LOG_INFO_IF_CONFIGURED(
           "VideoToolbox HEVC 4:4:4 hardware decode supported (pixel_format='{}')",
           FourCcString(matched_format));
     } else {
-      LOG_INFO("VideoToolbox HEVC 4:4:4 hardware decode unavailable");
+      LOG_INFO_IF_CONFIGURED("VideoToolbox HEVC 4:4:4 hardware decode unavailable");
     }
     return hw_ok;
 #else
@@ -1216,7 +1216,7 @@ bool VideoToolboxDecoder::IsHardwareHevc10BitDecodeSupported() {
         kCFAllocatorDefault, 3, param_ptrs, param_sizes, 4, nullptr,
         &format_desc);
     if (fmt_status != noErr || !format_desc) {
-      LOG_WARN(
+      LOG_WARN_IF_CONFIGURED(
           "VideoToolbox HEVC Main10 probe format description failed (status={})",
           fmt_status);
       if (format_desc) CFRelease(format_desc);
@@ -1248,11 +1248,11 @@ bool VideoToolboxDecoder::IsHardwareHevc10BitDecodeSupported() {
     }
     CFRelease(format_desc);
     if (hw_ok) {
-      LOG_INFO(
+      LOG_INFO_IF_CONFIGURED(
           "VideoToolbox HEVC Main10 10-bit hardware decode supported (pixel_format='{}')",
           FourCcString(matched_format));
     } else {
-      LOG_INFO("VideoToolbox HEVC Main10 10-bit hardware decode unavailable");
+      LOG_INFO_IF_CONFIGURED("VideoToolbox HEVC Main10 10-bit hardware decode unavailable");
     }
     return hw_ok;
 #else

@@ -1058,7 +1058,8 @@ bool D3D11VideoDecoder::IsHevc444Supported() {
       }
     }
     probe.Reset();
-    LOG_INFO("D3D11VA HEVC 4:4:4 AYUV capability probe: supported={}", ok);
+    LOG_INFO_IF_CONFIGURED(
+        "D3D11VA HEVC 4:4:4 AYUV capability probe: supported={}", ok);
     return ok;
   });
 }

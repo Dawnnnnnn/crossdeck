@@ -44,6 +44,61 @@ std::shared_ptr<spdlog::logger> get_configured_logger();
 #define LOG_WARN(...) SPDLOG_LOGGER_WARN(get_logger(), __VA_ARGS__)
 #define LOG_ERROR(...) SPDLOG_LOGGER_ERROR(get_logger(), __VA_ARGS__)
 #define LOG_FATAL(...) SPDLOG_LOGGER_CRITICAL(get_logger(), __VA_ARGS__)
+
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_TRACE
+#define LOG_TRACE_IF_CONFIGURED(...)                                       \
+  do {                                                                     \
+    if (auto minirtc_cfg_logger_ = ::minirtc::get_configured_logger()) {   \
+      SPDLOG_LOGGER_TRACE(minirtc_cfg_logger_, __VA_ARGS__);               \
+    }                                                                      \
+  } while (0)
+#else
+#define LOG_TRACE_IF_CONFIGURED(...) (void)0
+#endif
+
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+#define LOG_DEBUG_IF_CONFIGURED(...)                                       \
+  do {                                                                     \
+    if (auto minirtc_cfg_logger_ = ::minirtc::get_configured_logger()) {   \
+      SPDLOG_LOGGER_DEBUG(minirtc_cfg_logger_, __VA_ARGS__);               \
+    }                                                                      \
+  } while (0)
+#else
+#define LOG_DEBUG_IF_CONFIGURED(...) (void)0
+#endif
+
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_INFO
+#define LOG_INFO_IF_CONFIGURED(...)                                        \
+  do {                                                                     \
+    if (auto minirtc_cfg_logger_ = ::minirtc::get_configured_logger()) {   \
+      SPDLOG_LOGGER_INFO(minirtc_cfg_logger_, __VA_ARGS__);                \
+    }                                                                      \
+  } while (0)
+#else
+#define LOG_INFO_IF_CONFIGURED(...) (void)0
+#endif
+
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_WARN
+#define LOG_WARN_IF_CONFIGURED(...)                                        \
+  do {                                                                     \
+    if (auto minirtc_cfg_logger_ = ::minirtc::get_configured_logger()) {   \
+      SPDLOG_LOGGER_WARN(minirtc_cfg_logger_, __VA_ARGS__);                \
+    }                                                                      \
+  } while (0)
+#else
+#define LOG_WARN_IF_CONFIGURED(...) (void)0
+#endif
+
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_ERROR
+#define LOG_ERROR_IF_CONFIGURED(...)                                       \
+  do {                                                                     \
+    if (auto minirtc_cfg_logger_ = ::minirtc::get_configured_logger()) {   \
+      SPDLOG_LOGGER_ERROR(minirtc_cfg_logger_, __VA_ARGS__);               \
+    }                                                                      \
+  } while (0)
+#else
+#define LOG_ERROR_IF_CONFIGURED(...) (void)0
+#endif
 }  // namespace minirtc
 
 #endif

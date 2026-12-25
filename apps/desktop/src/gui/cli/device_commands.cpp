@@ -249,6 +249,9 @@ Result GuiApplication::RunDeviceCommand(const Command& command, bool machine) {
   const auto trusted = path_manager_->GetConfigPath() / "trusted-devices";
   cache_path_ = PathToUtf8(cache);
   dll_log_path_ = PathToUtf8(path_manager_->GetLogPath());
+  if (!dll_log_path_.empty()) {
+    MiniRtcSetLogDirectory(dll_log_path_.c_str());
+  }
   const bool query = command.operation == Operation::Status;
   if (!query && UpdateMaintenanceActive()) return {Code::Busy};
   if (!query && !path_manager_->CreateDirectories(cache)) return {Code::Storage};

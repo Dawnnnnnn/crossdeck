@@ -60,6 +60,19 @@ extern "C" {
 MINIRTC_API int MiniRtcConfigureLogging(
     MiniRtcLogLevel level, MiniRtcOnLog callback, void* user_data);
 
+/**
+ * @brief Configure the process-wide MiniRTC log directory before peer creation.
+ *
+ * Safe to call multiple times and before any peer creation or capability probe.
+ * If logging was previously triggered using the default relative "logs" path
+ * before any directory was configured, transitions file output to the supplied
+ * directory safely. Never throws across the C ABI boundary.
+ *
+ * @param log_directory Non-null, non-empty NUL-terminated UTF-8 directory path.
+ * @return 0 on success, -1 for a null/empty path or an internal error.
+ */
+MINIRTC_API int MiniRtcSetLogDirectory(const char* log_directory);
+
 /// Optional process-wide UTC bounds (Unix seconds) for signaling TLS and ICE
 /// expiration. Return false when no authenticated time is available. The
 /// callback must be thread safe, nonblocking and valid for the process lifetime.

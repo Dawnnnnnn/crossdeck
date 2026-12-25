@@ -2892,6 +2892,9 @@ int GuiApplication::Run(bool login_launch) {
   }
   exec_log_path_ = path_manager_->GetLogPath();
   dll_log_path_ = PathToUtf8(exec_log_path_);
+  if (!dll_log_path_.empty()) {
+    MiniRtcSetLogDirectory(dll_log_path_.c_str());
+  }
   InitializeLogger();
   crash_diagnostics::Install(
       crash_diagnostics::CrashDirectoryForLogs(exec_log_path_),

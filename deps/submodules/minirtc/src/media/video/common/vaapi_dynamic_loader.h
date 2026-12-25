@@ -1618,7 +1618,7 @@ class VaapiDynamicLoader {
             std::chrono::steady_clock::now() - t0)
             .count();
     if (probe_.initialized) {
-      LOG_INFO(
+      LOG_INFO_IF_CONFIGURED(
           "VA-API loaded dynamically on {} [{}] in {} us "
           "(enc: H264={} H265={} H265_10={} AV1={}; dec: H264={} H265={} "
           "H265_10={} AV1={})",

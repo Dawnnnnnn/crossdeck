@@ -44,13 +44,13 @@ amf::AMFFactory* AmfFactory() {
     const auto library = LoadLibraryExW(AMF_DLL_NAME, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!library) {
       const DWORD error = GetLastError();
-      LOG_INFO("AMD AMF runtime unavailable (Windows error {})", error);
+      LOG_INFO_IF_CONFIGURED("AMD AMF runtime unavailable (Windows error {})", error);
       return nullptr;
     }
     const auto init = reinterpret_cast<AMFInit_Fn>(
         GetProcAddress(library, AMF_INIT_FUNCTION_NAME));
     if (!init) {
-      LOG_WARN("AMD AMF runtime does not export AMFInit");
+      LOG_WARN_IF_CONFIGURED("AMD AMF runtime does not export AMFInit");
       FreeLibrary(library);
       return nullptr;
     }
@@ -60,7 +60,8 @@ amf::AMFFactory* AmfFactory() {
       // Keep the driver module loaded for the lifetime of its interfaces.
       return factory;
     }
-    LOG_WARN("AMD AMF runtime initialization failed (AMF status {})", static_cast<int>(status));
+    LOG_WARN_IF_CONFIGURED("AMD AMF runtime initialization failed (AMF status {})",
+                           static_cast<int>(status));
     FreeLibrary(library);
     return nullptr;
   }();

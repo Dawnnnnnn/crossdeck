@@ -39,6 +39,9 @@ int GuiApplication::RunUnattended(void* stop_event, UnattendedPower& power) {
   if (log_directory.empty()) return 1;
   exec_log_path_ = log_directory;
   dll_log_path_ = PathToUtf8(exec_log_path_);
+  if (!dll_log_path_.empty()) {
+    MiniRtcSetLogDirectory(dll_log_path_.c_str());
+  }
   InitializeLogger();
   LOG_INFO("Unattended host initialized in session {}", session);
   // Reconnect starts WGC on this main thread, whereas the first unlock can

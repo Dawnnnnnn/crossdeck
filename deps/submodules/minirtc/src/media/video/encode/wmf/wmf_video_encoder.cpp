@@ -856,7 +856,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
           nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
           &encoder_device, nullptr, nullptr);
       if (FAILED(hr)) {
-        LOG_WARN("Could not create AMD HEVC D3D11 device (0x{:08x})", static_cast<uint32_t>(hr));
+        LOG_WARN_IF_CONFIGURED("Could not create AMD HEVC D3D11 device (0x{:08x})",
+                               static_cast<uint32_t>(hr));
         return MF_E_UNSUPPORTED_D3D_TYPE;
       }
     }
@@ -973,8 +974,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       if (SUCCEEDED(hr)) return hr;
       format_rejected |= hr == MF_E_INVALIDMEDIATYPE || hr == E_INVALIDARG ||
                          hr == E_OUTOFMEMORY;
-      LOG_DEBUG("Hardware {} MFT initialization failed: 0x{:08x}",
-                CodecName(), static_cast<uint32_t>(hr));
+      LOG_DEBUG_IF_CONFIGURED("Hardware {} MFT initialization failed: 0x{:08x}",
+                              CodecName(), static_cast<uint32_t>(hr));
     }
     if (try_p010 && !probe_only) {
       hdr_10bit_disabled_ = true;

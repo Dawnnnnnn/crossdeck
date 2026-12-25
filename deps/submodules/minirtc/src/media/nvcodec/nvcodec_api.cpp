@@ -86,9 +86,9 @@ static int LoadLibraryHelper(void** library, const char* winLib,
 #endif
   if (*library == NULL) {
 #ifdef _WIN32
-    LOG_ERROR("Unable to load library {}", winLib);
+    LOG_ERROR_IF_CONFIGURED("Unable to load library {}", winLib);
 #else
-    LOG_ERROR("Unable to load library {}", linuxLib);
+    LOG_ERROR_IF_CONFIGURED("Unable to load library {}", linuxLib);
 #endif
     return -1;
   }
@@ -166,7 +166,7 @@ static int LoadFunctionHelper(void* library, void** func,
   *func = dlsym(library, funcName);
 #endif
   if (*func == NULL) {
-    LOG_ERROR("Unable to find function {}", funcName);
+    LOG_ERROR_IF_CONFIGURED("Unable to find function {}", funcName);
     return -1;
   }
   return 0;
@@ -270,7 +270,7 @@ int LoadNvDecodeApi() {
   }
 
   nvdecode_api_loaded = true;
-  LOG_INFO("Load NVDEC API success");
+  LOG_INFO_IF_CONFIGURED("Load NVDEC API success");
   return 0;
 }
 
@@ -297,7 +297,7 @@ int LoadNvEncodeApi() {
   }
 
   nvencode_api_loaded = true;
-  LOG_INFO("Load NVENC API success");
+  LOG_INFO_IF_CONFIGURED("Load NVENC API success");
   return 0;
 }
 
@@ -346,7 +346,7 @@ int LoadCudaGraphicsInterop() {
     return -1;
   }
 
-  LOG_INFO("Load CUDA/OpenGL interop API success");
+  LOG_INFO_IF_CONFIGURED("Load CUDA/OpenGL interop API success");
   return 0;
 }
 
@@ -386,7 +386,7 @@ int LoadCudaD3D11Interop() {
     return -1;
   }
 
-  LOG_INFO("Load CUDA/D3D11 interop API success");
+  LOG_INFO_IF_CONFIGURED("Load CUDA/D3D11 interop API success");
   return 0;
 }
 #endif
