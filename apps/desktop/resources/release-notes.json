@@ -1,6 +1,11 @@
 {
   "zh-CN": [
-    "1.7.14 更新内容",
+    "1.8.0 更新内容",
+    "关键稳定性修复：修复 macOS 在只读根目录启动因日志目录未先初始化导致闪退的问题并增加全平台纵深防护；修复 macOS .pkg 覆盖降级时静默跳过替换的问题。",
+    "画质稳态与文件传输专项修复：解除高画质下永久 ALR 陷阱与码率双重腰斩、抑制低 RTT 软 FIR 关键帧风暴、修复 CCFB 乱序回溯及文件传输与视频通道互踩（分层退让与滑窗平滑折半，消除 8 KiB/s 锁死与 128 KiB 归零）。",
+    "底层传输与编解码升级：新增 ECN/L4S 拥塞标记解析、无锁 SIMD RS-FEC 加速（兼容 rs-v1）、NVENC/AMF 硬件 LTR+RPI 瞬时抗丢包、Windows WGC 24H2/DXGI 脏矩形 ROI 编码，以及 Linux VA-API 动态硬编硬解（可通过 MINIRTC_ENABLE_VAAPI=1 可选启用）。",
+    "全平台体验升级：Windows CrossDeckVda 升级 IddCx 1.10 硬件光标与 360 Hz DisplayID 2.0 虚拟屏；macOS 15 支持 10-bit HDR 采集、120 Hz ProMotion CAMetalDisplayLink、HiDPI 虚拟屏与 Apple Silicon DDC/CI 隐私屏；Linux 支持 PipeWire DMA-BUF、DRM GetFB2 与 Wayland 隐私屏；新增 3 并发断点续传与三选一文件冲突处理、崩溃转储与一键脱敏诊断导出、Ed25519 增量更新引擎、桌面半透明迷你窗/会话快速切换/HTML 富文本剪贴板，以及 Android HDR10、精准触摸放大镜、零权限局域网发现与外设工作站自适应。",
+    "1.7.14 历史更新",
     "桌面端交互与配置架构全面焕新：主设置重构为 4 维侧栏布局（主视图精简超 70%），流窗口悬浮栏收敛为 7 入口紧凑设计并搭配 3 标签页会话设置与 4+1 智能画质场景预设；新增全屏隐藏悬浮球、18 项自定义快捷键（含老板键）以及拖拽传文件默认目录兜底。",
     "Android 移动端操控与音频体验跃升：控制中心升级为 4 标签页原地刷新面板；新增全手势触觉反馈、相对鼠标灵敏度与加速度调节、双击按住拖拽及独立粘滞快捷键条；消除三指截屏冲突并释放三指呼出快捷栏；支持刘海屏全屏铺满与旋转自动重匹配；内置 3 套游戏键位预设及分享码导入导出，并引入原生无锁 AAudio 48 kHz 立体声低延迟播放引擎。",
     "双端无感自动重连与主动卡顿归因：桌面端与 Android 端均支持会话内断线无感自动重连，网络波动时无需退出会话即可平滑恢复；新增主动卡顿归因提示，实时识别链路波动或编解码压力并呈现清晰状态指引。",
@@ -153,7 +158,12 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.14",
+    "What’s New in 1.8.0",
+    "Critical stability fixes: fixed a macOS launch crash on read-only working directories caused by probing video capabilities before initializing the log directory, with cross-platform defense-in-depth hardening; fixed macOS .pkg installers silently skipping app replacement during downgrades.",
+    "Visual stability and file transfer fixes: eliminated the permanent ALR trap and double bitrate halving at high quality presets, suppressed low-RTT soft-FIR keyframe storms, fixed out-of-order CCFB rollback, and resolved bulk file transfer contention with video via tiered yielding and smooth window halving (eliminating 8 KiB/s stalls and 128 KiB window collapses).",
+    "Core transport and codec upgrades: added ECN/L4S congestion marking support, lock-free SIMD RS-FEC acceleration (backward-compatible with rs-v1), NVENC/AMF hardware LTR+RPI instant packet-loss recovery, Windows WGC 24H2/DXGI dirty-rect ROI encoding, and opt-in Linux dynamic VA-API hardware encode/decode (MINIRTC_ENABLE_VAAPI=1).",
+    "Cross-platform experience upgrades: Windows CrossDeckVda gains IddCx 1.10 hardware cursor and 360 Hz DisplayID 2.0 virtual displays; macOS 15 adds 10-bit HDR capture, 120 Hz ProMotion CAMetalDisplayLink, HiDPI virtual displays, and Apple Silicon DDC/CI privacy screen; Linux adds PipeWire DMA-BUF, DRM GetFB2, and Wayland privacy screen; plus 3-way concurrent resumable file transfer with 3-option conflict resolution, crash dumps with one-click redacted diagnostic export, Ed25519 delta updates, desktop translucent mini-window/quick session switching/HTML rich-text clipboard, and Android HDR10, precision touch magnifier, zero-permission LAN discovery, and peripheral workstation adaptation.",
+    "Earlier in 1.7.14",
     "Desktop UX and settings overhaul: redesigned main settings into a 4-category sidebar (reducing primary view clutter by over 70%) alongside a compact 7-entry floating stream bar, 3-tab session settings, and 4+1 smart quality scene presets; added full-screen floating-ball hiding, 18 customizable shortcuts (including Boss Key), and a default-directory fallback for drag-and-drop file transfers.",
     "Major Android control and audio upgrade: revamped the control center into an in-place 4-tab panel; added haptic feedback across gestures, relative mouse sensitivity and acceleration controls, double-tap-and-hold dragging, and a dedicated sticky shortcut bar; eliminated three-finger screenshot conflicts so three-finger gestures invoke the quick bar; added cutout edge-to-edge fill with automatic rotation re-matching, 3 built-in game keymap presets with share codes, and a native lock-free AAudio 48 kHz stereo low-latency playback engine.",
     "Seamless in-session auto-reconnect and proactive stutter attribution: both desktop and Android clients now recover automatically from transient disconnects without leaving the session, paired with proactive stutter diagnostics that surface network or codec bottlenecks in real time.",
@@ -306,7 +316,12 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.14 更新內容",
+    "1.8.0 更新內容",
+    "關鍵穩定性修復：修復 macOS 在唯讀根目錄啟動時因日誌目錄未先初始化導致閃退的問題並加入全平台縱深防護；修復 macOS .pkg 覆蓋降級時靜默跳過替換的問題。",
+    "畫質穩態與檔案傳輸專項修復：解除高畫質下永久 ALR 陷阱與碼率雙重腰斬、抑制低 RTT 軟 FIR 關鍵幀風暴、修復 CCFB 亂序回溯及檔案傳輸與視訊通道互踩（分層退讓與滑窗平滑折半，消除 8 KiB/s 鎖死與 128 KiB 歸零）。",
+    "底層傳輸與編解碼升級：新增 ECN/L4S 壅塞標記解析、無鎖 SIMD RS-FEC 加速（相容 rs-v1）、NVENC/AMF 硬體 LTR+RPI 瞬時抗丟包、Windows WGC 24H2/DXGI 髒矩形 ROI 編碼，以及 Linux VA-API 動態硬編硬解（可透過 MINIRTC_ENABLE_VAAPI=1 選用）。",
+    "全平台體驗升級：Windows CrossDeckVda 支援 IddCx 1.10 硬體游標與 360 Hz DisplayID 2.0 虛擬螢幕；macOS 15 支援 10-bit HDR 擷取、120 Hz ProMotion CAMetalDisplayLink、HiDPI 虛擬螢幕與 Apple Silicon DDC/CI 隱私螢幕；Linux 支援 PipeWire DMA-BUF、DRM GetFB2 與 Wayland 隱私螢幕；新增 3 並發斷點續傳與三選一檔案衝突處理、當機傾印與一鍵脫敏診斷匯出、Ed25519 增量更新引擎、桌面半透明迷你窗／工作階段快速切換／HTML 富文本剪貼簿，以及 Android HDR10、精準觸控放大鏡、零權限區域網路探索與外設工作站自適應。",
+    "1.7.14 歷史更新",
     "桌面端互動與設定架構全面煥新：主設定重構為 4 維側欄佈局（主檢視精簡逾 70%），串流視窗懸浮列收斂為 7 入口緊湊設計，搭配 3 分頁工作階段設定與 4+1 智慧畫質場景預設；新增全螢幕隱藏懸浮球、18 項自訂快速鍵（含老闆鍵）以及拖曳傳檔預設目錄備援。",
     "Android 行動端操控與音訊體驗躍升：控制中心升級為 4 分頁原地重新整理面板；新增全手勢觸覺回饋、相對滑鼠靈敏度與加速度調節、雙擊按住拖曳及獨立黏滯快速鍵列；消除三指截圖衝突並支援三指喚出快捷列；支援瀏海屏全螢幕填滿與旋轉自動重新匹配；內建 3 套遊戲鍵位預設與分享碼匯入匯出，並導入原生無鎖 AAudio 48 kHz 立體聲低延遲播放引擎。",
     "雙端無感自動重連與主動卡頓歸因：桌面端與 Android 端皆支援工作階段內斷線無感自動重連，網路波動時無需離開畫面即可平滑恢復；新增主動卡頓歸因提示，即時識別連線或編解碼瓶頸並提供清晰指引。",
@@ -459,7 +474,12 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.14",
+    "Что нового в версии 1.8.0",
+    "Критические исправления стабильности: устранен сбой при запуске на macOS из рабочей директории только для чтения из-за ранней проверки видео до инициализации каталога логов (с многоуровневой защитой на всех платформах); исправлен тихий пропуск замены приложения в установщиках macOS .pkg при понижении версии.",
+    "Исправления стабильности качества и передачи файлов: устранены постоянная ловушка ALR и двойное падение битрейта на высоких пресетах, подавлены штормы ключевых кадров soft-FIR при низком RTT, исправлен откат CCFB при нарушении порядка пакетов и устранена конкуренция передачи файлов с видео (уровневая уступка и плавное деление окна вместо зависания на 8 КиБ/с и сброса к 128 КиБ).",
+    "Обновления транспорта и кодеков: добавлены обработка меток перегрузки ECN/L4S, ускорение RS-FEC на неблокирующем SIMD (совместимо с rs-v1), аппаратное восстановление потерь LTR+RPI для NVENC/AMF, кодирование ROI по грязным областям Windows WGC 24H2/DXGI и опциональное динамическое аппаратное кодирование/декодирование VA-API в Linux (MINIRTC_ENABLE_VAAPI=1).",
+    "Улучшения на всех платформах: в Windows CrossDeckVda добавлены аппаратный курсор IddCx 1.10 и виртуальные дисплеи DisplayID 2.0 до 360 Гц; в macOS 15 — захват 10-bit HDR, 120 Гц ProMotion CAMetalDisplayLink, виртуальные экраны HiDPI и экран приватности Apple Silicon DDC/CI; в Linux — PipeWire DMA-BUF, DRM GetFB2 и экран приватности Wayland; а также 3-поточная докачка файлов с выбором разрешения конфликтов, дампы сбоев и экспорт обезличенной диагностики в один клик, дельта-обновления Ed25519, полупрозрачное мини-окно/быстрое переключение сессий/HTML-буфер обмена, и на Android — HDR10, точная лупа касания, обнаружение в локальной сети без лишних разрешений и адаптация под рабочую станцию с периферией.",
+    "Ранее в 1.7.14",
     "Обновлённый интерфейс и настройки на ПК: главные настройки переработаны в 4-раздельную боковую панель (основной экран стал компактнее более чем на 70%), добавлены компактная плавающая панель на 7 пунктов, 3-вкладочные настройки сессии и 4+1 интеллектуальных пресета качества; появились скрытие плавающей кнопки в полноэкранном режиме, 18 настраиваемых горячих клавиш (включая «клавишу босса») и резервная папка по умолчанию для перетаскивания файлов.",
     "Крупное обновление управления и звука на Android: центр управления переведён на 4 вкладки с мгновенным обновлением на месте; добавлены тактильная отдача для жестов, настройка чувствительности и ускорения относительной мыши, перетаскивание двойным нажатием с удержанием и отдельная панель залипающих сочетаний клавиш; устранён конфликт трёхпальцевого скриншота для вызова быстрой панели; добавлены отображение на весь экран с вырезом, автоадаптация при повороте, 3 игровых пресета раскладки с кодами обмена и нативный lock-free движок AAudio 48 кГц стерео.",
     "Незаметное автопереподключение и диагностика подтормаживаний: на ПК и Android реализовано бесшовное восстановление сессии без закрытия окна, а также проактивные подсказки о причинах подтормаживаний сети или кодека.",
@@ -612,6 +632,11 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.0 の更新内容",
+    "重大な安定性修正：読み取り専用のルート作業ディレクトリで起動時にログフォルダ初期化前の動画機能検出により macOS がクラッシュする不具合を修正し、全プラットフォームで多層防御を追加。macOS の .pkg インストーラーでダウングレード時に置換が黙ってスキップされる問題も修正しました。",
+    "画質安定化とファイル転送の改善：高画質設定時の恒久 ALR トラップとビットレート二重半減を解消し、低 RTT 下のソフト FIR キーフレーム連発を抑制。CCFB の順序逆転巻き戻しを修正し、段階的譲歩と滑らかなウィンドウ半減によりファイル転送と映像の競合（8 KiB/s 固定・128 KiB 低下）を解消しました。",
+    "基盤トランスポート・コーデック刷新：ECN/L4S 輻輳マーク解析、ロックフリー SIMD RS-FEC 高速化（rs-v1 互換）、NVENC/AMF ハードウェア LTR+RPI 瞬間パケットロス回復、Windows WGC 24H2/DXGI ダーティ矩形 ROI エンコード、Linux 動的 VA-API ハードウェア入出力（MINIRTC_ENABLE_VAAPI=1 で任意有効化）を追加しました。",
+    "全プラットフォーム体験の向上：Windows CrossDeckVda が IddCx 1.10 ハードウェアカーソルと 360 Hz DisplayID 2.0 仮想ディスプレイに対応。macOS 15 で 10-bit HDR キャプチャ、120 Hz ProMotion CAMetalDisplayLink、HiDPI 仮想ディスプレイ、Apple Silicon DDC/CI プライバシー画面に対応。Linux で PipeWire DMA-BUF、DRM GetFB2、Wayland プライバシー画面を追加。さらに 3 並列レジューム転送と 3 択競合解決、クラッシュダンプとワンクリック匿名化診断出力、Ed25519 差分更新、半透明ミニウィンドウ／セッション高速切替／HTML リッチテキストクリップボード、Android の HDR10・精密タッチルーペ・権限不要 LAN 探索・外付け周辺機器ワークステーション最適化を搭載しました。",
     "1.7.14 の更新内容",
     "デスクトップ UI と設定構造を全面刷新：メイン設定を 4 カテゴリのサイドバー構成に再設計（メイン表示項目を 70% 以上整理）し、7 項目に集約したコンパクトなフローティングバー、3 タブのセッション設定、4+1 のスマート画質プリセットを導入。フルスクリーン時のフローティングボタン非表示、ボスキーを含む 18 種のカスタムショートカット、ドラッグ＆ドロップ転送時のデフォルト保存先フォールバックを追加しました。",
     "Android の操作性と音声再生を大幅に強化：コントロールセンターを 4 タブのインプレース更新パネルへ刷新。全ジェスチャーの触覚フィードバック、相対マウス感度・加速度調整、ダブルタップ長押しドラッグ、独立したスティッキーショートカットバーを追加。3 本指スクリーンショット競合を解消してクイックバー呼び出しに対応し、ノッチ画面フル表示・回転時の自動解像度再適合、共有コード対応のゲームキー配置プリセット 3 種、ネイティブ・ロックフリー AAudio 48 kHz ステレオ低遅延再生エンジンを実装しました。",
@@ -765,7 +790,12 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.14 업데이트 내용",
+    "1.8.0 업데이트 내용",
+    "핵심 안정성 수정: macOS 읽기 전용 작업 디렉터리에서 로그 폴더 초기화 전 비디오 기능 탐색으로 발생하던 실행 즉시 크래시를 수정하고 전 플랫폼 다중 방어를 적용했습니다. macOS .pkg 다운그레이드 설치 시 앱 교체가 조용히 건너뛰어지는 문제도 해결했습니다.",
+    "화질 안정화 및 파일 전송 집중 수정: 고화질 프리셋의 영구 ALR 함정과 비트레이트 이중 반감을 해소하고 저지연 RTT 환경의 소프트 FIR 키프레임 폭주를 억제했습니다. CCFB 비순차 롤백을 수정하고 계층적 양보와 부드러운 윈도우 반감을 적용해 파일 전송과 영상 채널 간 경합(8 KiB/s 고정 및 128 KiB 급락)을 제거했습니다.",
+    "코어 전송 및 코덱 업그레이드: ECN/L4S 혼잡 표시 처리, 락프리 SIMD RS-FEC 가속(rs-v1 호환), NVENC/AMF 하드웨어 LTR+RPI 즉각 패킷 손실 복구, Windows WGC 24H2/DXGI 변경 영역 ROI 인코딩 및 Linux 동적 VA-API 하드웨어 가속(MINIRTC_ENABLE_VAAPI=1 선택 활성화)을 추가했습니다.",
+    "전 플랫폼 사용성 업그레이드: Windows CrossDeckVda에 IddCx 1.10 하드웨어 커서와 360 Hz DisplayID 2.0 가상 디스플레이를 도입했습니다. macOS 15 10-bit HDR 캡처, 120 Hz ProMotion CAMetalDisplayLink, HiDPI 가상 화면, Apple Silicon DDC/CI 프라이버시 화면 및 Linux PipeWire DMA-BUF, DRM GetFB2, Wayland 프라이버시 화면을 지원합니다. 3동시 이어받기 및 3지선다 파일 충돌 처리, 크래시 덤프 및 원클릭 마스킹 진단 내보내기, Ed25519 증분 업데이트, 데스크톱 반투명 미니창/빠른 세션 전환/HTML 서식 클립보드, Android HDR10·정밀 터치 돋보기·무권한 LAN 검색·외부 주변기기 워크스테이션 적응 기능도 추가되었습니다.",
+    "1.7.14 이전 업데이트",
     "데스크톱 UI 및 설정 아키텍처 전면 개편: 기본 설정을 4개 카테고리 사이드바로 재구성해 메인 화면 복잡도를 70% 이상 줄였고, 7개 핵심 항목의 컴팩트 플로팅 바, 3탭 세션 설정, 4+1 스마트 화질 프리셋을 도입했습니다. 전체 화면 플로팅 볼 숨김, 보스 키 포함 18개 사용자 지정 단축키, 드래그 앤 드롭 파일 전송 기본 폴더 폴백을 추가했습니다.",
     "Android 조작성과 오디오 경험 대폭 향상: 제어 센터를 4탭 제자리 갱신 패널로 개편하고 전체 제스처 햅틱 피드백, 상대 마우스 감도·가속도 조절, 두 번 탭 후 길게 눌러 드래그, 독립 고정 단축키 바를 추가했습니다. 세 손가락 스크린샷 충돌을 해소해 빠른 도구 모음 호출을 지원하며, 노치 전체 화면 채움 및 회전 자동 재맞춤, 공유 코드가 포함된 게임 키맵 프리셋 3종, 네이티브 락프리 AAudio 48 kHz 스테레오 저지연 재생 엔진을 탑재했습니다.",
     "세션 내 무중단 자동 재연결 및 끊김 원인 안내: 데스크톱과 Android 모두 창을 닫지 않고 일시적 단절을 자동 복구하며, 지연·패킷 손실·코덱 병목을 실시간으로 진단해 원인을 안내합니다.",
@@ -918,7 +948,12 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.14",
+    "Neuerungen in 1.8.0",
+    "Kritische Stabilitätskorrekturen: Absturz beim macOS-Start in schreibgeschützten Arbeitsverzeichnissen durch frühe Videoprüfung vor Initialisierung des Log-Ordners behoben (mit plattformübergreifender Tiefenabsicherung); stilles Überspringen von App-Ersetzungen bei macOS-.pkg-Downgrades behoben.",
+    "Bildstabilität & Dateiübertragung: Dauerhafte ALR-Falle und doppelte Bitratenhalbierung bei hohen Qualitätsstufen beseitigt, Soft-FIR-Keyframe-Stürme bei niedriger RTT unterdrückt, fehlerhafte CCFB-Rücksprünge korrigiert sowie Konflikte zwischen Dateiübertragung und Video durch gestuftes Nachgeben und sanfte Fensterhalbierung behoben (kein 8-KiB/s-Stillstand und kein 128-KiB-Einbruch mehr).",
+    "Transport- & Codec-Upgrades: Unterstützung für ECN/L4S-Stausignalisierung, lock-freie SIMD-RS-FEC-Beschleunigung (kompatibel mit rs-v1), NVENC/AMF-Hardware-LTR+RPI gegen Paketverlust, Windows WGC 24H2/DXGI Dirty-Rect-ROI-Encoding sowie optionales dynamisches Linux-VA-API-Hardware-En-/Decoding (MINIRTC_ENABLE_VAAPI=1).",
+    "Plattformübergreifende Neuerungen: Windows CrossDeckVda mit IddCx-1.10-Hardwarecursor und 360-Hz-DisplayID-2.0-Virtuellbildschirmen; macOS 15 mit 10-Bit-HDR-Aufnahme, 120-Hz-ProMotion-CAMetalDisplayLink, HiDPI-Virtuellbildschirmen und Apple-Silicon-DDC/CI-Datenschutzbildschirm; Linux mit PipeWire-DMA-BUF, DRM-GetFB2 und Wayland-Datenschutzbildschirm; zudem 3-fach paralleler fortsetzbarer Dateitransfer mit 3-Optionen-Konfliktlösung, Absturzabbilder & anonymisierter Ein-Klick-Diagnoseexport, Ed25519-Delta-Updates, halbtransparentes Mini-Fenster/schneller Sitzungswechsel/HTML-Zwischenablage sowie Android-HDR10, Präzisions-Touch-Lupe, berechtigungsfreie LAN-Erkennung und Peripherie-Workstation-Anpassung.",
+    "Früher in 1.7.14",
     "Runderneuerte Desktop-Oberfläche und Einstellungen: Hauptmenü in eine 4-Bereiche-Seitenleiste umgebaut (über 70 % übersichtlicher) mit kompakter 7-Punkte-Steuerleiste, 3-Tab-Sitzungseinstellungen und 4+1 smarten Qualitäts-Presets; neu sind das Ausblenden des schwebenden Buttons im Vollbild, 18 anpassbare Tastenkürzel (inkl. Boss-Key) und ein Standardordner-Fallback beim Drag-and-Drop-Dateiversand.",
     "Großes Steuerungs- und Audio-Upgrade unter Android: Kontrollzentrum auf ein direkt aktualisierendes 4-Tab-Panel umgestellt; haptisches Feedback für alle Gesten, Empfindlichkeit und Beschleunigung für relative Maussteuerung, Doppeltippen-und-Halten zum Ziehen sowie eine separate einrastende Shortcut-Leiste hinzugefügt; Drei-Finger-Screenshot-Konflikt behoben (ruft nun die Schnellleiste auf); randlose Notch-Darstellung mit automatischer Neuanpassung bei Drehung, 3 integrierte Game-Keymap-Presets mit Share-Codes sowie eine native lock-freie AAudio-Engine (48 kHz Stereo).",
     "Nahtlose automatische Wiederverbindung und proaktive Ruckel-Diagnose: Desktop und Android verbinden sich bei kurzen Unterbrechungen unauffällig innerhalb der laufenden Sitzung neu und weisen aktiv auf Netzwerk- oder Codec-Engpässe hin.",
@@ -1071,7 +1106,12 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.14",
+    "Nouveautés de la 1.8.0",
+    "Correctifs critiques de stabilité : correction du plantage au lancement sur macOS depuis un répertoire de travail en lecture seule (sondage vidéo avant l'initialisation du dossier de journaux) avec renforcement multiplateforme ; correction des paquets macOS .pkg qui ignoraient silencieusement le remplacement lors d'une rétrogradation.",
+    "Stabilité d'image et transfert de fichiers : suppression du piège ALR permanent et de la double division du débit en haute qualité, atténuation des tempêtes d'images clés soft-FIR à faible RTT, correction des retours CCFB hors ordre et résolution des conflits entre transfert de fichiers et vidéo via un céder par paliers et une réduction progressive de fenêtre (fin des blocages à 8 Kio/s et chutes à 128 Kio).",
+    "Améliorations transport et codecs : prise en charge des marquages ECN/L4S, accélération RS-FEC SIMD sans verrou (compatible rs-v1), reprise instantanée matérielle NVENC/AMF LTR+RPI, encodage ROI par zones modifiées Windows WGC 24H2/DXGI et encodage/décodage matériel Linux VA-API dynamique optionnel (MINIRTC_ENABLE_VAAPI=1).",
+    "Améliorations multiplateformes : curseur matériel IddCx 1.10 et écran virtuel DisplayID 2.0 360 Hz sur Windows CrossDeckVda ; capture HDR 10 bits macOS 15, ProMotion 120 Hz CAMetalDisplayLink, écran virtuel HiDPI et écran de confidentialité Apple Silicon DDC/CI ; PipeWire DMA-BUF, DRM GetFB2 et écran de confidentialité Wayland sur Linux ; transfert simultané 3 flux avec reprise et résolution de conflit en 3 choix, vidages de plantage et export de diagnostic anonymisé en un clic, mises à jour différentielles Ed25519, mini-fenêtre translucide/changement rapide de session/presse-papiers HTML enrichi, et sur Android : HDR10, loupe tactile de précision, découverte LAN sans permission et adaptation poste de travail périphériques.",
+    "Précédemment dans 1.7.14",
     "Refonte complète de l’interface et des paramètres bureau : réglages réorganisés en barre latérale à 4 catégories (vue principale allégée de plus de 70 %), barre flottante compacte à 7 entrées, paramètres de session en 3 onglets et 4+1 préréglages intelligents de qualité ; ajout du masquage de la bulle flottante en plein écran, de 18 raccourcis personnalisables (dont la touche Boss) et d’un dossier par défaut de secours pour le glisser-déposer de fichiers.",
     "Bond en avant du contrôle et de l’audio sur Android : centre de contrôle repensé en panneau à 4 onglets actualisé sur place ; retour haptique complet, sensibilité et accélération de la souris relative, glisser par double-appui maintenu et barre de raccourcis rémanents dédiée ; suppression du conflit de capture à trois doigts au profit de la barre rapide ; affichage plein écran sur encoche avec réadaptation automatique à la rotation, 3 préréglages de commandes de jeu avec codes de partage et moteur audio natif AAudio 48 kHz stéréo sans verrou.",
     "Reconnexion automatique transparente et diagnostic proactif des saccades : les clients bureau et Android rétablissent la session sans la fermer lors des coupures passagères et signalent clairement les causes de latence réseau ou codec.",
@@ -1224,7 +1264,12 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.14",
+    "Novedades de la versión 1.8.0",
+    "Correcciones críticas de estabilidad: solucionado el cierre inesperado al iniciar macOS en un directorio de trabajo de solo lectura por sondear vídeo antes de inicializar la carpeta de registros (con defensa en profundidad multiplataforma); corregido el instalador macOS .pkg que omitía silenciosamente el reemplazo al degradar de versión.",
+    "Estabilidad visual y transferencia de archivos: eliminada la trampa ALR permanente y la doble reducción a la mitad del bitrate en alta calidad, frenadas las tormentas de fotogramas clave soft-FIR con RTT bajo, corregido el retroceso de CCFB fuera de orden y resuelta la contención entre archivos y vídeo mediante cesión escalonada y reducción suave de ventana (sin bloqueos a 8 KiB/s ni caídas a 128 KiB).",
+    "Mejoras de transporte y códecs: soporte para marcado de congestión ECN/L4S, aceleración RS-FEC SIMD sin bloqueos (compatible con rs-v1), recuperación instantánea por hardware LTR+RPI en NVENC/AMF, codificación ROI por regiones sucias en Windows WGC 24H2/DXGI y aceleración dinámica VA-API opcional en Linux (MINIRTC_ENABLE_VAAPI=1).",
+    "Experiencia mejorada en todas las plataformas: Windows CrossDeckVda añade cursor por hardware IddCx 1.10 y pantallas virtuales DisplayID 2.0 de 360 Hz; macOS 15 suma captura HDR de 10 bits, ProMotion 120 Hz CAMetalDisplayLink, pantallas virtuales HiDPI y pantalla de privacidad DDC/CI en Apple Silicon; Linux añade PipeWire DMA-BUF, DRM GetFB2 y pantalla de privacidad en Wayland; además de transferencias reanudables en 3 hilos con resolución de conflictos en 3 opciones, volcados de fallo y exportación diagnóstica anonimizada en un clic, actualizaciones delta Ed25519, miniventana translúcida/cambio rápido de sesión/portapapeles HTML, y en Android HDR10, lupa táctil de precisión, descubrimiento LAN sin permisos y adaptación a estación con periféricos.",
+    "Anteriormente en 1.7.14",
     "Renovación integral de interfaz y configuración en escritorio: ajustes principales reorganizados en una barra lateral de 4 categorías (más de un 70 % menos de carga visual), barra flotante compacta de 7 accesos, ajustes de sesión en 3 pestañas y 4+1 preajustes inteligentes de calidad; ahora permite ocultar el botón flotante en pantalla completa, personalizar 18 atajos (incluida la tecla jefe) y usar una carpeta predeterminada de respaldo al arrastrar archivos.",
     "Salto en control y audio en Android: panel de control renovado con 4 pestañas de actualización instantánea; respuesta háptica en gestos, sensibilidad y aceleración de ratón relativo, arrastre con doble toque mantenido y barra independiente de atajos persistentes; eliminación del conflicto de captura con tres dedos para abrir la barra rápida; pantalla completa en áreas con muesca con reajuste automático al rotar, 3 preajustes de controles de juego con códigos para compartir y motor nativo AAudio estéreo de 48 kHz sin bloqueos.",
     "Reconexión automática fluida y diagnóstico proactivo de tirones: tanto escritorio como Android recuperan desconexiones breves sin salir de la sesión y muestran avisos claros sobre cuellos de botella de red o códec.",
@@ -1377,7 +1422,12 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.14",
+    "Novidades da versão 1.8.0",
+    "Correções críticas de estabilidade: corrigida a falha imediata ao iniciar no macOS em diretório de trabalho somente leitura causada pela detecção de vídeo antes da inicialização da pasta de logs (com proteção em profundidade multiplataforma); corrigido o instalador macOS .pkg que ignorava silenciosamente a substituição ao fazer downgrade.",
+    "Estabilidade de imagem e transferência de arquivos: eliminadas a armadilha ALR permanente e a dupla redução pela metade da taxa de bits em alta qualidade, contidas tempestades de quadros-chave soft-FIR em baixo RTT, corrigido o retrocesso fora de ordem do CCFB e resolvida a disputa entre arquivos e vídeo com recuo em camadas e redução suave de janela (eliminando travamentos a 8 KiB/s e quedas para 128 KiB).",
+    "Atualizações de transporte e codecs: suporte à marcação de congestionamento ECN/L4S, aceleração SIMD RS-FEC sem travas (compatível com rs-v1), recuperação instantânea por hardware LTR+RPI em NVENC/AMF, codificação ROI por regiões alteradas no Windows WGC 24H2/DXGI e aceleração dinâmica VA-API opcional no Linux (MINIRTC_ENABLE_VAAPI=1).",
+    "Experiência aprimorada em todas as plataformas: Windows CrossDeckVda traz cursor por hardware IddCx 1.10 e telas virtuais DisplayID 2.0 de 360 Hz; macOS 15 adiciona captura HDR de 10 bits, ProMotion 120 Hz CAMetalDisplayLink, telas virtuais HiDPI e tela de privacidade DDC/CI em Apple Silicon; Linux adiciona PipeWire DMA-BUF, DRM GetFB2 e tela de privacidade Wayland; além de transferências retomáveis em 3 fluxos com 3 opções para conflitos, dumps de falha e exportação de diagnóstico anonimizado em um clique, atualizações delta Ed25519, minijanela translúcida/troca rápida de sessão/área de transferência HTML e, no Android, HDR10, lupa tátil de precisão, descoberta LAN sem permissões e adaptação a estação com periféricos.",
+    "Anteriormente na versão 1.7.14",
     "Interface e configurações de desktop totalmente renovadas: configurações reorganizadas em barra lateral de 4 categorias (tela principal mais de 70% mais enxuta), barra flutuante compacta de 7 entradas, ajustes de sessão em 3 abas e 4+1 perfis inteligentes de qualidade; adição de ocultação do botão flutuante em tela cheia, 18 atalhos personalizáveis (incluindo Tecla Chefe) e pasta padrão de fallback ao arrastar e soltar arquivos.",
     "Grande evolução de controle e áudio no Android: central de controle reformulada em 4 abas com atualização local; retorno tátil em gestos, sensibilidade e aceleração do mouse relativo, arraste com toque duplo mantido e barra dedicada de atalhos fixos; fim do conflito de captura com três dedos para abrir a barra rápida; preenchimento total em telas com recorte e reajuste automático ao girar, 3 perfis integrados de teclas para jogos com códigos de compartilhamento e mecanismo nativo AAudio estéreo 48 kHz sem bloqueios.",
     "Reconexão automática transparente e diagnóstico proativo de engasgos: desktop e Android restabelecem quedas breves sem fechar a sessão e identificam em tempo real gargalos de rede ou codec.",
@@ -1530,7 +1580,12 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.14 sürümündeki yenilikler",
+    "1.8.0 sürümündeki yenilikler",
+    "Kritik kararlılık düzeltmeleri: macOS'ta salt okunur çalışma dizininde günlük klasörü hazırlanmadan video yeteneği sorgulanması nedeniyle oluşan açılış çökmesi çok katmanlı çapraz platform korumayla giderildi; macOS .pkg yükleyicisinin sürüm düşürme sırasında uygulama değiştirmeyi sessizce atlaması düzeltildi.",
+    "Görüntü kararlılığı ve dosya aktarımı düzeltmeleri: yüksek kalite ayarlarındaki kalıcı ALR tuzağı ve çift bit hızı yarılanması kaldırıldı, düşük RTT yumuşak FIR anahtar kare fırtınaları bastırıldı, sırasız CCFB geri sarımı düzeltildi ve kademeli geri çekilme ile yumuşak pencere yarılaması sayesinde dosya aktarımı-video çakışması (8 KiB/s kilitlenme ve 128 KiB düşüşü) giderildi.",
+    "Temel aktarım ve kodek yükseltmeleri: ECN/L4S tıkanıklık işareti desteği, kilitsiz SIMD RS-FEC hızlandırması (rs-v1 uyumlu), NVENC/AMF donanım LTR+RPI anlık paket kaybı kurtarma, Windows WGC 24H2/DXGI kirli bölge ROI kodlama ve Linux isteğe bağlı dinamik VA-API donanım kodlama/çözme (MINIRTC_ENABLE_VAAPI=1) eklendi.",
+    "Tüm platformlarda deneyim yükseltmesi: Windows CrossDeckVda IddCx 1.10 donanım imleci ve 360 Hz DisplayID 2.0 sanal ekran kazandı; macOS 15 10-bit HDR yakalama, 120 Hz ProMotion CAMetalDisplayLink, HiDPI sanal ekran ve Apple Silicon DDC/CI gizlilik ekranı eklendi; Linux PipeWire DMA-BUF, DRM GetFB2 ve Wayland gizlilik ekranı desteklendi; ayrıca 3 eşzamanlı devam ettirilebilir aktarım ve 3 seçenekli çakışma çözümü, çökme dökümü ve tek tıkla anonim tanılama dışa aktarımı, Ed25519 fark güncellemeleri, yarı saydam mini pencere/hızlı oturum geçişi/HTML zengin pano ile Android HDR10, hassas dokunmatik büyüteç, izinsiz LAN keşfi ve çevre birimi iş istasyonu uyumu sunuldu.",
+    "1.7.14 önceki değişiklikler",
     "Masaüstü arayüz ve ayar mimarisi yenilendi: ana ayarlar 4 kategorili yan menüye taşındı (ana görünüm %70'in üzerinde sadeleştirildi); 7 öğeli kompakt kayan çubuk, 3 sekmeli oturum ayarları ve 4+1 akıllı kalite ön ayarı eklendi. Tam ekranda kayan düğmeyi gizleme, Patron Tuşu dahil 18 özelleştirilebilir kısayol ve sürükle-bırak dosya aktarımı için varsayılan klasör yedeği kullanıma sunuldu.",
     "Android kontrol ve ses deneyiminde büyük sıçrama: kontrol merkezi yerinde güncellenen 4 sekmeli panele yükseltildi; tüm hareketler için dokunsal geri bildirim, göreceli fare hassasiyeti/ivmesi, çift dokunup tutarak sürükleme ve ayrı yapışkan kısayol çubuğu eklendi. Üç parmak ekran görüntüsü çakışması giderilerek hızlı çubuk açma desteklendi; çentikli tam ekran ve döndürmede otomatik yeniden eşleme, paylaşım kodlu 3 dahili oyun tuş şeması ve yerel kilitsiz AAudio 48 kHz stereo düşük gecikmeli ses motoru eklendi.",
     "Kesintisiz otomatik yeniden bağlanma ve proaktif takılma analizi: hem masaüstü hem Android istemcileri oturumdan çıkmadan kısa kopmaları otomatik olarak toparlar ve ağ veya kodek kaynaklı takılmaları anlık olarak bildirir.",
@@ -1683,7 +1738,12 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.14",
+    "מה חדש בגרסה 1.8.0",
+    "תיקוני יציבות קריטיים: תוקנה קריסת הפעלה ב-macOS מתיקיית עבודה לקריאה בלבד שנגרמה מבדיקת יכולות וידאו לפני אתחול תיקיית הלוגים (עם הגנה רב-שכבתית בכל הפלטפורמות); תוקן דילוג שקט על החלפת האפליקציה בחבילות ‎.pkg‎ של macOS בעת שנמוך גרסה.",
+    "שיפורי יציבות איכות תמונה והעברת קבצים: הוסרו מלכודת ה-ALR הקבועה וחיתוך כפול של קצב הסיביות באיכות גבוהה, רוסנו סופות פריימי מפתח של soft-FIR ב-RTT נמוך, תוקנה חזרה לאחור של CCFB מחוץ לסדר ונפתרה התנגשות בין העברת קבצים לווידאו באמצעות ויתור מדורג וחציית חלון חלקה (ללא תקיעת ‎8 KiB/s‎ או צניחה ל-‎128 KiB‎).",
+    "שדרוגי תשתית שידור וקודקים: נוספו תמיכה בסימוני עומס ECN/L4S, האצת RS-FEC ב-SIMD ללא נעילות (תואם ‎rs-v1‎), שחזור אובדן חבילות מיידי בחומרה LTR+RPI ב-NVENC/AMF, קידוד ROI לאזורים שהשתנו ב-Windows WGC 24H2/DXGI והאצת VA-API דינמית אופציונלית ב-Linux‏ (‎MINIRTC_ENABLE_VAAPI=1‎).",
+    "שדרוגי חוויה בכל הפלטפורמות: Windows CrossDeckVda מוסיף סמן חומרה IddCx 1.10 ותצוגות וירטואליות DisplayID 2.0 עד ‎360 Hz‎; ב-macOS 15 נוספו לכידת HDR 10-bit,‏ ‎120 Hz ProMotion CAMetalDisplayLink‎, תצוגות HiDPI וירטואליות ומסך פרטיות DDC/CI ב-Apple Silicon; ב-Linux נוספו PipeWire DMA-BUF,‏ DRM GetFB2 ומסך פרטיות ב-Wayland; בנוסף ל-3 העברות קבצים מקביליות עם המשך אוטומטי ופתרון התנגשויות ב-3 אפשרויות, דוחות קריסה וייצוא אבחון מוסתר בלחיצה, עדכוני דלתא Ed25519, חלון מיני שקוף למחצה/מעבר מהיר בין סשנים/לוח HTML עשיר, וב-Android:‏ HDR10, זכוכית מגדלת מדויקת למגע, גילוי LAN ללא הרשאות והתאמה לתחנת עבודה עם ציוד היקפי.",
+    "קודם בגרסה 1.7.14",
     "שדרוג מקיף של ממשק והגדרות שולחן העבודה: ההגדרות הראשיות אורגנו מחדש לסרגל צד בן 4 קטגוריות (צמצום של מעל 70% בעומס התצוגה), לצד סרגל צף קומפקטי בן 7 פריטים, הגדרות הפעלה ב-3 לשוניות ו-4+1 ערכות איכות חכמות; נוספו הסתרת הכפתור הצף במסך מלא, 18 קיצורי מקשים מותאמים אישית (כולל מקש בוס) ותיקיית ברירת מחדל לגרירת קבצים.",
     "קפיצת מדרגה בשליטה ובשמע ב-Android: מרכז הבקרה שודרג ללוח בן 4 לשוניות עם רענון מיידי במקום; נוספו משוב רטט לכל המחוות, רגישות והאצה לעכבר יחסי, גרירה בלחיצה כפולה ממושכת וסרגל קיצורים דביקים ייעודי; בוטלה ההתנגשות בצילום מסך ב-3 אצבעות לפתיחת הסרגל המהיר; נוספו מילוי מלא סביב מגרעת והתאמה אוטומטית בסיבוב, 3 פריסות משחק מובנות עם קודי שיתוף ומנוע שמע מקומי AAudio 48 kHz סטריאו בהשהיה נמוכה.",
     "חיבור מחדש אוטומטי חלק ואבחון גמגומים יזום: לקוחות שולחן העבודה ו-Android מתאוששים אוטומטית מניתוקים קצרים בלי לצאת מההפעלה ומציגים אבחון ברור לצווארי בקבוק ברשת או בקודק.",
@@ -1836,7 +1896,12 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.14",
+    "Có gì mới trong phiên bản 1.8.0",
+    "Sửa lỗi ổn định trọng yếu: khắc phục sự cố macOS văng ngay khi khởi chạy từ thư mục làm việc chỉ đọc do thăm dò video trước khi khởi tạo thư mục nhật ký (kèm bảo vệ nhiều lớp đa nền tảng); sửa lỗi bộ cài macOS .pkg âm thầm bỏ qua việc thay thế ứng dụng khi hạ phiên bản.",
+    "Sửa lỗi ổn định hình ảnh và truyền tệp: loại bỏ bẫy ALR vĩnh viễn và lỗi giảm đôi tốc độ bit hai lần ở mức chất lượng cao, ngăn bão khung hình chính soft-FIR khi RTT thấp, sửa lỗi quay ngược CCFB sai thứ tự và giải quyết xung đột giữa truyền tệp với video bằng nhường băng thông theo tầng và giảm cửa sổ mượt mà (hết treo ở 8 KiB/s và tụt về 128 KiB).",
+    "Nâng cấp lõi truyền tải và codec: bổ sung xử lý đánh dấu nghẽn ECN/L4S, tăng tốc SIMD RS-FEC không khóa (tương thích rs-v1), phục hồi mất gói tức thì bằng phần cứng LTR+RPI trên NVENC/AMF, mã hóa ROI vùng thay đổi Windows WGC 24H2/DXGI và mã hóa/giải mã phần cứng VA-API động tùy chọn trên Linux (MINIRTC_ENABLE_VAAPI=1).",
+    "Nâng cấp trải nghiệm đa nền tảng: Windows CrossDeckVda bổ sung con trỏ phần cứng IddCx 1.10 và màn hình ảo DisplayID 2.0 360 Hz; macOS 15 hỗ trợ quay HDR 10-bit, ProMotion 120 Hz CAMetalDisplayLink, màn hình ảo HiDPI và màn hình riêng tư Apple Silicon DDC/CI; Linux hỗ trợ PipeWire DMA-BUF, DRM GetFB2 và màn hình riêng tư Wayland; kèm truyền tệp song song 3 luồng tiếp tục sau gián đoạn với 3 tùy chọn xử lý trùng tệp, kết xuất lỗi và xuất chẩn đoán ẩn danh một chạm, cập nhật gia tăng Ed25519, cửa sổ mini bán trong suốt/chuyển phiên nhanh/bảng tạm HTML phong phú, cùng Android HDR10, kính lúp chạm chính xác, tìm thiết bị LAN không cần quyền và thích ứng trạm làm việc ngoại vi.",
+    "Trước đó trong bản 1.7.14",
     "Làm mới toàn diện giao diện và cài đặt máy tính: tái cấu trúc cài đặt chính thành thanh bên 4 nhóm (giảm hơn 70% rối mắt ở màn hình chính), thanh nổi gọn 7 mục, cài đặt phiên 3 thẻ và 4+1 chế độ chất lượng thông minh; bổ sung ẩn nút nổi khi toàn màn hình, 18 phím tắt tùy chỉnh (gồm phím ẩn nhanh) và thư mục mặc định dự phòng khi kéo-thả tệp.",
     "Nâng tầm điều khiển và âm thanh trên Android: trung tâm điều khiển nâng cấp thành bảng 4 thẻ cập nhật tại chỗ; bổ sung phản hồi rung cho mọi cử chỉ, độ nhạy và gia tốc chuột tương đối, chạm đúp giữ để kéo và thanh phím tắt dính riêng biệt; loại bỏ xung đột chụp màn hình 3 ngón để gọi thanh nhanh bằng 3 ngón; hỗ trợ tràn viền tai thỏ và tự khớp lại khi xoay màn hình, 3 bộ phím chơi game kèm mã chia sẻ cùng bộ phát âm thanh AAudio 48 kHz stereo độ trễ thấp không khóa.",
     "Tự động kết nối lại mượt mà và chẩn đoán giật lag chủ động: cả máy tính và Android đều tự khôi phục khi mạng chập chờn mà không thoát phiên, kèm gợi ý nguyên nhân tắc nghẽn mạng hoặc codec theo thời gian thực.",
