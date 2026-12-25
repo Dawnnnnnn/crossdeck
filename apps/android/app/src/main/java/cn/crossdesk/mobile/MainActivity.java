@@ -1740,7 +1740,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             public List<String> displayNames(){return buildDisplayLabels();}
             public int selectedDisplayIndex(){return selectedDisplay;}
             public void applyVideoPreset(RemoteVideoSettings.Preset preset){
-                updateVideoSettings(videoSettings.valuesForPreset(preset),
+                updateVideoSettings(videoSettings.presetValues(preset),
                         RemoteVideoSettings.SAVE_QUALITY | RemoteVideoSettings.SAVE_FRAME_RATE | RemoteVideoSettings.SAVE_PREFERENCE);
             }
             public RemoteOrientation.Mode orientationMode(){return RemoteOrientation.mode(sessionDefaults, preferences);}
@@ -1801,7 +1801,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                 }else if(videoSettings.supported){
                     RemoteVideoSettings.Values target = videoSettings.selection.frameRate > 60
                             ? new RemoteVideoSettings.Values(videoSettings.selection.quality, 60, RemoteVideoSettings.PREFERENCE_SMOOTHNESS)
-                            : videoSettings.valuesForPreset(RemoteVideoSettings.Preset.DATA_SAVER);
+                            : videoSettings.presetValues(RemoteVideoSettings.Preset.DATA_SAVER);
                     updateVideoSettings(target, RemoteVideoSettings.SAVE_QUALITY | RemoteVideoSettings.SAVE_FRAME_RATE | RemoteVideoSettings.SAVE_PREFERENCE);
                     toast(L10n.tr("已切换至流畅省流模式以缓解卡顿"));
                 }

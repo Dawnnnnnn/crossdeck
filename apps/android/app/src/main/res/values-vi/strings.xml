@@ -779,4 +779,150 @@
     <string name="text_df864861706a9f8f" formatted="false">"Thoát màn hình mở rộng"</string>
     <string name="text_37aae02dbde622d5" formatted="false">"Thoát chế độ màn hình mở rộng?"</string>
     <string name="text_87f80bd40d7156a4" formatted="false">" (tự khớp màn hình ngang)"</string>
+    <string name="text_b61f4a337d73cae5" formatted="false">"Thanh kỹ năng MMO"</string>
+    <string name="text_b11ca45ea4eb0e31" formatted="false">"Mã hóa phương tiện đầu cuối SRTP đang bật"</string>
+    <string name="text_c1ef2d79b140d741" formatted="false">"Chẩn đoán nâng cao và chuyển tuyến"</string>
+    <string name="text_f17ef870bc792a21" formatted="false">"Đang giữ khung hình hiện tại; phiên sẽ tự tiếp tục khi mạng khôi phục"</string>
+    <string name="text_6ecae390dd1aba06" formatted="false">"Giữ cố định màn hình khi con trỏ chạm cạnh"</string>
+    <string name="text_725f500a9e3ba493" formatted="false">"Ẩn nút nổi ở chế độ toàn màn hình"</string>
+    <string name="text_ef7e59ea6ba9b43e" formatted="false">"Chia sẻ micrô (đang kết nối…)"</string>
+    <string name="text_663abf0c92168a4f" formatted="false">"Lập trình, tài liệu và bảng tính ưu tiên độ nét chữ"</string>
+    <string name="text_5a54f1eb04c0d968" formatted="false">"Định dạng mã chia sẻ không hợp lệ"</string>
+    <string name="text_06e30ac18a3a74c0" formatted="false">"Chuyển sang trung chuyển"</string>
+    <string name="text_63e9cbfa49ef186f" formatted="false">"Chuyển màn hình"</string>
+    <string name="text_884eb2a4c3e1536b" formatted="false">"Tiết kiệm dữ liệu"</string>
+    <string name="text_ef8f770d16f12799" formatted="false">"Tự đồng bộ khay nhớ tạm hai chiều"</string>
+    <string name="text_afe208254a0462ad" formatted="false">"Mặc định tự đồng bộ khay nhớ tạm hai chiều"</string>
+    <string name="text_69340fe31bedff60" formatted="false">"Văn phòng &amp; Chữ"</string>
+    <string name="text_83c9a0a6d24cbe28" formatted="false">"1 ngón: chạm/kéo · 2 ngón: chuột phải/cuộn/thu phóng · 3 ngón: mở thanh phím tắt"</string>
+    <string name="text_8323bc5755a0a1f2" formatted="false">"1 ngón: chạm chuột trái, vuốt di chuyển, giữ 320ms hoặc chạm đúp giữ để kéo. 2 ngón: chạm chuột phải, vuốt cuộn mượt, chụm thu phóng và kéo khung. 3 ngón: mở thanh phím tắt."</string>
+    <string name="text_8c4f2c06eb1d0047" formatted="false">"1 ngón: chuột trái, di chuyển, giữ để kéo. 2 ngón: chuột phải, cuộn, chụm thu phóng và kéo khung. Khi phóng to ở chế độ chạm có thể kéo bằng 1 ngón; chạm 3 ngón mở thanh phím tắt."</string>
+    <string name="text_3ef100f765db6591" formatted="false">"1 ngón: chạm trái, giữ 320ms hoặc chạm đúp giữ để kéo; 2 ngón: chuột phải và cuộn mượt; 3 ngón: mở thanh phím tắt."</string>
+    <string name="text_7f9393c032e98da3" formatted="false">"Chạm Hồ sơ để đổi mẫu FPS / MMO / Xbox, hoặc ⚙ để chỉnh độ mờ và độ nhạy"</string>
+    <string name="text_ae71ee588850ce4f" formatted="false">"Sao chép mã chia sẻ"</string>
+    <string name="text_a117fc2c46d4d1cf" formatted="false">"Ánh xạ phím ngoài"</string>
+    <string name="text_b23cd3d73efc48b2" formatted="false">"Giao diện và trải nghiệm"</string>
+    <string name="text_15ceb349935714d8" formatted="false">"Hiển thị và chia sẻ"</string>
+    <string name="text_50db7447b966f5ef" formatted="false">"Kích thước"</string>
+    <string name="text_6be0afc501204438" formatted="false">"Bảo mật &amp; Âm thanh"</string>
+    <string name="text_b1561f809c4c60b0" formatted="false">"Đường truyền mã hóa"</string>
+    <string name="text_b6565dc80ee0200c" formatted="false">"Phím cứng và tay cầm"</string>
+    <string name="text_4585c8223a69a75c" formatted="false">"Sai mật khẩu"</string>
+    <string name="text_576d81bb0631b165" formatted="false">"Nhập"</string>
+    <string name="text_e3eeaa364bd3d7c5" formatted="false">"Nhập mã chia sẻ"</string>
+    <string name="text_2afe1210869677cd" formatted="false">"Bố cục đã nhập"</string>
+    <string name="text_f7a66c2fdb3b8c79" formatted="false">"Màn hình từ xa sẽ bị khóa ngay lập tức. Bạn sẽ cần mật khẩu hoặc thông tin đăng nhập hệ thống để mở khóa."</string>
+    <string name="text_0b20e059caa2a2be" formatted="false">"Màn hình {0}"</string>
+    <string name="text_5ca6730d44152201" formatted="false">"Công cụ"</string>
+    <string name="text_ad3ad3fa1ea3d781" formatted="false">"Hiển thị viên trạng thái mạng góc trên trái, xuyên chạm 100%"</string>
+    <string name="text_c84f538fc42a0665" formatted="false">"Đã chuyển sang tuyến trung chuyển"</string>
+    <string name="text_73eea5040a2d6ee2" formatted="false">"Đã chuyển sang tay cầm ảo Xbox tiêu chuẩn"</string>
+    <string name="text_2d1c19dfac94d9e7" formatted="false">"Đã chuyển sang chế độ mượt tiết kiệm dữ liệu để giảm giật"</string>
+    <string name="text_ff0f2257f262e666" formatted="false">"Đã gửi lệnh khóa màn hình"</string>
+    <string name="text_e1ea82f81ae772df" formatted="false">"Đã mở màn hình bảo mật từ xa. Hãy chọn Khởi động lại trong menu nguồn."</string>
+    <string name="text_b0ed62c36d2fa965" formatted="false">"Đã nhập bố cục: {0}"</string>
+    <string name="text_3bcaed4a23192b95" formatted="false">"Đã áp dụng mẫu: {0}"</string>
+    <string name="text_c089c872b153249a" formatted="false">"Đã khôi phục kết nối từ xa"</string>
+    <string name="text_9fdeaef108f15f21" formatted="false">"Đã mở menu nhanh từ xa. Hãy chọn Khởi động lại trong mục Tắt máy hoặc đăng xuất."</string>
+    <string name="text_1ec935e9ecff1863" formatted="false">"Đã kết nối chuột ngoài; tự động ẩn thanh chuột ảo"</string>
+    <string name="text_5be0323e8adcaeae" formatted="false">"Đã kết nối"</string>
+    <string name="text_bcb04fd5cb254449" formatted="false">"Bố cục và mẫu có sẵn"</string>
+    <string name="text_f8b3cb8d37d055a1" formatted="false">"FPS / Độ phân giải"</string>
+    <string name="text_18045b8c40f135cd" formatted="false">"Độ trễ"</string>
+    <string name="text_a07eea140c73b9c3" formatted="false">"Duy trì giữa các phiên. Gửi văn bản mới sao chép khi quay lại ứng dụng và đồng bộ văn bản từ xa về máy này."</string>
+    <string name="text_529eb6cb74a51ad0" formatted="false">"Ẩn nút nổi; vuốt từ cạnh màn hình vào hoặc chạm 3 ngón để mở lại"</string>
+    <string name="text_cb0e02fa12af3531" formatted="false">"Phủ toàn màn hình tràn tai thỏ"</string>
+    <string name="text_4b6e773bbd239f0a" formatted="false">"Đang dùng thông số video tùy chỉnh"</string>
+    <string name="text_e2ebdbee5a9fb646" formatted="false">"Thiết bị từ xa đã từ chối kết nối"</string>
+    <string name="text_d172c69ff43de9d1" formatted="false">"Phim nguyên bản"</string>
+    <string name="text_26c5fa5d3669efe4" formatted="false">"Xem phim và soi chi tiết với bitrate gốc cao"</string>
+    <string name="text_a72bf856b9e44e87" formatted="false">"Thanh phím tắt"</string>
+    <string name="text_5afd430e9bc11cc4" formatted="false">"Đã ẩn nút nổi. Vuốt từ cạnh trái/phải hoặc chạm 3 ngón để mở lại."</string>
+    <string name="text_a90ee4e986fd0ead" formatted="false">"Kéo thủ công"</string>
+    <string name="text_3d19ff2bf83695d5" formatted="false">"Hướng dẫn cử chỉ"</string>
+    <string name="text_382885c7e4fded00" formatted="false">"Mở bảng khay nhớ tạm"</string>
+    <string name="text_b36834ebd89ad03c" formatted="false">"Chế độ con trỏ"</string>
+    <string name="text_9dc7fb11a35fac2d" formatted="false">"Độ nhạy con trỏ"</string>
+    <string name="text_22083fc5dad419e7" formatted="false">"Độ mờ nút: {0}%"</string>
+    <string name="text_020e389300204fca" formatted="false">"Nhận âm thanh từ xa"</string>
+    <string name="text_b947673e82046234" formatted="false">"Tìm tên thiết bị, ID hoặc nhóm"</string>
+    <string name="text_46278078820749d2" formatted="false">"Điều khiển"</string>
+    <string name="text_3fef3b6404575e07" formatted="false">"Thói quen điều khiển"</string>
+    <string name="text_1e34ed9da77a314a" formatted="false">"Điều khiển nâng cao"</string>
+    <string name="text_704695be508c167c" formatted="false">"Đổi phím"</string>
+    <string name="text_d7eb2e09920f391d" formatted="false">"Khi phóng to, kéo bằng 2 ngón hoặc kéo bằng 1 ngón ở chế độ chạm."</string>
+    <string name="text_c0b2df1c4f257f29" formatted="false">"Cân bằng độ nét và độ mượt cho công việc hằng ngày"</string>
+    <string name="text_7d298c337835e208" formatted="false">"Hiển thị thanh chuột ảo"</string>
+    <string name="text_b86a0e154cf57825" formatted="false">"Cân bằng thông minh"</string>
+    <string name="text_c736c34aae314af6" formatted="false">"Không tìm thấy thiết bị phù hợp"</string>
+    <string name="text_b7f46fa5bb487348" formatted="false">"Âm lượng phát trên máy"</string>
+    <string name="text_2b3d6b03b644bb84" formatted="false">"Chơi game tốc độ"</string>
+    <string name="text_8e3992c4ddcbccbc" formatted="false">"Xem hàng đợi truyền tệp"</string>
+    <string name="text_233cd43876e5cc99" formatted="false">"Bố cục Xbox tiêu chuẩn cố định. Chuyển sang hồ sơ bàn phím/chuột để tùy chỉnh nút."</string>
+    <string name="text_d32d4c697b116388" formatted="false">"Tay cầm ảo Xbox tiêu chuẩn"</string>
+    <string name="text_055a6b3a3de7a788" formatted="false">"Ngang"</string>
+    <string name="text_a1c8d72c6987be47" formatted="false">"Đang thiết lập lại kết nối…"</string>
+    <string name="text_40ead2f162bc9497" formatted="false">"Thiết bị này không lưu mật khẩu tạm thời."</string>
+    <string name="text_b6f00afa6537489b" formatted="false">"Xóa tìm kiếm"</string>
+    <string name="text_323092dfb20b643c" formatted="false">"Xóa tổ hợp phím"</string>
+    <string name="text_f713c5f782ef2f0b" formatted="false">"Chơi game tần số quét cao, ưu tiên FPS và độ trễ thấp"</string>
+    <string name="text_1f7750cd74543a46" formatted="false">"Đã sao chép mã chia sẻ bố cục game"</string>
+    <string name="text_d20d28e1cdbcbdad" formatted="false">"Cài đặt nút chơi game"</string>
+    <string name="text_1ece732ac8e67b2b" formatted="false">"Chạm + để thêm nút hoặc Hồ sơ để chọn mẫu có sẵn"</string>
+    <string name="text_4beee1f222dcb29e" formatted="false">"Chạm trực tiếp · kéo 1 ngón"</string>
+    <string name="text_7e6f4546117013be" formatted="false">"Chế độ cảnh hình ảnh"</string>
+    <string name="text_d051df30a6362ad3" formatted="false">"Hình ảnh"</string>
+    <string name="text_bf68fd7b4603ea47" formatted="false">"Tỷ lệ màn hình khác với điện thoại. Chạm để khớp toàn màn hình."</string>
+    <string name="text_c4f6727270c64e6d" formatted="false">"Mạng yếu / Tiết kiệm"</string>
+    <string name="text_c19357a85c117cdc" formatted="false">"Mượt tiết kiệm"</string>
+    <string name="text_4a7dfba7106183fc" formatted="false">"Xác nhận khởi động lại"</string>
+    <string name="text_7e645b675d43baa3" formatted="false">"Xác nhận khóa"</string>
+    <string name="text_748d7c995b7c21bd" formatted="false">"Bitrate thấp giữ độ mượt khi dùng mạng di động hoặc mạng yếu"</string>
+    <string name="text_46c7d6ea18f98675" formatted="false">"Khớp ngay"</string>
+    <string name="text_77c30e62fbac3631" formatted="false">"Thử lại ngay"</string>
+    <string name="text_c35bd83b94b433f4" formatted="false">"Dọc"</string>
+    <string name="text_cb676ba8973b7f54" formatted="false">"Tổ hợp"</string>
+    <string name="text_fad1e347f7116f2f" formatted="false">"Gán tổ hợp phím"</string>
+    <string name="text_401c5589fb81466d" formatted="false">"Codec, máy chủ, thiết bị ngoại vi và hồ sơ từng máy"</string>
+    <string name="text_bb1e63d227dc679d" formatted="false">"Độ trễ mạng hoặc mất gói cao"</string>
+    <string name="text_daa33584003096ce" formatted="false">"Chẩn đoán mạng"</string>
+    <string name="text_4e06ccbca348bd59" formatted="false">"Tự khớp màn hình điện thoại"</string>
+    <string name="text_d663c0432827efb6" formatted="false">"Tự động kết nối lại thất bại"</string>
+    <string name="text_71b266c0d8650420" formatted="false">"Thông số video tùy chỉnh"</string>
+    <string name="text_8ca5cff25aa0c8cf" formatted="false">"Vị trí thanh chuột ảo"</string>
+    <string name="text_32fa4a4989993fac" formatted="false">"Chuột ảo đi theo con trỏ"</string>
+    <string name="text_9dc2b21e6d76f840" formatted="false">"Tắt tiếng trên máy bị điều khiển"</string>
+    <string name="text_1883442f16dbd59f" formatted="false">"Độ nhạy góc nhìn: {0}x"</string>
+    <string name="text_2eab9ff4c3a80ca0" formatted="false">"Codec video và mạng"</string>
+    <string name="text_0af6fd68bc4126f8" formatted="false">"Tải giải mã cao hoặc tụt tốc độ khung hình"</string>
+    <string name="text_32441dc6040b3a27" formatted="false">"Bàn di chuột · chạm đúp để kéo"</string>
+    <string name="text_59748124a68abf50" formatted="false">"Chế độ chạm"</string>
+    <string name="text_1f63b1bbb0761899" formatted="false">"Vui lòng chọn Khởi động lại trong menu hệ thống ở góc trên bên trái của máy từ xa."</string>
+    <string name="text_2fd5cd763760cdde" formatted="false">"Vui lòng chọn Khởi động lại trong menu hệ thống trên máy từ xa."</string>
+    <string name="text_6e4046b5c34ba27c" formatted="false">"Vui lòng kiểm tra mạng rồi thử lại, hoặc chuyển sang kết nối tiếp sức."</string>
+    <string name="text_fc50a99caae0cddc" formatted="false">"Bỏ qua"</string>
+    <string name="text_fabf516694310238" formatted="false">"Chạm để chọn và chỉnh cỡ bằng thanh trượt dưới; kéo để đổi vị trí"</string>
+    <string name="text_275ffd4a3d683649" formatted="false">"Thao tác nguồn từ xa"</string>
+    <string name="text_cc50c9ce4ce20463" formatted="false">"Mất kết nối. Đang tự kết nối lại ({0}/{1})…"</string>
+    <string name="text_5be20f51e512327f" formatted="false">"Kết nối bị gián đoạn. Vui lòng kết nối lại."</string>
+    <string name="text_a7a852c78f8f1327" formatted="false">"Viên độ trễ/FPS thu nhỏ"</string>
+    <string name="text_240c0ce9b0fc83a5" formatted="false">"Thoát phiên"</string>
+    <string name="text_dbc0fe120d31d61a" formatted="false">"Thoát chế độ game"</string>
+    <string name="text_1a32f008e214706f" formatted="false">"FPS phổ thông bàn phím + chuột"</string>
+    <string name="text_8ff97c589a117020" formatted="false">"Khởi động lại sẽ đóng các ứng dụng chưa lưu và tạm ngắt kết nối. Hãy đảm bảo bạn đã lưu công việc."</string>
+    <string name="text_6b2d5091151f6770" formatted="false">"Khởi động lại máy từ xa"</string>
+    <string name="text_de171fa325033c44" formatted="false">"Khởi động lại máy tính từ xa?"</string>
+    <string name="text_68891ab35cab9663" formatted="false">"Kết nối lại"</string>
+    <string name="text_a8e13f0ce40b1a42" formatted="false">"Đặt lại mẫu: Thanh kỹ năng MMO"</string>
+    <string name="text_a32d29aac51d0945" formatted="false">"Đặt lại mẫu: FPS phổ thông"</string>
+    <string name="text_5487eb86de2f1249" formatted="false">"Khóa máy tính từ xa?"</string>
+    <string name="text_a4133f92d32f7e62" formatted="false">"Giảm 60fps / Tiết kiệm"</string>
+    <string name="text_0f3c6f7b5bd043b5" formatted="false">"Quyền riêng tư &amp; Giới thiệu"</string>
+    <string name="text_7cc486d2e960b898" formatted="false">"Âm thanh &amp; Micrô"</string>
+    <string name="text_cf33f8407ed17989" formatted="false">"Điều khiển nâng cao"</string>
+    <string name="text_44455611b9108b91" formatted="false">"Nâng cao"</string>
+    <string name="text_6ae393f0938e1b66" formatted="false">"Hướng màn hình mặc định"</string>
+    <string name="text_ede87568ecb91e19" formatted="false">"Mặc định bật chế độ chơi game"</string>
+    <string name="text_ce9ef64fb5ad927c" formatted="false">"Chế độ điều khiển mặc định"</string>
+    <string name="text_fc78d239ce514101" formatted="false">"Chế độ hình ảnh mặc định"</string>
 </resources>

@@ -779,4 +779,150 @@
     <string name="text_df864861706a9f8f" formatted="false">"Ek Ekrandan Çık"</string>
     <string name="text_37aae02dbde622d5" formatted="false">"Genişletilmiş ekran modundan çıkılsın mı?"</string>
     <string name="text_87f80bd40d7156a4" formatted="false">" (otomatik yatay ekran)"</string>
+    <string name="text_b61f4a337d73cae5" formatted="false">"MMO Yetenek Çubuğu"</string>
+    <string name="text_b11ca45ea4eb0e31" formatted="false">"SRTP uçtan uca medya şifrelemesi etkin"</string>
+    <string name="text_c1ef2d79b140d741" formatted="false">"Gelişmiş tanılama ve yönlendirme"</string>
+    <string name="text_f17ef870bc792a21" formatted="false">"Mevcut kare korunuyor; ağ düzeldiğinde oturum otomatik devam edecek"</string>
+    <string name="text_6ecae390dd1aba06" formatted="false">"İmleç kenarlarında ekranı sabit tut"</string>
+    <string name="text_725f500a9e3ba493" formatted="false">"Tam ekranda kayan düğmeyi gizle"</string>
+    <string name="text_ef7e59ea6ba9b43e" formatted="false">"Mikrofon paylaş (bağlanıyor…)"</string>
+    <string name="text_663abf0c92168a4f" formatted="false">"Kod, belge ve tablolar için doğal netlik önceliği"</string>
+    <string name="text_5a54f1eb04c0d968" formatted="false">"Geçersiz paylaşım kodu biçimi"</string>
+    <string name="text_06e30ac18a3a74c0" formatted="false">"Aktarmaya geç"</string>
+    <string name="text_63e9cbfa49ef186f" formatted="false">"Ekran değiştir"</string>
+    <string name="text_884eb2a4c3e1536b" formatted="false">"Veri tasarrufu"</string>
+    <string name="text_ef8f770d16f12799" formatted="false">"Panoyu çift yönlü otomatik eşitle"</string>
+    <string name="text_afe208254a0462ad" formatted="false">"Panoyu varsayılan olarak otomatik eşitle"</string>
+    <string name="text_69340fe31bedff60" formatted="false">"Ofis ve Metin"</string>
+    <string name="text_83c9a0a6d24cbe28" formatted="false">"1 parmak: tıkla/sürükle · 2 parmak: sağ tık/kaydır/yakınlaştır · 3 parmak: kısayol çubuğu"</string>
+    <string name="text_8323bc5755a0a1f2" formatted="false">"1 parmak: dokun sol tık, kaydır imleç, 320 ms basılı tut veya çift dokun-tut sürükle. 2 parmak: sağ tık, akıcı kaydırma, kıstır yakınlaştır/kaydır. 3 parmak: kısayol çubuğu."</string>
+    <string name="text_8c4f2c06eb1d0047" formatted="false">"1 parmak: sol tık, taşı, basılı tutup sürükle. 2 parmak: sağ tık, kaydır, kıstırıp yakınlaştır/kaydır. Dokunmatik modda yakınlaştırmada tek parmakla kaydır; 3 parmakla kısayol çubuğu."</string>
+    <string name="text_3ef100f765db6591" formatted="false">"1 parmak: tıkla, 320 ms basılı tut veya çift dokun-tut sürükle; 2 parmak: sağ tık ve akıcı kaydırma; 3 parmak: kısayollar."</string>
+    <string name="text_7f9393c032e98da3" formatted="false">"FPS / MMO / Xbox ön ayarları için Profiller’e, saydamlık ve hassasiyet için ⚙ simgesine dokunun"</string>
+    <string name="text_ae71ee588850ce4f" formatted="false">"Paylaşım kodunu kopyala"</string>
+    <string name="text_a117fc2c46d4d1cf" formatted="false">"Harici tuş eşleme"</string>
+    <string name="text_b23cd3d73efc48b2" formatted="false">"Görünüm ve Deneyim"</string>
+    <string name="text_15ceb349935714d8" formatted="false">"Görünüm ve Paylaşım"</string>
+    <string name="text_50db7447b966f5ef" formatted="false">"Boyut"</string>
+    <string name="text_6be0afc501204438" formatted="false">"Güvenlik ve Ses"</string>
+    <string name="text_b1561f809c4c60b0" formatted="false">"Şifreli bağlantı"</string>
+    <string name="text_b6565dc80ee0200c" formatted="false">"Fiziksel tuşlar ve oyun kolu"</string>
+    <string name="text_4585c8223a69a75c" formatted="false">"Yanlış parola"</string>
+    <string name="text_576d81bb0631b165" formatted="false">"İçe aktar"</string>
+    <string name="text_e3eeaa364bd3d7c5" formatted="false">"Paylaşım kodunu içe aktar"</string>
+    <string name="text_2afe1210869677cd" formatted="false">"İçe aktarılan düzen"</string>
+    <string name="text_f7a66c2fdb3b8c79" formatted="false">"Uzak ekran hemen kilitlenecek. Kilidi açmak için sistem parolası veya oturum açma bilgileri gerekecektir."</string>
+    <string name="text_0b20e059caa2a2be" formatted="false">"Ekran {0}"</string>
+    <string name="text_5ca6730d44152201" formatted="false">"Araçlar"</string>
+    <string name="text_ad3ad3fa1ea3d781" formatted="false">"Sol üstte dokunmayı %100 geçiren minimal ağ kapsülü"</string>
+    <string name="text_c84f538fc42a0665" formatted="false">"Aktarma rotasına geçildi"</string>
+    <string name="text_73eea5040a2d6ee2" formatted="false">"Standart Xbox sanal oyun koluna geçildi"</string>
+    <string name="text_2d1c19dfac94d9e7" formatted="false">"Takılmayı azaltmak için akıcı veri tasarrufu moduna geçildi"</string>
+    <string name="text_ff0f2257f262e666" formatted="false">"Ekran kilitleme komutu gönderildi"</string>
+    <string name="text_e1ea82f81ae772df" formatted="false">"Uzak güvenlik ekranı açıldı. Güç menüsünden Yeniden Başlat’ı seçin."</string>
+    <string name="text_b0ed62c36d2fa965" formatted="false">"Düzen içe aktarıldı: {0}"</string>
+    <string name="text_3bcaed4a23192b95" formatted="false">"Ön ayar uygulandı: {0}"</string>
+    <string name="text_c089c872b153249a" formatted="false">"Uzak bağlantı yeniden kuruldu"</string>
+    <string name="text_9fdeaef108f15f21" formatted="false">"Uzak hızlı menü açıldı. Kapat veya oturumu kapat altından Yeniden Başlat’ı seçin."</string>
+    <string name="text_1ec935e9ecff1863" formatted="false">"Harici fare algılandı; sanal fare çubuğu otomatik gizlendi"</string>
+    <string name="text_5be0323e8adcaeae" formatted="false">"Bağlı"</string>
+    <string name="text_bcb04fd5cb254449" formatted="false">"Düzenler ve Hazır Ön Ayarlar"</string>
+    <string name="text_f8b3cb8d37d055a1" formatted="false">"FPS / Çözünürlük"</string>
+    <string name="text_18045b8c40f135cd" formatted="false">"Gecikme"</string>
+    <string name="text_a07eea140c73b9c3" formatted="false">"Oturumlar boyunca açık kalır. Ön plana dönünce yeni kopyalanan metni gönderir, uzaktaki kopyaları bu cihaza eşitler."</string>
+    <string name="text_529eb6cb74a51ad0" formatted="false">"Düğmeyi gizler; açmak için ekran kenarlarından içeri kaydırın veya 3 parmakla dokunun"</string>
+    <string name="text_cb0e02fa12af3531" formatted="false">"Çentik alanını tam ekran doldur"</string>
+    <string name="text_4b6e773bbd239f0a" formatted="false">"Özel video parametreleri kullanılıyor"</string>
+    <string name="text_e2ebdbee5a9fb646" formatted="false">"Uzak cihaz bağlantıyı reddetti"</string>
+    <string name="text_d172c69ff43de9d1" formatted="false">"Sinema Orijinal"</string>
+    <string name="text_26c5fa5d3669efe4" formatted="false">"Film ve detay inceleme için yüksek bit hızlı orijinal kalite"</string>
+    <string name="text_a72bf856b9e44e87" formatted="false">"Kısayol Çubuğu"</string>
+    <string name="text_5afd430e9bc11cc4" formatted="false">"Düğme gizlendi. Açmak için sağ/sol kenardan kaydırın veya 3 parmakla dokunun."</string>
+    <string name="text_a90ee4e986fd0ead" formatted="false">"Elle sürükle"</string>
+    <string name="text_3d19ff2bf83695d5" formatted="false">"Hareket kılavuzu"</string>
+    <string name="text_382885c7e4fded00" formatted="false">"Pano panelini aç"</string>
+    <string name="text_b36834ebd89ad03c" formatted="false">"İşaretçi Modu"</string>
+    <string name="text_9dc7fb11a35fac2d" formatted="false">"İşaretçi hassasiyeti"</string>
+    <string name="text_22083fc5dad419e7" formatted="false">"Düğme saydamlığı: %{0}"</string>
+    <string name="text_020e389300204fca" formatted="false">"Uzak sesi al"</string>
+    <string name="text_b947673e82046234" formatted="false">"Ad, kimlik veya grup ara"</string>
+    <string name="text_46278078820749d2" formatted="false">"Kontrol"</string>
+    <string name="text_3fef3b6404575e07" formatted="false">"Kontrol tercihleri"</string>
+    <string name="text_1e34ed9da77a314a" formatted="false">"Gelişmiş Kontroller"</string>
+    <string name="text_704695be508c167c" formatted="false">"Tuş Ata"</string>
+    <string name="text_d7eb2e09920f391d" formatted="false">"Yakınlaştırmada 2 parmakla, dokunmatik modda tek parmakla ekranı kaydırın."</string>
+    <string name="text_c0b2df1c4f257f29" formatted="false">"Günlük çoklu görev için dengeli netlik ve akıcılık"</string>
+    <string name="text_7d298c337835e208" formatted="false">"Sanal fare çubuğunu göster"</string>
+    <string name="text_b86a0e154cf57825" formatted="false">"Akıllı Denge"</string>
+    <string name="text_c736c34aae314af6" formatted="false">"Eşleşen cihaz bulunamadı"</string>
+    <string name="text_b7f46fa5bb487348" formatted="false">"Yerel oynatma ses düzeyi"</string>
+    <string name="text_2b3d6b03b644bb84" formatted="false">"E-Spor Hız"</string>
+    <string name="text_8e3992c4ddcbccbc" formatted="false">"Aktarım kuyruğunu gör"</string>
+    <string name="text_233cd43876e5cc99" formatted="false">"Standart Xbox düzeni sabittir. Düğmeleri özelleştirmek için klavye/fare düzenine geçin."</string>
+    <string name="text_d32d4c697b116388" formatted="false">"Standart Xbox Sanal Kol"</string>
+    <string name="text_055a6b3a3de7a788" formatted="false">"Yatay"</string>
+    <string name="text_a1c8d72c6987be47" formatted="false">"Bağlantı yeniden kuruluyor…"</string>
+    <string name="text_40ead2f162bc9497" formatted="false">"Geçici parolalar bu cihazda kaydedilmez."</string>
+    <string name="text_b6f00afa6537489b" formatted="false">"Aramayı temizle"</string>
+    <string name="text_323092dfb20b643c" formatted="false">"Kombinasyonu temizle"</string>
+    <string name="text_f713c5f782ef2f0b" formatted="false">"Oyun ve yüksek yenileme için FPS ve düşük gecikme önceliği"</string>
+    <string name="text_1f7750cd74543a46" formatted="false">"Oyun düzeni paylaşım kodu kopyalandı"</string>
+    <string name="text_d20d28e1cdbcbdad" formatted="false">"Oyun düğmesi ayarları"</string>
+    <string name="text_1ece732ac8e67b2b" formatted="false">"Kontrol eklemek için + veya hazır düzenler için Profiller’e dokunun"</string>
+    <string name="text_4beee1f222dcb29e" formatted="false">"Doğrudan dokun · tek parmak"</string>
+    <string name="text_7e6f4546117013be" formatted="false">"Video sahne modları"</string>
+    <string name="text_d051df30a6362ad3" formatted="false">"Görüntü"</string>
+    <string name="text_bf68fd7b4603ea47" formatted="false">"En-boy oranı telefonunuzdan farklı. Tam ekrana uydurmak için dokunun."</string>
+    <string name="text_c4f6727270c64e6d" formatted="false">"Zayıf Ağ"</string>
+    <string name="text_c19357a85c117cdc" formatted="false">"Akıcı tasarruf"</string>
+    <string name="text_4a7dfba7106183fc" formatted="false">"Yeniden başlatmayı onayla"</string>
+    <string name="text_7e645b675d43baa3" formatted="false">"Kilitlemeyi onayla"</string>
+    <string name="text_748d7c995b7c21bd" formatted="false">"Mobil veri veya zayıf ağlar için düşük bit hızlı akıcı mod"</string>
+    <string name="text_46c7d6ea18f98675" formatted="false">"Şimdi eşleştir"</string>
+    <string name="text_77c30e62fbac3631" formatted="false">"Şimdi yeniden dene"</string>
+    <string name="text_c35bd83b94b433f4" formatted="false">"Dikey"</string>
+    <string name="text_cb676ba8973b7f54" formatted="false">"Kombinasyon"</string>
+    <string name="text_fad1e347f7116f2f" formatted="false">"Tuş kombinasyonu ata"</string>
+    <string name="text_401c5589fb81466d" formatted="false">"Kodek, sunucu, çevre birimleri ve cihaz profilleri"</string>
+    <string name="text_bb1e63d227dc679d" formatted="false">"Yüksek ağ gecikmesi veya paket kaybı"</string>
+    <string name="text_daa33584003096ce" formatted="false">"Ağ tanılaması"</string>
+    <string name="text_4e06ccbca348bd59" formatted="false">"Telefon ekranına otomatik uydur"</string>
+    <string name="text_d663c0432827efb6" formatted="false">"Otomatik yeniden bağlanma başarısız"</string>
+    <string name="text_71b266c0d8650420" formatted="false">"Özel video parametreleri"</string>
+    <string name="text_8ca5cff25aa0c8cf" formatted="false">"Sanal fare çubuğu konumu"</string>
+    <string name="text_32fa4a4989993fac" formatted="false">"Sanal fare işaretçiyi izlesin"</string>
+    <string name="text_9dc2b21e6d76f840" formatted="false">"Uzak bilgisayarı sessize al"</string>
+    <string name="text_1883442f16dbd59f" formatted="false">"Bakış hassasiyeti: {0}x"</string>
+    <string name="text_2eab9ff4c3a80ca0" formatted="false">"Video kodeki ve ağ"</string>
+    <string name="text_0af6fd68bc4126f8" formatted="false">"Yüksek çözme yükü veya kare hızı düşüşü"</string>
+    <string name="text_32441dc6040b3a27" formatted="false">"Dokunmatik yüzey · çift dokun sürükle"</string>
+    <string name="text_59748124a68abf50" formatted="false">"Dokunmatik Mod"</string>
+    <string name="text_1f63b1bbb0761899" formatted="false">"Lütfen uzak bilgisayarın sol üstündeki sistem menüsünden Yeniden Başlat’ı seçin."</string>
+    <string name="text_2fd5cd763760cdde" formatted="false">"Lütfen uzak sistem menüsünden Yeniden Başlat’ı seçin."</string>
+    <string name="text_6e4046b5c34ba27c" formatted="false">"Ağ durumunuzu kontrol edip yeniden deneyin veya aktarma bağlantısına geçin."</string>
+    <string name="text_fc50a99caae0cddc" formatted="false">"Atla"</string>
+    <string name="text_fabf516694310238" formatted="false">"Seçmek için dokunun, alttaki kaydırıcıyla boyutlandırın, taşımak için sürükleyin"</string>
+    <string name="text_275ffd4a3d683649" formatted="false">"Uzak güç kısayolları"</string>
+    <string name="text_cc50c9ce4ce20463" formatted="false">"Bağlantı kesildi. Otomatik yeniden bağlanıyor ({0}/{1})…"</string>
+    <string name="text_5be20f51e512327f" formatted="false">"Bağlantı kesildi. Lütfen yeniden bağlanın."</string>
+    <string name="text_a7a852c78f8f1327" formatted="false">"Mini gecikme/FPS kapsülü"</string>
+    <string name="text_240c0ce9b0fc83a5" formatted="false">"Oturumdan çık"</string>
+    <string name="text_dbc0fe120d31d61a" formatted="false">"Oyun modundan çık"</string>
+    <string name="text_1a32f008e214706f" formatted="false">"Genel FPS Klavye+Fare"</string>
+    <string name="text_8ff97c589a117020" formatted="false">"Yeniden başlatma kaydedilmemiş uygulamaları kapatır ve bağlantıyı geçici olarak keser. Çalışmanızın kaydedildiğinden emin olun."</string>
+    <string name="text_6b2d5091151f6770" formatted="false">"Uzak bilgisayarı yeniden başlat"</string>
+    <string name="text_de171fa325033c44" formatted="false">"Uzak bilgisayar yeniden başlatılsın mı?"</string>
+    <string name="text_68891ab35cab9663" formatted="false">"Yeniden bağlan"</string>
+    <string name="text_a8e13f0ce40b1a42" formatted="false">"Ön ayarı sıfırla: MMO Yetenek Çubuğu"</string>
+    <string name="text_a32d29aac51d0945" formatted="false">"Ön ayarı sıfırla: Genel FPS"</string>
+    <string name="text_5487eb86de2f1249" formatted="false">"Uzak bilgisayar kilitlensin mi?"</string>
+    <string name="text_a4133f92d32f7e62" formatted="false">"60fps’e düşür / Tasarruf"</string>
+    <string name="text_0f3c6f7b5bd043b5" formatted="false">"Gizlilik ve Hakkında"</string>
+    <string name="text_7cc486d2e960b898" formatted="false">"Ses ve Mikrofon"</string>
+    <string name="text_cf33f8407ed17989" formatted="false">"Gelişmiş Kontrol"</string>
+    <string name="text_44455611b9108b91" formatted="false">"Gelişmiş"</string>
+    <string name="text_6ae393f0938e1b66" formatted="false">"Varsayılan ekran yönü"</string>
+    <string name="text_ede87568ecb91e19" formatted="false">"Oyun modunu varsayılan aç"</string>
+    <string name="text_ce9ef64fb5ad927c" formatted="false">"Varsayılan kontrol modu"</string>
+    <string name="text_fc78d239ce514101" formatted="false">"Varsayılan video modu"</string>
 </resources>

@@ -779,4 +779,150 @@
     <string name="text_df864861706a9f8f" formatted="false">"Выйти из доп. экрана"</string>
     <string name="text_37aae02dbde622d5" formatted="false">"Выйти из режима доп. экрана?"</string>
     <string name="text_87f80bd40d7156a4" formatted="false">" (автоподбор альб. экрана)"</string>
+    <string name="text_b61f4a337d73cae5" formatted="false">"Панель умений MMO"</string>
+    <string name="text_b11ca45ea4eb0e31" formatted="false">"Сквозное шифрование медиа SRTP активно"</string>
+    <string name="text_c1ef2d79b140d741" formatted="false">"Расширенная диагностика и маршрутизация"</string>
+    <string name="text_f17ef870bc792a21" formatted="false">"Текущий кадр сохранён; сеанс восстановится при появлении сети"</string>
+    <string name="text_6ecae390dd1aba06" formatted="false">"Не смещать экран у краёв курсора"</string>
+    <string name="text_725f500a9e3ba493" formatted="false">"Скрыть плавающую кнопку в полном экране"</string>
+    <string name="text_ef7e59ea6ba9b43e" formatted="false">"Общий микрофон (подключение…)"</string>
+    <string name="text_663abf0c92168a4f" formatted="false">"Код, документы и таблицы с максимальной чёткостью"</string>
+    <string name="text_5a54f1eb04c0d968" formatted="false">"Неверный формат кода обмена"</string>
+    <string name="text_06e30ac18a3a74c0" formatted="false">"Перейти на ретранслятор"</string>
+    <string name="text_63e9cbfa49ef186f" formatted="false">"Переключить монитор"</string>
+    <string name="text_884eb2a4c3e1536b" formatted="false">"Экономия трафика"</string>
+    <string name="text_ef8f770d16f12799" formatted="false">"Двусторонняя автосинхронизация буфера"</string>
+    <string name="text_afe208254a0462ad" formatted="false">"Автосинхронизация буфера по умолчанию"</string>
+    <string name="text_69340fe31bedff60" formatted="false">"Офис и текст"</string>
+    <string name="text_83c9a0a6d24cbe28" formatted="false">"1 палец: клик/перетаскивание · 2 пальца: ПКМ/прокрутка/зум · 3 пальца: панель клавиш"</string>
+    <string name="text_8323bc5755a0a1f2" formatted="false">"1 палец: касание — ЛКМ, движение — курсор, удержание 320 мс или двойное касание с удержанием — перетаскивание. 2 пальца: касание — ПКМ, свайп — инерционная прокрутка, щипок — масштаб и панорама. 3 пальца — панель клавиш."</string>
+    <string name="text_8c4f2c06eb1d0047" formatted="false">"1 палец: клик, перемещение, удержание для перетаскивания. 2 пальца: ПКМ, прокрутка, масштаб и панорамирование. В режиме касания при увеличении — сдвиг одним пальцем; 3 пальца — панель клавиш."</string>
+    <string name="text_3ef100f765db6591" formatted="false">"1 палец: клик, удержание 320 мс или двойное касание с удержанием — перетаскивание; 2 пальца: ПКМ и плавная прокрутка; 3 пальца: панель клавиш."</string>
+    <string name="text_7f9393c032e98da3" formatted="false">"Нажмите «Профили» для пресетов FPS / MMO / Xbox или ⚙ для прозрачности и чувствительности"</string>
+    <string name="text_ae71ee588850ce4f" formatted="false">"Копировать код"</string>
+    <string name="text_a117fc2c46d4d1cf" formatted="false">"Назначение клавиш"</string>
+    <string name="text_b23cd3d73efc48b2" formatted="false">"Внешний вид и удобство"</string>
+    <string name="text_15ceb349935714d8" formatted="false">"Вид и обмен"</string>
+    <string name="text_50db7447b966f5ef" formatted="false">"Размер"</string>
+    <string name="text_6be0afc501204438" formatted="false">"Защита и звук"</string>
+    <string name="text_b1561f809c4c60b0" formatted="false">"Защищённый канал"</string>
+    <string name="text_b6565dc80ee0200c" formatted="false">"Клавиатура и геймпад"</string>
+    <string name="text_4585c8223a69a75c" formatted="false">"Неверный пароль"</string>
+    <string name="text_576d81bb0631b165" formatted="false">"Импорт"</string>
+    <string name="text_e3eeaa364bd3d7c5" formatted="false">"Импорт кода обмена"</string>
+    <string name="text_2afe1210869677cd" formatted="false">"Импортированная раскладка"</string>
+    <string name="text_f7a66c2fdb3b8c79" formatted="false">"Экран удалённого устройства будет немедленно заблокирован. Для разблокировки потребуются учётные данные системы."</string>
+    <string name="text_0b20e059caa2a2be" formatted="false">"Экран {0}"</string>
+    <string name="text_5ca6730d44152201" formatted="false">"Инструменты"</string>
+    <string name="text_ad3ad3fa1ea3d781" formatted="false">"Компактный индикатор сети вверху слева с полным пропусканием касаний"</string>
+    <string name="text_c84f538fc42a0665" formatted="false">"Переключено на ретранслятор"</string>
+    <string name="text_73eea5040a2d6ee2" formatted="false">"Включён стандартный виртуальный геймпад Xbox"</string>
+    <string name="text_2d1c19dfac94d9e7" formatted="false">"Включён плавный экономный режим для устранения задержек"</string>
+    <string name="text_ff0f2257f262e666" formatted="false">"Команда блокировки экрана отправлена"</string>
+    <string name="text_e1ea82f81ae772df" formatted="false">"Открыт экран безопасности. Выберите «Перезагрузка» в меню питания."</string>
+    <string name="text_b0ed62c36d2fa965" formatted="false">"Импортирована раскладка: {0}"</string>
+    <string name="text_3bcaed4a23192b95" formatted="false">"Применён пресет: {0}"</string>
+    <string name="text_c089c872b153249a" formatted="false">"Удалённое подключение восстановлено"</string>
+    <string name="text_9fdeaef108f15f21" formatted="false">"Открыто меню быстрого доступа. Выберите «Перезагрузка» в разделе выключения."</string>
+    <string name="text_1ec935e9ecff1863" formatted="false">"Обнаружена внешняя мышь; виртуальная панель мыши скрыта"</string>
+    <string name="text_5be0323e8adcaeae" formatted="false">"Подключено"</string>
+    <string name="text_bcb04fd5cb254449" formatted="false">"Раскладки и готовые пресеты"</string>
+    <string name="text_f8b3cb8d37d055a1" formatted="false">"FPS / Разрешение"</string>
+    <string name="text_18045b8c40f135cd" formatted="false">"Задержка"</string>
+    <string name="text_a07eea140c73b9c3" formatted="false">"Сохраняется между сеансами. Новый скопированный текст отправляется при возврате в приложение, а текст с удалённого ПК синхронизируется сюда."</string>
+    <string name="text_529eb6cb74a51ad0" formatted="false">"Скрывает кнопку; смахните от края экрана или коснитесь тремя пальцами для вызова"</string>
+    <string name="text_cb0e02fa12af3531" formatted="false">"Заполнение выреза экрана"</string>
+    <string name="text_4b6e773bbd239f0a" formatted="false">"Используются пользовательские параметры видео"</string>
+    <string name="text_e2ebdbee5a9fb646" formatted="false">"Удалённое устройство отклонило подключение"</string>
+    <string name="text_d172c69ff43de9d1" formatted="false">"Кино и оригинал"</string>
+    <string name="text_26c5fa5d3669efe4" formatted="false">"Фильмы и просмотр деталей с высоким битрейтом"</string>
+    <string name="text_a72bf856b9e44e87" formatted="false">"Панель клавиш"</string>
+    <string name="text_5afd430e9bc11cc4" formatted="false">"Кнопка скрыта. Смахните от левого/правого края или коснитесь тремя пальцами."</string>
+    <string name="text_a90ee4e986fd0ead" formatted="false">"Вручную"</string>
+    <string name="text_3d19ff2bf83695d5" formatted="false">"Подсказка по жестам"</string>
+    <string name="text_382885c7e4fded00" formatted="false">"Открыть буфер обмена"</string>
+    <string name="text_b36834ebd89ad03c" formatted="false">"Режим курсора"</string>
+    <string name="text_9dc7fb11a35fac2d" formatted="false">"Чувствительность курсора"</string>
+    <string name="text_22083fc5dad419e7" formatted="false">"Прозрачность кнопок: {0}%"</string>
+    <string name="text_020e389300204fca" formatted="false">"Звук с удалённого ПК"</string>
+    <string name="text_b947673e82046234" formatted="false">"Поиск по имени, ID или группе"</string>
+    <string name="text_46278078820749d2" formatted="false">"Управление"</string>
+    <string name="text_3fef3b6404575e07" formatted="false">"Управление и ввод"</string>
+    <string name="text_1e34ed9da77a314a" formatted="false">"Расширенное управление"</string>
+    <string name="text_704695be508c167c" formatted="false">"Клавиша"</string>
+    <string name="text_d7eb2e09920f391d" formatted="false">"При увеличении перемещайте двумя пальцами или одним пальцем в режиме касания."</string>
+    <string name="text_c0b2df1c4f257f29" formatted="false">"Баланс чёткости и плавности для повседневной работы"</string>
+    <string name="text_7d298c337835e208" formatted="false">"Показывать панель виртуальной мыши"</string>
+    <string name="text_b86a0e154cf57825" formatted="false">"Умный баланс"</string>
+    <string name="text_c736c34aae314af6" formatted="false">"Подходящие устройства не найдены"</string>
+    <string name="text_b7f46fa5bb487348" formatted="false">"Громкость воспроизведения"</string>
+    <string name="text_2b3d6b03b644bb84" formatted="false">"Киберспорт"</string>
+    <string name="text_8e3992c4ddcbccbc" formatted="false">"Очередь передачи"</string>
+    <string name="text_233cd43876e5cc99" formatted="false">"Раскладка Xbox фиксирована. Переключитесь на схему клавиатуры/мыши для настройки кнопок."</string>
+    <string name="text_d32d4c697b116388" formatted="false">"Стандартный геймпад Xbox"</string>
+    <string name="text_055a6b3a3de7a788" formatted="false">"Альбомная"</string>
+    <string name="text_a1c8d72c6987be47" formatted="false">"Повторное подключение…"</string>
+    <string name="text_40ead2f162bc9497" formatted="false">"Временный пароль не сохраняется на этом устройстве."</string>
+    <string name="text_b6f00afa6537489b" formatted="false">"Очистить поиск"</string>
+    <string name="text_323092dfb20b643c" formatted="false">"Сбросить комбинацию"</string>
+    <string name="text_f713c5f782ef2f0b" formatted="false">"Игры и высокая частота кадров с минимальной задержкой"</string>
+    <string name="text_1f7750cd74543a46" formatted="false">"Код игровой раскладки скопирован"</string>
+    <string name="text_d20d28e1cdbcbdad" formatted="false">"Настройки игровых кнопок"</string>
+    <string name="text_1ece732ac8e67b2b" formatted="false">"Нажмите + для добавления кнопок или «Профили» для готовых пресетов"</string>
+    <string name="text_4beee1f222dcb29e" formatted="false">"Прямое касание · сдвиг 1 пальцем"</string>
+    <string name="text_7e6f4546117013be" formatted="false">"Сценарии качества видео"</string>
+    <string name="text_d051df30a6362ad3" formatted="false">"Видео"</string>
+    <string name="text_bf68fd7b4603ea47" formatted="false">"Соотношение сторон отличается от экрана телефона. Подогнать?"</string>
+    <string name="text_c4f6727270c64e6d" formatted="false">"Слабая сеть"</string>
+    <string name="text_c19357a85c117cdc" formatted="false">"Плавный эконом"</string>
+    <string name="text_4a7dfba7106183fc" formatted="false">"Подтвердить перезагрузку"</string>
+    <string name="text_7e645b675d43baa3" formatted="false">"Заблокировать"</string>
+    <string name="text_748d7c995b7c21bd" formatted="false">"Низкий битрейт для мобильной или слабой сети"</string>
+    <string name="text_46c7d6ea18f98675" formatted="false">"Подогнать"</string>
+    <string name="text_77c30e62fbac3631" formatted="false">"Повторить сейчас"</string>
+    <string name="text_c35bd83b94b433f4" formatted="false">"Книжная"</string>
+    <string name="text_cb676ba8973b7f54" formatted="false">"Комбинация"</string>
+    <string name="text_fad1e347f7116f2f" formatted="false">"Назначить комбинацию клавиш"</string>
+    <string name="text_401c5589fb81466d" formatted="false">"Кодек, сервер, периферия и профили устройств"</string>
+    <string name="text_bb1e63d227dc679d" formatted="false">"Высокая задержка или потеря пакетов"</string>
+    <string name="text_daa33584003096ce" formatted="false">"Диагностика сети"</string>
+    <string name="text_4e06ccbca348bd59" formatted="false">"Автоподгонка под экран телефона"</string>
+    <string name="text_d663c0432827efb6" formatted="false">"Не удалось автоматически переподключиться"</string>
+    <string name="text_71b266c0d8650420" formatted="false">"Пользовательские параметры видео"</string>
+    <string name="text_8ca5cff25aa0c8cf" formatted="false">"Положение виртуальной мыши"</string>
+    <string name="text_32fa4a4989993fac" formatted="false">"Виртуальная мышь следует за курсором"</string>
+    <string name="text_9dc2b21e6d76f840" formatted="false">"Без звука на удалённом ПК"</string>
+    <string name="text_1883442f16dbd59f" formatted="false">"Чувствительность обзора: {0}x"</string>
+    <string name="text_2eab9ff4c3a80ca0" formatted="false">"Видеокодек и сеть"</string>
+    <string name="text_0af6fd68bc4126f8" formatted="false">"Высокая нагрузка декодирования или падение FPS"</string>
+    <string name="text_32441dc6040b3a27" formatted="false">"Тачпад · двойное касание для перетаскивания"</string>
+    <string name="text_59748124a68abf50" formatted="false">"Режим касания"</string>
+    <string name="text_1f63b1bbb0761899" formatted="false">"Выберите «Перезагрузить» в системном меню в левом верхнем углу удалённого экрана."</string>
+    <string name="text_2fd5cd763760cdde" formatted="false">"Выберите «Перезагрузка» в системном меню удалённого компьютера."</string>
+    <string name="text_6e4046b5c34ba27c" formatted="false">"Проверьте сеть и повторите попытку или переключитесь на ретранслятор."</string>
+    <string name="text_fc50a99caae0cddc" formatted="false">"Пропустить"</string>
+    <string name="text_fabf516694310238" formatted="false">"Коснитесь для выбора и измените размер ползунком снизу; перетащите для перемещения"</string>
+    <string name="text_275ffd4a3d683649" formatted="false">"Питание удалённого ПК"</string>
+    <string name="text_cc50c9ce4ce20463" formatted="false">"Связь прервана. Автопереподключение ({0}/{1})…"</string>
+    <string name="text_5be20f51e512327f" formatted="false">"Соединение прервано. Подключитесь заново."</string>
+    <string name="text_a7a852c78f8f1327" formatted="false">"Мини-индикатор пинга/FPS"</string>
+    <string name="text_240c0ce9b0fc83a5" formatted="false">"Выйти из сеанса"</string>
+    <string name="text_dbc0fe120d31d61a" formatted="false">"Выйти из игрового режима"</string>
+    <string name="text_1a32f008e214706f" formatted="false">"Универсальный FPS (клав.+мышь)"</string>
+    <string name="text_8ff97c589a117020" formatted="false">"Перезагрузка закроет несохранённые программы на удалённом ПК и временно прервёт сеанс. Убедитесь, что работа сохранена."</string>
+    <string name="text_6b2d5091151f6770" formatted="false">"Перезагрузить ПК"</string>
+    <string name="text_de171fa325033c44" formatted="false">"Перезагрузить удалённый компьютер?"</string>
+    <string name="text_68891ab35cab9663" formatted="false">"Переподключиться"</string>
+    <string name="text_a8e13f0ce40b1a42" formatted="false">"Сбросить пресет: Панель MMO"</string>
+    <string name="text_a32d29aac51d0945" formatted="false">"Сбросить пресет: Универсальный FPS"</string>
+    <string name="text_5487eb86de2f1249" formatted="false">"Заблокировать удалённый компьютер?"</string>
+    <string name="text_a4133f92d32f7e62" formatted="false">"Снизить до 60fps / Эконом"</string>
+    <string name="text_0f3c6f7b5bd043b5" formatted="false">"Приватность и о приложении"</string>
+    <string name="text_7cc486d2e960b898" formatted="false">"Звук и микрофон"</string>
+    <string name="text_cf33f8407ed17989" formatted="false">"Расширенное управление"</string>
+    <string name="text_44455611b9108b91" formatted="false">"Дополнительно"</string>
+    <string name="text_6ae393f0938e1b66" formatted="false">"Ориентация экрана по умолчанию"</string>
+    <string name="text_ede87568ecb91e19" formatted="false">"Включать игровой режим по умолчанию"</string>
+    <string name="text_ce9ef64fb5ad927c" formatted="false">"Режим управления по умолчанию"</string>
+    <string name="text_fc78d239ce514101" formatted="false">"Режим видео по умолчанию"</string>
 </resources>

@@ -779,4 +779,150 @@
     <string name="text_df864861706a9f8f" formatted="false">"退出拓展屏"</string>
     <string name="text_37aae02dbde622d5" formatted="false">"退出拓展屏模式？"</string>
     <string name="text_87f80bd40d7156a4" formatted="false">"（自动匹配本机横屏）"</string>
+    <string name="text_b61f4a337d73cae5" formatted="false">"MMO 技能栏"</string>
+    <string name="text_b11ca45ea4eb0e31" formatted="false">"SRTP 端到端媒体加密已启用"</string>
+    <string name="text_c1ef2d79b140d741" formatted="false">"专业诊断与路由切换"</string>
+    <string name="text_f17ef870bc792a21" formatted="false">"保留当前画面，恢复网络后将自动续接会话"</string>
+    <string name="text_6ecae390dd1aba06" formatted="false">"光标贴边保持画面原位"</string>
+    <string name="text_725f500a9e3ba493" formatted="false">"全屏隐藏悬浮球"</string>
+    <string name="text_ef7e59ea6ba9b43e" formatted="false">"共享麦克风（连接中…）"</string>
+    <string name="text_663abf0c92168a4f" formatted="false">"写代码、文档与表格，优先原生清晰度"</string>
+    <string name="text_5a54f1eb04c0d968" formatted="false">"分享码格式无效"</string>
+    <string name="text_06e30ac18a3a74c0" formatted="false">"切换中继"</string>
+    <string name="text_63e9cbfa49ef186f" formatted="false">"切换显示器"</string>
+    <string name="text_884eb2a4c3e1536b" formatted="false">"切省流"</string>
+    <string name="text_ef8f770d16f12799" formatted="false">"剪贴板双向自动同步"</string>
+    <string name="text_afe208254a0462ad" formatted="false">"剪贴板默认双向自动同步"</string>
+    <string name="text_69340fe31bedff60" formatted="false">"办公文字"</string>
+    <string name="text_83c9a0a6d24cbe28" formatted="false">"单指点击 / 长按拖拽 · 双指右键 / 滚动 / 捏合平移 · 三指轻点呼出快捷栏"</string>
+    <string name="text_8323bc5755a0a1f2" formatted="false">"单指轻点左击，滑动移动光标，长按 320ms 或双击按住拖动。双指轻点右击，滑动惯性滚动，捏合缩放并平移，三指轻点呼出快捷条。"</string>
+    <string name="text_8c4f2c06eb1d0047" formatted="false">"单指轻点左击，滑动移动光标，长按后拖动。双指轻点右击，滑动滚动，捏合缩放并平移。放大后触控模式支持单指平移，三指轻点呼出快捷栏。"</string>
+    <string name="text_3ef100f765db6591" formatted="false">"单指轻点左击，长按 320ms 或双击按住拖动；双指右键与惯性滚轮；三指轻点呼出快捷条。"</string>
+    <string name="text_7f9393c032e98da3" formatted="false">"可点击方案切换 FPS / MMO / Xbox 预设，或点 ⚙ 调透明度与灵敏度"</string>
+    <string name="text_ae71ee588850ce4f" formatted="false">"复制分享码"</string>
+    <string name="text_a117fc2c46d4d1cf" formatted="false">"外接按键映射"</string>
+    <string name="text_b23cd3d73efc48b2" formatted="false">"外观与体验"</string>
+    <string name="text_15ceb349935714d8" formatted="false">"外观与分享"</string>
+    <string name="text_50db7447b966f5ef" formatted="false">"大小"</string>
+    <string name="text_6be0afc501204438" formatted="false">"安全与音频"</string>
+    <string name="text_b1561f809c4c60b0" formatted="false">"安全传输链路"</string>
+    <string name="text_b6565dc80ee0200c" formatted="false">"实体按键与手柄"</string>
+    <string name="text_4585c8223a69a75c" formatted="false">"密码错误"</string>
+    <string name="text_576d81bb0631b165" formatted="false">"导入"</string>
+    <string name="text_e3eeaa364bd3d7c5" formatted="false">"导入分享码"</string>
+    <string name="text_2afe1210869677cd" formatted="false">"导入的布局"</string>
+    <string name="text_f7a66c2fdb3b8c79" formatted="false">"将立即锁定远端系统屏幕，之后需要输入系统密码或锁屏凭据才能解锁。"</string>
+    <string name="text_0b20e059caa2a2be" formatted="false">"屏幕 {0}"</string>
+    <string name="text_5ca6730d44152201" formatted="false">"工具"</string>
+    <string name="text_ad3ad3fa1ea3d781" formatted="false">"左上角常驻极简网络胶囊，100% 触控透传不挡操作"</string>
+    <string name="text_c84f538fc42a0665" formatted="false">"已切换至中继链路"</string>
+    <string name="text_73eea5040a2d6ee2" formatted="false">"已切换至标准 Xbox 虚拟手柄"</string>
+    <string name="text_2d1c19dfac94d9e7" formatted="false">"已切换至流畅省流模式以缓解卡顿"</string>
+    <string name="text_ff0f2257f262e666" formatted="false">"已发送锁屏指令"</string>
+    <string name="text_e1ea82f81ae772df" formatted="false">"已唤起远端系统安全界面，请在电源选项中选择重启"</string>
+    <string name="text_b0ed62c36d2fa965" formatted="false">"已导入布局：{0}"</string>
+    <string name="text_3bcaed4a23192b95" formatted="false">"已应用预设：{0}"</string>
+    <string name="text_c089c872b153249a" formatted="false">"已恢复远程连接"</string>
+    <string name="text_9fdeaef108f15f21" formatted="false">"已打开远端快捷菜单，请在关机或注销中选择重启"</string>
+    <string name="text_1ec935e9ecff1863" formatted="false">"已接入外接鼠标，已自动隐藏虚拟鼠标条"</string>
+    <string name="text_5be0323e8adcaeae" formatted="false">"已连接"</string>
+    <string name="text_bcb04fd5cb254449" formatted="false">"布局方案与开箱预设"</string>
+    <string name="text_f8b3cb8d37d055a1" formatted="false">"帧率 / 分辨率"</string>
+    <string name="text_18045b8c40f135cd" formatted="false">"延迟"</string>
+    <string name="text_a07eea140c73b9c3" formatted="false">"开启后将跨会话保持同步。返回前台时发送新复制的文本，远端复制的文本会同步到本机剪贴板。"</string>
+    <string name="text_529eb6cb74a51ad0" formatted="false">"开启后隐藏球体，支持边缘内滑或三指轻点唤出"</string>
+    <string name="text_cb0e02fa12af3531" formatted="false">"异形屏全屏铺满"</string>
+    <string name="text_4b6e773bbd239f0a" formatted="false">"当前使用自定义视频参数"</string>
+    <string name="text_e2ebdbee5a9fb646" formatted="false">"当前设备已拒绝连接"</string>
+    <string name="text_d172c69ff43de9d1" formatted="false">"影视原画"</string>
+    <string name="text_26c5fa5d3669efe4" formatted="false">"影音娱乐与细节审看，高码率原画质"</string>
+    <string name="text_a72bf856b9e44e87" formatted="false">"快捷键条"</string>
+    <string name="text_5afd430e9bc11cc4" formatted="false">"悬浮球已隐藏，可从屏幕左右边缘内滑或三指轻点唤出"</string>
+    <string name="text_a90ee4e986fd0ead" formatted="false">"手动拖动"</string>
+    <string name="text_3d19ff2bf83695d5" formatted="false">"手势操作说明"</string>
+    <string name="text_382885c7e4fded00" formatted="false">"打开剪贴板面板"</string>
+    <string name="text_b36834ebd89ad03c" formatted="false">"指针模式"</string>
+    <string name="text_9dc7fb11a35fac2d" formatted="false">"指针灵敏度"</string>
+    <string name="text_22083fc5dad419e7" formatted="false">"按键透明度：{0}%"</string>
+    <string name="text_020e389300204fca" formatted="false">"接收远端声音"</string>
+    <string name="text_b947673e82046234" formatted="false">"搜索设备名称、ID 或分组"</string>
+    <string name="text_46278078820749d2" formatted="false">"操控"</string>
+    <string name="text_3fef3b6404575e07" formatted="false">"操控习惯"</string>
+    <string name="text_1e34ed9da77a314a" formatted="false">"操控进阶"</string>
+    <string name="text_704695be508c167c" formatted="false">"改键"</string>
+    <string name="text_d7eb2e09920f391d" formatted="false">"放大后可用双指捏合平移，触控模式下可单指平移画面。"</string>
+    <string name="text_c0b2df1c4f257f29" formatted="false">"日常办公与多任务，兼顾清晰与流畅"</string>
+    <string name="text_7d298c337835e208" formatted="false">"显示虚拟鼠标条"</string>
+    <string name="text_b86a0e154cf57825" formatted="false">"智能均衡"</string>
+    <string name="text_c736c34aae314af6" formatted="false">"未找到匹配的设备"</string>
+    <string name="text_b7f46fa5bb487348" formatted="false">"本机播放音量"</string>
+    <string name="text_2b3d6b03b644bb84" formatted="false">"极速电竞"</string>
+    <string name="text_8e3992c4ddcbccbc" formatted="false">"查看传输队列"</string>
+    <string name="text_233cd43876e5cc99" formatted="false">"标准 Xbox 手柄布局固定，可切换键鼠方案自定义按键"</string>
+    <string name="text_d32d4c697b116388" formatted="false">"标准 Xbox 虚拟手柄"</string>
+    <string name="text_055a6b3a3de7a788" formatted="false">"横屏"</string>
+    <string name="text_a1c8d72c6987be47" formatted="false">"正在重新建立连接…"</string>
+    <string name="text_40ead2f162bc9497" formatted="false">"此设备不会保存临时密码"</string>
+    <string name="text_b6f00afa6537489b" formatted="false">"清空搜索"</string>
+    <string name="text_323092dfb20b643c" formatted="false">"清除组合键"</string>
+    <string name="text_f713c5f782ef2f0b" formatted="false">"游戏与高刷操控，优先帧率与低延迟"</string>
+    <string name="text_1f7750cd74543a46" formatted="false">"游戏布局分享码已复制"</string>
+    <string name="text_d20d28e1cdbcbdad" formatted="false">"游戏按键设置"</string>
+    <string name="text_1ece732ac8e67b2b" formatted="false">"点 + 添加控件，或点方案切换内置游戏预设"</string>
+    <string name="text_4beee1f222dcb29e" formatted="false">"点哪打哪 · 单指平移"</string>
+    <string name="text_7e6f4546117013be" formatted="false">"画质场景模式"</string>
+    <string name="text_d051df30a6362ad3" formatted="false">"画面"</string>
+    <string name="text_bf68fd7b4603ea47" formatted="false">"画面比例与手机不同，可一键匹配全屏"</string>
+    <string name="text_c4f6727270c64e6d" formatted="false">"省流弱网"</string>
+    <string name="text_c19357a85c117cdc" formatted="false">"省流流畅"</string>
+    <string name="text_4a7dfba7106183fc" formatted="false">"确认重启"</string>
+    <string name="text_7e645b675d43baa3" formatted="false">"确认锁定"</string>
+    <string name="text_748d7c995b7c21bd" formatted="false">"移动流量或弱网环境，低码率保流畅"</string>
+    <string name="text_46c7d6ea18f98675" formatted="false">"立即匹配"</string>
+    <string name="text_77c30e62fbac3631" formatted="false">"立即重试"</string>
+    <string name="text_c35bd83b94b433f4" formatted="false">"竖屏"</string>
+    <string name="text_cb676ba8973b7f54" formatted="false">"组合键"</string>
+    <string name="text_fad1e347f7116f2f" formatted="false">"绑定组合键"</string>
+    <string name="text_401c5589fb81466d" formatted="false">"编码器、服务器、外设与设备配置"</string>
+    <string name="text_bb1e63d227dc679d" formatted="false">"网络延迟或丢包偏高"</string>
+    <string name="text_daa33584003096ce" formatted="false">"网络诊断"</string>
+    <string name="text_4e06ccbca348bd59" formatted="false">"自动匹配手机屏幕"</string>
+    <string name="text_d663c0432827efb6" formatted="false">"自动重连失败"</string>
+    <string name="text_71b266c0d8650420" formatted="false">"自定义视频参数"</string>
+    <string name="text_8ca5cff25aa0c8cf" formatted="false">"虚拟鼠标条位置"</string>
+    <string name="text_32fa4a4989993fac" formatted="false">"虚拟鼠标跟随指针"</string>
+    <string name="text_9dc2b21e6d76f840" formatted="false">"被控端静音运行"</string>
+    <string name="text_1883442f16dbd59f" formatted="false">"视角灵敏度：{0}x"</string>
+    <string name="text_2eab9ff4c3a80ca0" formatted="false">"视频编码与网络"</string>
+    <string name="text_0af6fd68bc4126f8" formatted="false">"解码负载偏高或帧率下降"</string>
+    <string name="text_32441dc6040b3a27" formatted="false">"触控板 · 双击拖拽"</string>
+    <string name="text_59748124a68abf50" formatted="false">"触控模式"</string>
+    <string name="text_1f63b1bbb0761899" formatted="false">"请在远端左上角系统菜单中选择重新启动"</string>
+    <string name="text_2fd5cd763760cdde" formatted="false">"请在远端系统菜单中选择重新启动"</string>
+    <string name="text_6e4046b5c34ba27c" formatted="false">"请检查网络状态后重试，或尝试切换中继连接"</string>
+    <string name="text_fc50a99caae0cddc" formatted="false">"跳过"</string>
+    <string name="text_fabf516694310238" formatted="false">"轻点选中并用底部滑块调大小，拖动调整位置"</string>
+    <string name="text_275ffd4a3d683649" formatted="false">"远端电源快捷操作"</string>
+    <string name="text_cc50c9ce4ce20463" formatted="false">"连接已中断，正在自动重连（第 {0}/{1} 次）…"</string>
+    <string name="text_5be20f51e512327f" formatted="false">"连接已中断，请重新连接"</string>
+    <string name="text_a7a852c78f8f1327" formatted="false">"迷你延迟/FPS 胶囊"</string>
+    <string name="text_240c0ce9b0fc83a5" formatted="false">"退出会话"</string>
+    <string name="text_dbc0fe120d31d61a" formatted="false">"退出游戏"</string>
+    <string name="text_1a32f008e214706f" formatted="false">"通用 FPS 键鼠"</string>
+    <string name="text_8ff97c589a117020" formatted="false">"重启将关闭远端所有未保存的程序并暂时断开连接。请确认远端工作已保存。"</string>
+    <string name="text_6b2d5091151f6770" formatted="false">"重启远端"</string>
+    <string name="text_de171fa325033c44" formatted="false">"重启远端电脑？"</string>
+    <string name="text_68891ab35cab9663" formatted="false">"重新连接"</string>
+    <string name="text_a8e13f0ce40b1a42" formatted="false">"重置预设：MMO 技能栏"</string>
+    <string name="text_a32d29aac51d0945" formatted="false">"重置预设：通用 FPS 键鼠"</string>
+    <string name="text_5487eb86de2f1249" formatted="false">"锁定远端电脑？"</string>
+    <string name="text_a4133f92d32f7e62" formatted="false">"降 60fps / 省流"</string>
+    <string name="text_0f3c6f7b5bd043b5" formatted="false">"隐私与关于"</string>
+    <string name="text_7cc486d2e960b898" formatted="false">"音频与麦克风"</string>
+    <string name="text_cf33f8407ed17989" formatted="false">"高级操控"</string>
+    <string name="text_44455611b9108b91" formatted="false">"高级设置"</string>
+    <string name="text_6ae393f0938e1b66" formatted="false">"默认屏幕方向"</string>
+    <string name="text_ede87568ecb91e19" formatted="false">"默认开启游戏模式"</string>
+    <string name="text_ce9ef64fb5ad927c" formatted="false">"默认操控模式"</string>
+    <string name="text_fc78d239ce514101" formatted="false">"默认画面模式"</string>
 </resources>

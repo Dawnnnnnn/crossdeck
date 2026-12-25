@@ -779,4 +779,150 @@
     <string name="text_df864861706a9f8f" formatted="false">"Quitter l\'écran étendu"</string>
     <string name="text_37aae02dbde622d5" formatted="false">"Quitter le mode écran étendu ?"</string>
     <string name="text_87f80bd40d7156a4" formatted="false">" (paysage adapté automatiquement)"</string>
+    <string name="text_b61f4a337d73cae5" formatted="false">"Barre de sorts MMO"</string>
+    <string name="text_b11ca45ea4eb0e31" formatted="false">"Chiffrement média de bout en bout SRTP actif"</string>
+    <string name="text_c1ef2d79b140d741" formatted="false">"Diagnostic avancé et routage"</string>
+    <string name="text_f17ef870bc792a21" formatted="false">"Image actuelle conservée ; la session reprendra dès le retour du réseau"</string>
+    <string name="text_6ecae390dd1aba06" formatted="false">"Garder l’écran fixe aux bords du curseur"</string>
+    <string name="text_725f500a9e3ba493" formatted="false">"Masquer la bulle flottante en plein écran"</string>
+    <string name="text_ef7e59ea6ba9b43e" formatted="false">"Partager le micro (connexion…)"</string>
+    <string name="text_663abf0c92168a4f" formatted="false">"Code, documents et tableurs avec netteté maximale"</string>
+    <string name="text_5a54f1eb04c0d968" formatted="false">"Format de code de partage invalide"</string>
+    <string name="text_06e30ac18a3a74c0" formatted="false">"Passer en relais"</string>
+    <string name="text_63e9cbfa49ef186f" formatted="false">"Changer d’écran"</string>
+    <string name="text_884eb2a4c3e1536b" formatted="false">"Mode éco"</string>
+    <string name="text_ef8f770d16f12799" formatted="false">"Synchro auto bidirectionnelle du presse-papiers"</string>
+    <string name="text_afe208254a0462ad" formatted="false">"Synchroniser le presse-papiers par défaut"</string>
+    <string name="text_69340fe31bedff60" formatted="false">"Bureautique"</string>
+    <string name="text_83c9a0a6d24cbe28" formatted="false">"1 doigt : clic/glisser · 2 doigts : clic droit/défilement/zoom · 3 doigts : barre de raccourcis"</string>
+    <string name="text_8323bc5755a0a1f2" formatted="false">"1 doigt : toucher pour clic gauche, glisser pour déplacer, appui 320 ms ou double appui maintenu pour glisser-déposer. 2 doigts : clic droit, défilement inertiel, pincer pour zoomer/déplacer. 3 doigts : barre de raccourcis."</string>
+    <string name="text_8c4f2c06eb1d0047" formatted="false">"1 doigt : clic gauche, déplacer, maintenir pour glisser. 2 doigts : clic droit, défiler, pincer pour zoomer/déplacer. En mode tactile zoomé : panoramique à un doigt ; 3 doigts : barre de raccourcis."</string>
+    <string name="text_3ef100f765db6591" formatted="false">"1 doigt : clic, appui 320 ms ou double appui maintenu pour glisser ; 2 doigts : clic droit et défilement fluide ; 3 doigts : raccourcis."</string>
+    <string name="text_7f9393c032e98da3" formatted="false">"Touchez Profils pour les préréglages FPS / MMO / Xbox, ou ⚙ pour l’opacité et la sensibilité"</string>
+    <string name="text_ae71ee588850ce4f" formatted="false">"Copier le code"</string>
+    <string name="text_a117fc2c46d4d1cf" formatted="false">"Mappage clavier externe"</string>
+    <string name="text_b23cd3d73efc48b2" formatted="false">"Apparence et expérience"</string>
+    <string name="text_15ceb349935714d8" formatted="false">"Apparence et partage"</string>
+    <string name="text_50db7447b966f5ef" formatted="false">"Taille"</string>
+    <string name="text_6be0afc501204438" formatted="false">"Sécurité &amp; Audio"</string>
+    <string name="text_b1561f809c4c60b0" formatted="false">"Liaison chiffrée"</string>
+    <string name="text_b6565dc80ee0200c" formatted="false">"Touches physiques et manette"</string>
+    <string name="text_4585c8223a69a75c" formatted="false">"Mot de passe incorrect"</string>
+    <string name="text_576d81bb0631b165" formatted="false">"Importer"</string>
+    <string name="text_e3eeaa364bd3d7c5" formatted="false">"Importer un code"</string>
+    <string name="text_2afe1210869677cd" formatted="false">"Disposition importée"</string>
+    <string name="text_f7a66c2fdb3b8c79" formatted="false">"L’écran distant sera immédiatement verrouillé. Le mot de passe ou les identifiants système seront requis pour le déverrouiller."</string>
+    <string name="text_0b20e059caa2a2be" formatted="false">"Écran {0}"</string>
+    <string name="text_5ca6730d44152201" formatted="false">"Outils"</string>
+    <string name="text_ad3ad3fa1ea3d781" formatted="false">"Pastille réseau minimale en haut à gauche, 100 % transparente au toucher"</string>
+    <string name="text_c84f538fc42a0665" formatted="false">"Basculé sur le relais"</string>
+    <string name="text_73eea5040a2d6ee2" formatted="false">"Manette virtuelle Xbox standard activée"</string>
+    <string name="text_2d1c19dfac94d9e7" formatted="false">"Mode fluide économe activé pour réduire les saccades"</string>
+    <string name="text_ff0f2257f262e666" formatted="false">"Commande de verrouillage envoyée"</string>
+    <string name="text_e1ea82f81ae772df" formatted="false">"Écran de sécurité distant ouvert. Choisissez Redémarrer dans le menu d’alimentation."</string>
+    <string name="text_b0ed62c36d2fa965" formatted="false">"Disposition importée : {0}"</string>
+    <string name="text_3bcaed4a23192b95" formatted="false">"Préréglage appliqué : {0}"</string>
+    <string name="text_c089c872b153249a" formatted="false">"Connexion distante rétablie"</string>
+    <string name="text_9fdeaef108f15f21" formatted="false">"Menu rapide distant ouvert. Choisissez Redémarrer dans Arrêter ou se déconnecter."</string>
+    <string name="text_1ec935e9ecff1863" formatted="false">"Souris externe détectée ; barre de souris virtuelle masquée automatiquement"</string>
+    <string name="text_5be0323e8adcaeae" formatted="false">"Connecté"</string>
+    <string name="text_bcb04fd5cb254449" formatted="false">"Dispositions et préréglages"</string>
+    <string name="text_f8b3cb8d37d055a1" formatted="false">"FPS / Résolution"</string>
+    <string name="text_18045b8c40f135cd" formatted="false">"Latence"</string>
+    <string name="text_a07eea140c73b9c3" formatted="false">"Reste actif entre les sessions. Le texte copié est envoyé au retour au premier plan et les copies distantes sont synchronisées ici."</string>
+    <string name="text_529eb6cb74a51ad0" formatted="false">"Masque la bulle ; glissez depuis un bord ou touchez avec 3 doigts pour ouvrir"</string>
+    <string name="text_cb0e02fa12af3531" formatted="false">"Plein écran sur l’encoche"</string>
+    <string name="text_4b6e773bbd239f0a" formatted="false">"Paramètres vidéo personnalisés actifs"</string>
+    <string name="text_e2ebdbee5a9fb646" formatted="false">"Connexion refusée par l’appareil distant"</string>
+    <string name="text_d172c69ff43de9d1" formatted="false">"Cinéma original"</string>
+    <string name="text_26c5fa5d3669efe4" formatted="false">"Vidéo et détails fins à haut débit"</string>
+    <string name="text_a72bf856b9e44e87" formatted="false">"Barre de raccourcis"</string>
+    <string name="text_5afd430e9bc11cc4" formatted="false">"Bulle masquée. Glissez depuis un bord ou touchez à 3 doigts pour l’afficher."</string>
+    <string name="text_a90ee4e986fd0ead" formatted="false">"Déplacement manuel"</string>
+    <string name="text_3d19ff2bf83695d5" formatted="false">"Guide des gestes"</string>
+    <string name="text_382885c7e4fded00" formatted="false">"Ouvrir le presse-papiers"</string>
+    <string name="text_b36834ebd89ad03c" formatted="false">"Mode pointeur"</string>
+    <string name="text_9dc7fb11a35fac2d" formatted="false">"Sensibilité du pointeur"</string>
+    <string name="text_22083fc5dad419e7" formatted="false">"Opacité des boutons : {0} %"</string>
+    <string name="text_020e389300204fca" formatted="false">"Recevoir l’audio distant"</string>
+    <string name="text_b947673e82046234" formatted="false">"Rechercher un nom, ID ou groupe"</string>
+    <string name="text_46278078820749d2" formatted="false">"Contrôle"</string>
+    <string name="text_3fef3b6404575e07" formatted="false">"Habitudes de contrôle"</string>
+    <string name="text_1e34ed9da77a314a" formatted="false">"Contrôles avancés"</string>
+    <string name="text_704695be508c167c" formatted="false">"Touche"</string>
+    <string name="text_d7eb2e09920f391d" formatted="false">"Zoomé, déplacez la vue à 2 doigts ou à 1 doigt en mode tactile."</string>
+    <string name="text_c0b2df1c4f257f29" formatted="false">"Équilibre entre netteté et fluidité au quotidien"</string>
+    <string name="text_7d298c337835e208" formatted="false">"Afficher la barre de souris virtuelle"</string>
+    <string name="text_b86a0e154cf57825" formatted="false">"Équilibré"</string>
+    <string name="text_c736c34aae314af6" formatted="false">"Aucun appareil correspondant"</string>
+    <string name="text_b7f46fa5bb487348" formatted="false">"Volume de lecture local"</string>
+    <string name="text_2b3d6b03b644bb84" formatted="false">"E-sport rapide"</string>
+    <string name="text_8e3992c4ddcbccbc" formatted="false">"Voir la file de transfert"</string>
+    <string name="text_233cd43876e5cc99" formatted="false">"La disposition Xbox standard est fixe. Passez sur un profil clavier/souris pour personnaliser les touches."</string>
+    <string name="text_d32d4c697b116388" formatted="false">"Manette virtuelle Xbox"</string>
+    <string name="text_055a6b3a3de7a788" formatted="false">"Paysage"</string>
+    <string name="text_a1c8d72c6987be47" formatted="false">"Rétablissement de la connexion…"</string>
+    <string name="text_40ead2f162bc9497" formatted="false">"Le mot de passe temporaire ne sera pas enregistré sur cet appareil."</string>
+    <string name="text_b6f00afa6537489b" formatted="false">"Effacer la recherche"</string>
+    <string name="text_323092dfb20b643c" formatted="false">"Effacer le raccourci"</string>
+    <string name="text_f713c5f782ef2f0b" formatted="false">"Jeux et haute fréquence avec latence minimale"</string>
+    <string name="text_1f7750cd74543a46" formatted="false">"Code de disposition copié"</string>
+    <string name="text_d20d28e1cdbcbdad" formatted="false">"Réglages des commandes de jeu"</string>
+    <string name="text_1ece732ac8e67b2b" formatted="false">"Touchez + pour ajouter des boutons ou Profils pour les préréglages intégrés"</string>
+    <string name="text_4beee1f222dcb29e" formatted="false">"Toucher direct · 1 doigt"</string>
+    <string name="text_7e6f4546117013be" formatted="false">"Modes de scène vidéo"</string>
+    <string name="text_d051df30a6362ad3" formatted="false">"Vidéo"</string>
+    <string name="text_bf68fd7b4603ea47" formatted="false">"Le format diffère de votre téléphone. Adapter au plein écran ?"</string>
+    <string name="text_c4f6727270c64e6d" formatted="false">"Réseau faible"</string>
+    <string name="text_c19357a85c117cdc" formatted="false">"Fluide éco"</string>
+    <string name="text_4a7dfba7106183fc" formatted="false">"Confirmer le redémarrage"</string>
+    <string name="text_7e645b675d43baa3" formatted="false">"Confirmer le verrouillage"</string>
+    <string name="text_748d7c995b7c21bd" formatted="false">"Bas débit pour réseau mobile ou instable"</string>
+    <string name="text_46c7d6ea18f98675" formatted="false">"Adapter"</string>
+    <string name="text_77c30e62fbac3631" formatted="false">"Réessayer"</string>
+    <string name="text_c35bd83b94b433f4" formatted="false">"Portrait"</string>
+    <string name="text_cb676ba8973b7f54" formatted="false">"Combo"</string>
+    <string name="text_fad1e347f7116f2f" formatted="false">"Assigner un raccourci"</string>
+    <string name="text_401c5589fb81466d" formatted="false">"Codec, serveur, périphériques et profils"</string>
+    <string name="text_bb1e63d227dc679d" formatted="false">"Latence réseau ou perte de paquets élevée"</string>
+    <string name="text_daa33584003096ce" formatted="false">"Diagnostic réseau"</string>
+    <string name="text_4e06ccbca348bd59" formatted="false">"Adapter à l’écran du téléphone"</string>
+    <string name="text_d663c0432827efb6" formatted="false">"Échec de la reconnexion automatique"</string>
+    <string name="text_71b266c0d8650420" formatted="false">"Paramètres vidéo personnalisés"</string>
+    <string name="text_8ca5cff25aa0c8cf" formatted="false">"Position de la barre de souris"</string>
+    <string name="text_32fa4a4989993fac" formatted="false">"La souris virtuelle suit le pointeur"</string>
+    <string name="text_9dc2b21e6d76f840" formatted="false">"Couper le son de l’hôte distant"</string>
+    <string name="text_1883442f16dbd59f" formatted="false">"Sensibilité caméra : {0}x"</string>
+    <string name="text_2eab9ff4c3a80ca0" formatted="false">"Codec vidéo et réseau"</string>
+    <string name="text_0af6fd68bc4126f8" formatted="false">"Charge de décodage élevée ou baisse de FPS"</string>
+    <string name="text_32441dc6040b3a27" formatted="false">"Pavé tactile · double appui glisser"</string>
+    <string name="text_59748124a68abf50" formatted="false">"Mode tactile"</string>
+    <string name="text_1f63b1bbb0761899" formatted="false">"Veuillez choisir Redémarrer dans le menu système en haut à gauche de l’écran distant."</string>
+    <string name="text_2fd5cd763760cdde" formatted="false">"Veuillez sélectionner Redémarrer dans le menu système distant."</string>
+    <string name="text_6e4046b5c34ba27c" formatted="false">"Vérifiez votre réseau puis réessayez, ou basculez sur le relais."</string>
+    <string name="text_fc50a99caae0cddc" formatted="false">"Ignorer"</string>
+    <string name="text_fabf516694310238" formatted="false">"Touchez pour sélectionner, redimensionnez en bas et glissez pour déplacer"</string>
+    <string name="text_275ffd4a3d683649" formatted="false">"Actions d’alimentation à distance"</string>
+    <string name="text_cc50c9ce4ce20463" formatted="false">"Connexion interrompue. Reconnexion auto ({0}/{1})…"</string>
+    <string name="text_5be20f51e512327f" formatted="false">"Connexion interrompue. Veuillez vous reconnecter."</string>
+    <string name="text_a7a852c78f8f1327" formatted="false">"Mini pastille latence/FPS"</string>
+    <string name="text_240c0ce9b0fc83a5" formatted="false">"Quitter la session"</string>
+    <string name="text_dbc0fe120d31d61a" formatted="false">"Quitter le mode jeu"</string>
+    <string name="text_1a32f008e214706f" formatted="false">"FPS universel clavier/souris"</string>
+    <string name="text_8ff97c589a117020" formatted="false">"Le redémarrage fermera les programmes non enregistrés et interrompra temporairement la session. Assurez-vous d’avoir sauvegardé votre travail."</string>
+    <string name="text_6b2d5091151f6770" formatted="false">"Redémarrer l’hôte"</string>
+    <string name="text_de171fa325033c44" formatted="false">"Redémarrer l’ordinateur distant ?"</string>
+    <string name="text_68891ab35cab9663" formatted="false">"Reconnecter"</string>
+    <string name="text_a8e13f0ce40b1a42" formatted="false">"Réinitialiser : Barre MMO"</string>
+    <string name="text_a32d29aac51d0945" formatted="false">"Réinitialiser : FPS universel"</string>
+    <string name="text_5487eb86de2f1249" formatted="false">"Verrouiller l’ordinateur distant ?"</string>
+    <string name="text_a4133f92d32f7e62" formatted="false">"Passer à 60 fps / Éco"</string>
+    <string name="text_0f3c6f7b5bd043b5" formatted="false">"Confidentialité et à propos"</string>
+    <string name="text_7cc486d2e960b898" formatted="false">"Audio et microphone"</string>
+    <string name="text_cf33f8407ed17989" formatted="false">"Contrôles avancés"</string>
+    <string name="text_44455611b9108b91" formatted="false">"Avancé"</string>
+    <string name="text_6ae393f0938e1b66" formatted="false">"Orientation d’écran par défaut"</string>
+    <string name="text_ede87568ecb91e19" formatted="false">"Activer le mode jeu par défaut"</string>
+    <string name="text_ce9ef64fb5ad927c" formatted="false">"Mode de contrôle par défaut"</string>
+    <string name="text_fc78d239ce514101" formatted="false">"Mode vidéo par défaut"</string>
 </resources>

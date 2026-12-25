@@ -49,7 +49,7 @@ final class RemoteVideoSettings {
         };
     }
 
-    Values valuesForPreset(Preset preset) {
+    Values presetValues(Preset preset) {
         return valuesForPreset(preset, recommendedQuality, highFrameRate, extendedQuality);
     }
 

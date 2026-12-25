@@ -779,4 +779,150 @@
     <string name="text_df864861706a9f8f" formatted="false">"Exit Extended Display"</string>
     <string name="text_37aae02dbde622d5" formatted="false">"Exit Extended Display?"</string>
     <string name="text_87f80bd40d7156a4" formatted="false">" (auto-matched landscape)"</string>
+    <string name="text_b61f4a337d73cae5" formatted="false">"MMO Skill Bar"</string>
+    <string name="text_b11ca45ea4eb0e31" formatted="false">"SRTP end-to-end media encryption active"</string>
+    <string name="text_c1ef2d79b140d741" formatted="false">"Advanced diagnostics &amp; routing"</string>
+    <string name="text_f17ef870bc792a21" formatted="false">"Keeping current frame; session will resume once network recovers"</string>
+    <string name="text_6ecae390dd1aba06" formatted="false">"Keep screen fixed at cursor edges"</string>
+    <string name="text_725f500a9e3ba493" formatted="false">"Hide floating orb in fullscreen"</string>
+    <string name="text_ef7e59ea6ba9b43e" formatted="false">"Share microphone (connecting…)"</string>
+    <string name="text_663abf0c92168a4f" formatted="false">"Code, docs &amp; spreadsheets with crisp text clarity"</string>
+    <string name="text_5a54f1eb04c0d968" formatted="false">"Invalid share code format"</string>
+    <string name="text_06e30ac18a3a74c0" formatted="false">"Switch to relay"</string>
+    <string name="text_63e9cbfa49ef186f" formatted="false">"Switch display"</string>
+    <string name="text_884eb2a4c3e1536b" formatted="false">"Data saver"</string>
+    <string name="text_ef8f770d16f12799" formatted="false">"Auto-sync clipboard both ways"</string>
+    <string name="text_afe208254a0462ad" formatted="false">"Auto-sync clipboard by default"</string>
+    <string name="text_69340fe31bedff60" formatted="false">"Office Text"</string>
+    <string name="text_83c9a0a6d24cbe28" formatted="false">"1-finger tap/hold-drag · 2-finger right-click/scroll/pinch-pan · 3-finger tap for shortcuts"</string>
+    <string name="text_8323bc5755a0a1f2" formatted="false">"1-finger tap to left-click, drag to move, hold 320ms or double-tap-hold to drag. 2-finger tap to right-click, swipe for smooth scroll, pinch to zoom &amp; pan. 3-finger tap opens shortcut bar."</string>
+    <string name="text_8c4f2c06eb1d0047" formatted="false">"1-finger tap to left-click, drag to move, hold to drag. 2-finger tap to right-click, swipe to scroll, pinch to zoom &amp; pan. Single-finger pan when zoomed in touch mode; 3-finger tap opens shortcut bar."</string>
+    <string name="text_3ef100f765db6591" formatted="false">"1-finger click, 320ms hold or double-tap-hold to drag; 2-finger right-click &amp; smooth scroll; 3-finger tap for shortcuts."</string>
+    <string name="text_7f9393c032e98da3" formatted="false">"Tap Profiles for FPS / MMO / Xbox presets, or ⚙ for opacity &amp; sensitivity"</string>
+    <string name="text_ae71ee588850ce4f" formatted="false">"Copy Share Code"</string>
+    <string name="text_a117fc2c46d4d1cf" formatted="false">"External Key Mapping"</string>
+    <string name="text_b23cd3d73efc48b2" formatted="false">"Appearance &amp; Experience"</string>
+    <string name="text_15ceb349935714d8" formatted="false">"Appearance &amp; Share"</string>
+    <string name="text_50db7447b966f5ef" formatted="false">"Size"</string>
+    <string name="text_6be0afc501204438" formatted="false">"Safety &amp; Audio"</string>
+    <string name="text_b1561f809c4c60b0" formatted="false">"Encrypted Transport"</string>
+    <string name="text_b6565dc80ee0200c" formatted="false">"Hardware Keys &amp; Gamepad"</string>
+    <string name="text_4585c8223a69a75c" formatted="false">"Incorrect password"</string>
+    <string name="text_576d81bb0631b165" formatted="false">"Import"</string>
+    <string name="text_e3eeaa364bd3d7c5" formatted="false">"Import Share Code"</string>
+    <string name="text_2afe1210869677cd" formatted="false">"Imported Layout"</string>
+    <string name="text_f7a66c2fdb3b8c79" formatted="false">"The remote screen will lock immediately. You will need the system password or sign-in credentials to unlock it."</string>
+    <string name="text_0b20e059caa2a2be" formatted="false">"Display {0}"</string>
+    <string name="text_5ca6730d44152201" formatted="false">"Tools"</string>
+    <string name="text_ad3ad3fa1ea3d781" formatted="false">"Minimal top-left network pill with 100% touch pass-through"</string>
+    <string name="text_c84f538fc42a0665" formatted="false">"Switched to relay route"</string>
+    <string name="text_73eea5040a2d6ee2" formatted="false">"Switched to Standard Xbox Virtual Gamepad"</string>
+    <string name="text_2d1c19dfac94d9e7" formatted="false">"Switched to smooth data-saver mode to reduce stutter"</string>
+    <string name="text_ff0f2257f262e666" formatted="false">"Lock screen command sent"</string>
+    <string name="text_e1ea82f81ae772df" formatted="false">"Remote security screen opened. Select Restart from the power menu."</string>
+    <string name="text_b0ed62c36d2fa965" formatted="false">"Imported layout: {0}"</string>
+    <string name="text_3bcaed4a23192b95" formatted="false">"Applied preset: {0}"</string>
+    <string name="text_c089c872b153249a" formatted="false">"Remote connection restored"</string>
+    <string name="text_9fdeaef108f15f21" formatted="false">"Remote quick menu opened. Select Restart under Shut down or sign out."</string>
+    <string name="text_1ec935e9ecff1863" formatted="false">"External mouse detected; virtual mouse bar hidden automatically"</string>
+    <string name="text_5be0323e8adcaeae" formatted="false">"Connected"</string>
+    <string name="text_bcb04fd5cb254449" formatted="false">"Layouts &amp; Built-in Presets"</string>
+    <string name="text_f8b3cb8d37d055a1" formatted="false">"FPS / Resolution"</string>
+    <string name="text_18045b8c40f135cd" formatted="false">"Latency"</string>
+    <string name="text_a07eea140c73b9c3" formatted="false">"Stays enabled across sessions. Newly copied text is sent on foreground return, and remote copies sync to this device."</string>
+    <string name="text_529eb6cb74a51ad0" formatted="false">"Hides the orb; swipe inward from screen edges or 3-finger tap to open"</string>
+    <string name="text_cb0e02fa12af3531" formatted="false">"Edge-to-Edge Cutout Fill"</string>
+    <string name="text_4b6e773bbd239f0a" formatted="false">"Using custom video parameters"</string>
+    <string name="text_e2ebdbee5a9fb646" formatted="false">"Connection rejected by remote device"</string>
+    <string name="text_d172c69ff43de9d1" formatted="false">"Cinema Original"</string>
+    <string name="text_26c5fa5d3669efe4" formatted="false">"Movies &amp; fine detail review with high-bitrate fidelity"</string>
+    <string name="text_a72bf856b9e44e87" formatted="false">"Shortcut Bar"</string>
+    <string name="text_5afd430e9bc11cc4" formatted="false">"Orb hidden. Swipe inward from left/right edge or 3-finger tap to show."</string>
+    <string name="text_a90ee4e986fd0ead" formatted="false">"Manual Drag"</string>
+    <string name="text_3d19ff2bf83695d5" formatted="false">"Gesture Guide"</string>
+    <string name="text_382885c7e4fded00" formatted="false">"Open Clipboard Panel"</string>
+    <string name="text_b36834ebd89ad03c" formatted="false">"Pointer Mode"</string>
+    <string name="text_9dc7fb11a35fac2d" formatted="false">"Pointer Sensitivity"</string>
+    <string name="text_22083fc5dad419e7" formatted="false">"Button Opacity: {0}%"</string>
+    <string name="text_020e389300204fca" formatted="false">"Receive Remote Audio"</string>
+    <string name="text_b947673e82046234" formatted="false">"Search name, ID, or group"</string>
+    <string name="text_46278078820749d2" formatted="false">"Control"</string>
+    <string name="text_3fef3b6404575e07" formatted="false">"Control Preferences"</string>
+    <string name="text_1e34ed9da77a314a" formatted="false">"Advanced Controls"</string>
+    <string name="text_704695be508c167c" formatted="false">"Bind Key"</string>
+    <string name="text_d7eb2e09920f391d" formatted="false">"Use 2-finger pinch-pan when zoomed, or 1-finger pan in touch mode."</string>
+    <string name="text_c0b2df1c4f257f29" formatted="false">"Balanced clarity &amp; smoothness for daily multitasking"</string>
+    <string name="text_7d298c337835e208" formatted="false">"Show Virtual Mouse Bar"</string>
+    <string name="text_b86a0e154cf57825" formatted="false">"Smart Balanced"</string>
+    <string name="text_c736c34aae314af6" formatted="false">"No matching devices found"</string>
+    <string name="text_b7f46fa5bb487348" formatted="false">"Local Playback Volume"</string>
+    <string name="text_2b3d6b03b644bb84" formatted="false">"Esports Speed"</string>
+    <string name="text_8e3992c4ddcbccbc" formatted="false">"View Transfer Queue"</string>
+    <string name="text_233cd43876e5cc99" formatted="false">"Standard Xbox layout is fixed. Switch to a KB+Mouse preset to customize buttons."</string>
+    <string name="text_d32d4c697b116388" formatted="false">"Standard Xbox Virtual Gamepad"</string>
+    <string name="text_055a6b3a3de7a788" formatted="false">"Landscape"</string>
+    <string name="text_a1c8d72c6987be47" formatted="false">"Re-establishing connection…"</string>
+    <string name="text_40ead2f162bc9497" formatted="false">"Temporary passwords are never saved on this device."</string>
+    <string name="text_b6f00afa6537489b" formatted="false">"Clear search"</string>
+    <string name="text_323092dfb20b643c" formatted="false">"Clear Combo"</string>
+    <string name="text_f713c5f782ef2f0b" formatted="false">"Gaming &amp; high-refresh control with lowest latency"</string>
+    <string name="text_1f7750cd74543a46" formatted="false">"Game layout share code copied"</string>
+    <string name="text_d20d28e1cdbcbdad" formatted="false">"Game Overlay Settings"</string>
+    <string name="text_1ece732ac8e67b2b" formatted="false">"Tap + to add controls, or Profiles for built-in presets"</string>
+    <string name="text_4beee1f222dcb29e" formatted="false">"Direct Tap · 1-Finger Pan"</string>
+    <string name="text_7e6f4546117013be" formatted="false">"Video Scene Presets"</string>
+    <string name="text_d051df30a6362ad3" formatted="false">"Video"</string>
+    <string name="text_bf68fd7b4603ea47" formatted="false">"Aspect ratio differs from your phone. Tap to fit full screen."</string>
+    <string name="text_c4f6727270c64e6d" formatted="false">"Weak Network"</string>
+    <string name="text_c19357a85c117cdc" formatted="false">"Smooth Saver"</string>
+    <string name="text_4a7dfba7106183fc" formatted="false">"Confirm Restart"</string>
+    <string name="text_7e645b675d43baa3" formatted="false">"Confirm Lock"</string>
+    <string name="text_748d7c995b7c21bd" formatted="false">"Low bitrate for cellular or weak networks"</string>
+    <string name="text_46c7d6ea18f98675" formatted="false">"Match Now"</string>
+    <string name="text_77c30e62fbac3631" formatted="false">"Retry now"</string>
+    <string name="text_c35bd83b94b433f4" formatted="false">"Portrait"</string>
+    <string name="text_cb676ba8973b7f54" formatted="false">"Combo"</string>
+    <string name="text_fad1e347f7116f2f" formatted="false">"Bind Key Combo"</string>
+    <string name="text_401c5589fb81466d" formatted="false">"Codec, server, peripherals &amp; per-device profiles"</string>
+    <string name="text_bb1e63d227dc679d" formatted="false">"High network latency or packet loss"</string>
+    <string name="text_daa33584003096ce" formatted="false">"Network Diagnostics"</string>
+    <string name="text_4e06ccbca348bd59" formatted="false">"Auto-Match Phone Screen"</string>
+    <string name="text_d663c0432827efb6" formatted="false">"Auto-Reconnect Failed"</string>
+    <string name="text_71b266c0d8650420" formatted="false">"Custom Video Parameters"</string>
+    <string name="text_8ca5cff25aa0c8cf" formatted="false">"Virtual Mouse Bar Position"</string>
+    <string name="text_32fa4a4989993fac" formatted="false">"Virtual Mouse Follows Pointer"</string>
+    <string name="text_9dc2b21e6d76f840" formatted="false">"Mute Remote Host Audio"</string>
+    <string name="text_1883442f16dbd59f" formatted="false">"Look Sensitivity: {0}x"</string>
+    <string name="text_2eab9ff4c3a80ca0" formatted="false">"Video Codec &amp; Network"</string>
+    <string name="text_0af6fd68bc4126f8" formatted="false">"High decode load or frame rate drop"</string>
+    <string name="text_32441dc6040b3a27" formatted="false">"Trackpad · Double-Tap Drag"</string>
+    <string name="text_59748124a68abf50" formatted="false">"Touch Mode"</string>
+    <string name="text_1f63b1bbb0761899" formatted="false">"Please select Restart from the top-left system menu on the remote computer."</string>
+    <string name="text_2fd5cd763760cdde" formatted="false">"Please select Restart from the remote system menu."</string>
+    <string name="text_6e4046b5c34ba27c" formatted="false">"Check your network and retry, or try switching to a relay route."</string>
+    <string name="text_fc50a99caae0cddc" formatted="false">"Skip"</string>
+    <string name="text_fabf516694310238" formatted="false">"Tap to select and resize with the bottom slider; drag to reposition"</string>
+    <string name="text_275ffd4a3d683649" formatted="false">"Remote Power Actions"</string>
+    <string name="text_cc50c9ce4ce20463" formatted="false">"Connection lost. Auto-reconnecting ({0}/{1})…"</string>
+    <string name="text_5be20f51e512327f" formatted="false">"Connection lost. Please reconnect."</string>
+    <string name="text_a7a852c78f8f1327" formatted="false">"Mini Latency/FPS Pill"</string>
+    <string name="text_240c0ce9b0fc83a5" formatted="false">"Exit Session"</string>
+    <string name="text_dbc0fe120d31d61a" formatted="false">"Exit Game Mode"</string>
+    <string name="text_1a32f008e214706f" formatted="false">"Universal FPS KB+Mouse"</string>
+    <string name="text_8ff97c589a117020" formatted="false">"Restarting will close unsaved apps on the remote computer and temporarily disconnect this session. Make sure your work is saved."</string>
+    <string name="text_6b2d5091151f6770" formatted="false">"Restart Remote"</string>
+    <string name="text_de171fa325033c44" formatted="false">"Restart Remote Computer?"</string>
+    <string name="text_68891ab35cab9663" formatted="false">"Reconnect"</string>
+    <string name="text_a8e13f0ce40b1a42" formatted="false">"Reset Preset: MMO Skill Bar"</string>
+    <string name="text_a32d29aac51d0945" formatted="false">"Reset Preset: Universal FPS KB+Mouse"</string>
+    <string name="text_5487eb86de2f1249" formatted="false">"Lock Remote Computer?"</string>
+    <string name="text_a4133f92d32f7e62" formatted="false">"Drop to 60fps / Saver"</string>
+    <string name="text_0f3c6f7b5bd043b5" formatted="false">"Privacy &amp; About"</string>
+    <string name="text_7cc486d2e960b898" formatted="false">"Audio &amp; Microphone"</string>
+    <string name="text_cf33f8407ed17989" formatted="false">"Advanced Controls"</string>
+    <string name="text_44455611b9108b91" formatted="false">"Advanced"</string>
+    <string name="text_6ae393f0938e1b66" formatted="false">"Default Screen Orientation"</string>
+    <string name="text_ede87568ecb91e19" formatted="false">"Enable Game Mode by Default"</string>
+    <string name="text_ce9ef64fb5ad927c" formatted="false">"Default Control Mode"</string>
+    <string name="text_fc78d239ce514101" formatted="false">"Default Video Mode"</string>
 </resources>

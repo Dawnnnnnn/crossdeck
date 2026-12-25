@@ -779,4 +779,150 @@
     <string name="text_df864861706a9f8f" formatted="false">"צא ממסך מורחב"</string>
     <string name="text_37aae02dbde622d5" formatted="false">"לצאת ממצב מסך מורחב?"</string>
     <string name="text_87f80bd40d7156a4" formatted="false">" (התאמה אוטומטית לרוחב)"</string>
+    <string name="text_b61f4a337d73cae5" formatted="false">"סרגל מיומנויות MMO"</string>
+    <string name="text_b11ca45ea4eb0e31" formatted="false">"הצפנת מדיה מקצה לקצה SRTP פעילה"</string>
+    <string name="text_c1ef2d79b140d741" formatted="false">"אבחון מתקדם והחלפת ניתוב"</string>
+    <string name="text_f17ef870bc792a21" formatted="false">"שומר את המסך הנוכחי; ההפעלה תתחדש כשהרשת תחזור"</string>
+    <string name="text_6ecae390dd1aba06" formatted="false">"שמור מסך קבוע בקצוות הסמן"</string>
+    <string name="text_725f500a9e3ba493" formatted="false">"הסתר כפתור צף במסך מלא"</string>
+    <string name="text_ef7e59ea6ba9b43e" formatted="false">"שיתוף מיקרופון (מתחבר…)"</string>
+    <string name="text_663abf0c92168a4f" formatted="false">"קוד, מסמכים וגיליונות עם חדות מרבית"</string>
+    <string name="text_5a54f1eb04c0d968" formatted="false">"תבנית קוד שיתוף לא תקינה"</string>
+    <string name="text_06e30ac18a3a74c0" formatted="false">"עבור לממסר"</string>
+    <string name="text_63e9cbfa49ef186f" formatted="false">"החלף צג"</string>
+    <string name="text_884eb2a4c3e1536b" formatted="false">"חיסכון בנתונים"</string>
+    <string name="text_ef8f770d16f12799" formatted="false">"סנכרון אוטומטי דו-כיווני של הלוח"</string>
+    <string name="text_afe208254a0462ad" formatted="false">"סנכרן לוח אוטומטית כברירת מחדל"</string>
+    <string name="text_69340fe31bedff60" formatted="false">"משרד וטקסט"</string>
+    <string name="text_83c9a0a6d24cbe28" formatted="false">"אצבע 1: לחיצה/גרירה · 2 אצבעות: קליק ימני/גלילה/זום · 3 אצבעות: סרגל קיצורים"</string>
+    <string name="text_8323bc5755a0a1f2" formatted="false">"אצבע 1: הקשה ללחיצה שמאלית, החלקה לתזוזה, לחיצה 320 מ״ש או הקשה כפולה והחזקה לגרירה. 2 אצבעות: לחיצה ימנית, גלילה חלקה, צביטה לזום והזזה. 3 אצבעות: סרגל קיצורים."</string>
+    <string name="text_8c4f2c06eb1d0047" formatted="false">"אצבע 1: קליק שמאלי, תזוזה, החזקה לגרירה. 2 אצבעות: קליק ימני, גלילה, צביטה לזום והזזה. במצב מגע בזום: הזזה באצבע אחת; 3 אצבעות לפתיחת סרגל קיצורים."</string>
+    <string name="text_3ef100f765db6591" formatted="false">"אצבע 1: קליק, החזקה 320 מ״ש או הקשה כפולה לגרירה; 2 אצבעות: קליק ימני וגלילה חלקה; 3 אצבעות: סרגל קיצורים."</string>
+    <string name="text_7f9393c032e98da3" formatted="false">"הקש על פרופילים לתבניות FPS / MMO / Xbox, או ⚙ לשקיפות ורגישות"</string>
+    <string name="text_ae71ee588850ce4f" formatted="false">"העתק קוד שיתוף"</string>
+    <string name="text_a117fc2c46d4d1cf" formatted="false">"מיפוי מקשים חיצוני"</string>
+    <string name="text_b23cd3d73efc48b2" formatted="false">"מראה וחוויה"</string>
+    <string name="text_15ceb349935714d8" formatted="false">"מראה ושיתוף"</string>
+    <string name="text_50db7447b966f5ef" formatted="false">"גודל"</string>
+    <string name="text_6be0afc501204438" formatted="false">"אבטחה ושמע"</string>
+    <string name="text_b1561f809c4c60b0" formatted="false">"קישור מוצפן"</string>
+    <string name="text_b6565dc80ee0200c" formatted="false">"מקשים פיזיים ובקר משחק"</string>
+    <string name="text_4585c8223a69a75c" formatted="false">"סיסמה שגויה"</string>
+    <string name="text_576d81bb0631b165" formatted="false">"ייבא"</string>
+    <string name="text_e3eeaa364bd3d7c5" formatted="false">"ייבא קוד שיתוף"</string>
+    <string name="text_2afe1210869677cd" formatted="false">"פריסה מיובאת"</string>
+    <string name="text_f7a66c2fdb3b8c79" formatted="false">"המסך המרוחק יינעל מיד. תידרש סיסמת מערכת או פרטי התחברות כדי לבטל את הנעילה."</string>
+    <string name="text_0b20e059caa2a2be" formatted="false">"מסך {0}"</string>
+    <string name="text_5ca6730d44152201" formatted="false">"כלים"</string>
+    <string name="text_ad3ad3fa1ea3d781" formatted="false">"גלולת רשת מינימלית בפינה העליונה עם מעבר מגע מלא"</string>
+    <string name="text_c84f538fc42a0665" formatted="false">"הועבר למסלול ממסר"</string>
+    <string name="text_73eea5040a2d6ee2" formatted="false">"הוחלף לבקר Xbox וירטואלי רגיל"</string>
+    <string name="text_2d1c19dfac94d9e7" formatted="false">"הועבר למצב חלק וחסכוני להפחתת גמגומים"</string>
+    <string name="text_ff0f2257f262e666" formatted="false">"פקודת נעילת מסך נשלחה"</string>
+    <string name="text_e1ea82f81ae772df" formatted="false">"מסך האבטחה המרוחק נפתח. בחר הפעלה מחדש מתפריט ההפעלה."</string>
+    <string name="text_b0ed62c36d2fa965" formatted="false">"פריסה יובאה: {0}"</string>
+    <string name="text_3bcaed4a23192b95" formatted="false">"הוחלה תבנית: {0}"</string>
+    <string name="text_c089c872b153249a" formatted="false">"החיבור המרוחק שוחזר"</string>
+    <string name="text_9fdeaef108f15f21" formatted="false">"התפריט המהיר המרוחק נפתח. בחר הפעלה מחדש תחת כיבוי או יציאה."</string>
+    <string name="text_1ec935e9ecff1863" formatted="false">"זוהה עכבר חיצוני; סרגל העכבר הווירטואלי הוסתר אוטומטית"</string>
+    <string name="text_5be0323e8adcaeae" formatted="false">"מחובר"</string>
+    <string name="text_bcb04fd5cb254449" formatted="false">"פריסות ותבניות מובנות"</string>
+    <string name="text_f8b3cb8d37d055a1" formatted="false">"FPS / רזולוציה"</string>
+    <string name="text_18045b8c40f135cd" formatted="false">"השהיה"</string>
+    <string name="text_a07eea140c73b9c3" formatted="false">"נשאר פעיל בין הפעלות. בחזרה לקדמה נשלח טקסט שהועתק, והעתקות מרחוק מסתנכרנות למכשיר זה."</string>
+    <string name="text_529eb6cb74a51ad0" formatted="false">"מסתיר את הכפתור; החלק מקצוות המסך או הקש ב-3 אצבעות לפתיחה"</string>
+    <string name="text_cb0e02fa12af3531" formatted="false">"מילוי מלא באזור המגרעת"</string>
+    <string name="text_4b6e773bbd239f0a" formatted="false">"משתמש בפרמטרי וידאו מותאמים אישית"</string>
+    <string name="text_e2ebdbee5a9fb646" formatted="false">"החיבור נדחה על ידי המכשיר המרוחק"</string>
+    <string name="text_d172c69ff43de9d1" formatted="false">"קולנוע מקור"</string>
+    <string name="text_26c5fa5d3669efe4" formatted="false">"סרטים ובדיקת פרטים בקצב נתונים גבוה"</string>
+    <string name="text_a72bf856b9e44e87" formatted="false">"סרגל קיצורים"</string>
+    <string name="text_5afd430e9bc11cc4" formatted="false">"הכפתור הוסתר. החלק מקצה שמאל/ימין או הקש ב-3 אצבעות להצגה."</string>
+    <string name="text_a90ee4e986fd0ead" formatted="false">"גרירה ידנית"</string>
+    <string name="text_3d19ff2bf83695d5" formatted="false">"מדריך מחוות"</string>
+    <string name="text_382885c7e4fded00" formatted="false">"פתח את חלונית הלוח"</string>
+    <string name="text_b36834ebd89ad03c" formatted="false">"מצב מצביע"</string>
+    <string name="text_9dc7fb11a35fac2d" formatted="false">"רגישות מצביע"</string>
+    <string name="text_22083fc5dad419e7" formatted="false">"שקיפות כפתורים: {0}%"</string>
+    <string name="text_020e389300204fca" formatted="false">"קבלת שמע מרוחק"</string>
+    <string name="text_b947673e82046234" formatted="false">"חפש שם, מזהה או קבוצה"</string>
+    <string name="text_46278078820749d2" formatted="false">"שליטה"</string>
+    <string name="text_3fef3b6404575e07" formatted="false">"העדפות שליטה"</string>
+    <string name="text_1e34ed9da77a314a" formatted="false">"שליטה מתקדמת"</string>
+    <string name="text_704695be508c167c" formatted="false">"שנה מקש"</string>
+    <string name="text_d7eb2e09920f391d" formatted="false">"בזום ניתן להזיז בשתי אצבעות, ובמצב מגע באצבע אחת."</string>
+    <string name="text_c0b2df1c4f257f29" formatted="false">"איזון בין חדות לחלקות לעבודה יומיומית"</string>
+    <string name="text_7d298c337835e208" formatted="false">"הצג סרגל עכבר וירטואלי"</string>
+    <string name="text_b86a0e154cf57825" formatted="false">"מאוזן חכם"</string>
+    <string name="text_c736c34aae314af6" formatted="false">"לא נמצאו מכשירים תואמים"</string>
+    <string name="text_b7f46fa5bb487348" formatted="false">"עוצמת שמע מקומית"</string>
+    <string name="text_2b3d6b03b644bb84" formatted="false">"משחקים מהיר"</string>
+    <string name="text_8e3992c4ddcbccbc" formatted="false">"צפה בתור ההעברות"</string>
+    <string name="text_233cd43876e5cc99" formatted="false">"פריסת Xbox הרגילה קבועה. עבור לפרופיל מקלדת/עכבר כדי להתאים כפתורים."</string>
+    <string name="text_d32d4c697b116388" formatted="false">"בקר Xbox וירטואלי רגיל"</string>
+    <string name="text_055a6b3a3de7a788" formatted="false">"לרוחב"</string>
+    <string name="text_a1c8d72c6987be47" formatted="false">"מתחבר מחדש…"</string>
+    <string name="text_40ead2f162bc9497" formatted="false">"סיסמאות זמניות אינן נשמרות במכשיר זה."</string>
+    <string name="text_b6f00afa6537489b" formatted="false">"נקה חיפוש"</string>
+    <string name="text_323092dfb20b643c" formatted="false">"נקה צירוף מקשים"</string>
+    <string name="text_f713c5f782ef2f0b" formatted="false">"משחקים וקצב רענון גבוה עם השהיה מינימלית"</string>
+    <string name="text_1f7750cd74543a46" formatted="false">"קוד שיתוף פריסת המשחק הועתק"</string>
+    <string name="text_d20d28e1cdbcbdad" formatted="false">"הגדרות כפתורי משחק"</string>
+    <string name="text_1ece732ac8e67b2b" formatted="false">"הקש + להוספת פקדים, או פרופילים לתבניות מובנות"</string>
+    <string name="text_4beee1f222dcb29e" formatted="false">"מגע ישיר · הזזה באצבע אחת"</string>
+    <string name="text_7e6f4546117013be" formatted="false">"מצבי סצנת וידאו"</string>
+    <string name="text_d051df30a6362ad3" formatted="false">"וידאו"</string>
+    <string name="text_bf68fd7b4603ea47" formatted="false">"יחס התצוגה שונה ממסך הטלפון. הקש להתאמה למסך מלא."</string>
+    <string name="text_c4f6727270c64e6d" formatted="false">"רשת חלשה"</string>
+    <string name="text_c19357a85c117cdc" formatted="false">"חלק וחסכוני"</string>
+    <string name="text_4a7dfba7106183fc" formatted="false">"אשר הפעלה מחדש"</string>
+    <string name="text_7e645b675d43baa3" formatted="false">"אשר נעילה"</string>
+    <string name="text_748d7c995b7c21bd" formatted="false">"קצב נתונים נמוך לרשת סלולרית או חלשה"</string>
+    <string name="text_46c7d6ea18f98675" formatted="false">"התאם עכשיו"</string>
+    <string name="text_77c30e62fbac3631" formatted="false">"נסה עכשיו"</string>
+    <string name="text_c35bd83b94b433f4" formatted="false">"לאורך"</string>
+    <string name="text_cb676ba8973b7f54" formatted="false">"צירוף"</string>
+    <string name="text_fad1e347f7116f2f" formatted="false">"שיוך צירוף מקשים"</string>
+    <string name="text_401c5589fb81466d" formatted="false">"קודק, שרת, ציוד היקפי ופרופילים למכשירים"</string>
+    <string name="text_bb1e63d227dc679d" formatted="false">"השהיית רשת או אובדן חבילות גבוהים"</string>
+    <string name="text_daa33584003096ce" formatted="false">"אבחון רשת"</string>
+    <string name="text_4e06ccbca348bd59" formatted="false">"התאמה אוטומטית למסך הטלפון"</string>
+    <string name="text_d663c0432827efb6" formatted="false">"החיבור מחדש האוטומטי נכשל"</string>
+    <string name="text_71b266c0d8650420" formatted="false">"פרמטרי וידאו מותאמים"</string>
+    <string name="text_8ca5cff25aa0c8cf" formatted="false">"מיקום סרגל העכבר הווירטואלי"</string>
+    <string name="text_32fa4a4989993fac" formatted="false">"עכבר וירטואלי עוקב אחר הסמן"</string>
+    <string name="text_9dc2b21e6d76f840" formatted="false">"השתק שמע במחשב המרוחק"</string>
+    <string name="text_1883442f16dbd59f" formatted="false">"רגישות מבט: {0}x"</string>
+    <string name="text_2eab9ff4c3a80ca0" formatted="false">"קודק וידאו ורשת"</string>
+    <string name="text_0af6fd68bc4126f8" formatted="false">"עומס פענוח גבוה או ירידת קצב פריימים"</string>
+    <string name="text_32441dc6040b3a27" formatted="false">"משטח מגע · הקשה כפולה לגרירה"</string>
+    <string name="text_59748124a68abf50" formatted="false">"מצב מגע"</string>
+    <string name="text_1f63b1bbb0761899" formatted="false">"אנא בחר הפעלה מחדש מתפריט המערכת בפינה השמאלית העליונה במחשב המרוחק."</string>
+    <string name="text_2fd5cd763760cdde" formatted="false">"אנא בחר הפעלה מחדש מתפריט המערכת המרוחק."</string>
+    <string name="text_6e4046b5c34ba27c" formatted="false">"בדוק את מצב הרשת ונסה שוב, או עבור לחיבור ממסר."</string>
+    <string name="text_fc50a99caae0cddc" formatted="false">"דלג"</string>
+    <string name="text_fabf516694310238" formatted="false">"הקש לבחירה ושנה גודל עם המחוון למטה; גרור לשינוי מיקום"</string>
+    <string name="text_275ffd4a3d683649" formatted="false">"פעולות הפעלה מהירות מרחוק"</string>
+    <string name="text_cc50c9ce4ce20463" formatted="false">"החיבור נותק. מתחבר מחדש אוטומטית ({0}/{1})…"</string>
+    <string name="text_5be20f51e512327f" formatted="false">"החיבור נותק. אנא התחבר מחדש."</string>
+    <string name="text_a7a852c78f8f1327" formatted="false">"גלולת השהיה/FPS זעירה"</string>
+    <string name="text_240c0ce9b0fc83a5" formatted="false">"צא מההפעלה"</string>
+    <string name="text_dbc0fe120d31d61a" formatted="false">"צא ממצב משחק"</string>
+    <string name="text_1a32f008e214706f" formatted="false">"FPS אוניברסלי מקלדת ועכבר"</string>
+    <string name="text_8ff97c589a117020" formatted="false">"הפעלה מחדש תסגור תוכניות שלא נשמרו ותנתק את החיבור זמנית. ודא שעבודתך שמורה."</string>
+    <string name="text_6b2d5091151f6770" formatted="false">"הפעל מחדש מחשב מרוחק"</string>
+    <string name="text_de171fa325033c44" formatted="false">"להפעיל מחדש את המחשב המרוחק?"</string>
+    <string name="text_68891ab35cab9663" formatted="false">"התחברות מחדש"</string>
+    <string name="text_a8e13f0ce40b1a42" formatted="false">"אפס תבנית: סרגל MMO"</string>
+    <string name="text_a32d29aac51d0945" formatted="false">"אפס תבנית: FPS אוניברסלי"</string>
+    <string name="text_5487eb86de2f1249" formatted="false">"לנעול את המחשב המרוחק?"</string>
+    <string name="text_a4133f92d32f7e62" formatted="false">"הורד ל-60fps / חיסכון"</string>
+    <string name="text_0f3c6f7b5bd043b5" formatted="false">"פרטיות ואודות"</string>
+    <string name="text_7cc486d2e960b898" formatted="false">"שמע ומיקרופון"</string>
+    <string name="text_cf33f8407ed17989" formatted="false">"שליטה מתקדמת"</string>
+    <string name="text_44455611b9108b91" formatted="false">"מתקדם"</string>
+    <string name="text_6ae393f0938e1b66" formatted="false">"כיוון מסך ברירת מחדל"</string>
+    <string name="text_ede87568ecb91e19" formatted="false">"הפעל מצב משחק כברירת מחדל"</string>
+    <string name="text_ce9ef64fb5ad927c" formatted="false">"מצב שליטה ברירת מחדל"</string>
+    <string name="text_fc78d239ce514101" formatted="false">"מצב וידאו ברירת מחדל"</string>
 </resources>
