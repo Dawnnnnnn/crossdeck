@@ -16,6 +16,8 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
+#include "capture_dirty_rect.h"
 #include "captured_cursor_state.h"
 #include "wgc_plugin_api.h"
 
@@ -31,6 +33,11 @@ class WgcPluginCapturer final : public ScreenCapturer {
   using SetTargetWindowFn = decltype(&CrossDeskSetWgcTargetWindow);
   using GetWindowStateFn = decltype(&CrossDeskGetWgcWindowState);
   using SetSoftwareDeviceFn = decltype(&CrossDeskSetWgcSoftwareDevice);
+  using SetTrueColor444Fn = decltype(&CrossDeskSetWgcTrueColor444);
+  using SupportsTrueColor444Fn = decltype(&CrossDeskSupportsWgcTrueColor444);
+  using SetHdrPassthroughFn = decltype(&CrossDeskSetWgcHdrPassthrough);
+  using GetHdrMetadataFn = decltype(&CrossDeskGetWgcHdrMetadata);
+  using ConsumeDirtyRectsFn = decltype(&CrossDeskConsumeWgcDirtyRects);
 
   // Creates a WGC capturer bound to a single application window (RemoteApp mode).
   // Returns nullptr if the loaded wgc_plugin.dll does not export window capture.
@@ -177,6 +184,66 @@ class WgcPluginCapturer final : public ScreenCapturer {
     return true;
   }
   bool SupportsTrueColor444Capture() const override { return false; }
+  bool SupportsPluginTrueColor444Capture() const {
+    if (software_device_.load(std::memory_order_relaxed) || !supports_444_fn_) {
+      return false;
+    }
+    return supports_444_fn_(impl_);
+  }
+  bool SetTrueColor444Enabled(bool enabled) override {
+    if (enabled && !SupportsPluginTrueColor444Capture()) {
+      true_color_444_.store(false, std::memory_order_relaxed);
+      return false;
+    }
+    if (!set_444_fn_) {
+      true_color_444_.store(false, std::memory_order_relaxed);
+      return !enabled;
+    }
+    const bool ok = set_444_fn_(impl_, enabled);
+    true_color_444_.store(ok && enabled, std::memory_order_relaxed);
+    return ok;
+  }
+  bool IsTrueColor444Enabled() const override {
+    return true_color_444_.load(std::memory_order_relaxed) &&
+           SupportsPluginTrueColor444Capture();
+  }
+  bool SetHdrPassthroughEnabled(bool enabled) override {
+    hdr_passthrough_.store(enabled, std::memory_order_release);
+    if (!set_hdr_passthrough_fn_) return !enabled;
+    return set_hdr_passthrough_fn_(impl_, enabled);
+  }
+  bool IsHdrPassthroughEnabled() const override {
+    return hdr_passthrough_.load(std::memory_order_acquire) &&
+           set_hdr_passthrough_fn_ != nullptr;
+  }
+  bool IsCurrentDisplayHdr() const override {
+    if (!get_hdr_metadata_fn_) return false;
+    return get_hdr_metadata_fn_(impl_, nullptr);
+  }
+  bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const override {
+    if (!out_metadata) return false;
+    *out_metadata = {};
+    if (!get_hdr_metadata_fn_) return false;
+    return get_hdr_metadata_fn_(impl_, out_metadata);
+  }
+  bool ConsumeLatestDirtyRects(std::vector<CaptureDirtyRect>& out) {
+    out.clear();
+    if (!consume_dirty_rects_fn_) return false;
+    CrossDeskCaptureDirtyRect stack_rects[32] = {};
+    uint32_t count = 0;
+    if (!consume_dirty_rects_fn_(impl_, stack_rects, 32u, &count) ||
+        count == 0u) {
+      return false;
+    }
+    const uint32_t copy_count = count < 32u ? count : 32u;
+    out.reserve(copy_count);
+    for (uint32_t i = 0; i < copy_count; ++i) {
+      out.push_back({stack_rects[i].left, stack_rects[i].top,
+                     stack_rects[i].right, stack_rects[i].bottom});
+    }
+    return !out.empty();
+  }
   bool SupportsWindowCapture() const {
     return set_target_window_fn_ != nullptr && get_window_state_fn_ != nullptr;
   }
@@ -317,6 +384,16 @@ class WgcPluginCapturer final : public ScreenCapturer {
         GetProcAddress(module, "CrossDeskGetWgcWindowState"));
     frame_bounds_fn_ = reinterpret_cast<FrameBoundsFn>(
         GetProcAddress(module, "CrossDeskWgcFrameBounds"));
+    set_444_fn_ = reinterpret_cast<SetTrueColor444Fn>(
+        GetProcAddress(module, "CrossDeskSetWgcTrueColor444"));
+    supports_444_fn_ = reinterpret_cast<SupportsTrueColor444Fn>(
+        GetProcAddress(module, "CrossDeskSupportsWgcTrueColor444"));
+    set_hdr_passthrough_fn_ = reinterpret_cast<SetHdrPassthroughFn>(
+        GetProcAddress(module, "CrossDeskSetWgcHdrPassthrough"));
+    get_hdr_metadata_fn_ = reinterpret_cast<GetHdrMetadataFn>(
+        GetProcAddress(module, "CrossDeskGetWgcHdrMetadata"));
+    consume_dirty_rects_fn_ = reinterpret_cast<ConsumeDirtyRectsFn>(
+        GetProcAddress(module, "CrossDeskConsumeWgcDirtyRects"));
     // Use the legacy restart path unless both parts of the extension exist.
     if (!frame_cursor_fn_) set_cursor_fn_ = nullptr;
   }
@@ -335,6 +412,13 @@ class WgcPluginCapturer final : public ScreenCapturer {
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;
   FrameBoundsFn frame_bounds_fn_ = nullptr;
+  SetTrueColor444Fn set_444_fn_ = nullptr;
+  SupportsTrueColor444Fn supports_444_fn_ = nullptr;
+  SetHdrPassthroughFn set_hdr_passthrough_fn_ = nullptr;
+  GetHdrMetadataFn get_hdr_metadata_fn_ = nullptr;
+  ConsumeDirtyRectsFn consume_dirty_rects_fn_ = nullptr;
+  std::atomic<bool> true_color_444_{false};
+  std::atomic<bool> hdr_passthrough_{false};
   std::atomic<bool> legacy_capture_cursor_{false};
   // WGC starts on slot zero. Track successful switches and topology updates
   // here so a hot-plug refresh keeps monitor_index_ synchronized even with

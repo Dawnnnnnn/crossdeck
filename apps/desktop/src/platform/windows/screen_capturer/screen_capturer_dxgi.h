@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "capture_dirty_rect.h"
 #include "hdr_capture.h"
 #include "rd_log.h"
 #include "screen_capture_method.h"
@@ -104,6 +105,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   bool IsCurrentDisplayHdr() const override;
   bool GetCurrentDisplayHdrMetadata(
       MiniRtcHdrMetadata* out_metadata) const override;
+  bool ConsumeLatestDirtyRects(std::vector<CaptureDirtyRect>& out);
 
  private:
   struct FrameCursor;
@@ -120,6 +122,8 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   void UpdatePublishedHdrState(const HdrOutputInfo& info);
   void UpdateSelectedMonitorHandle(HMONITOR monitor);
   HdrOutputInfo QueryCurrentHdrState() const;
+  void StoreLatestDirtyRects(std::vector<CaptureDirtyRect> rects);
+  void ClearLatestDirtyRects();
 
  private:
   std::vector<DisplayInfo> display_info_list_;
@@ -184,6 +188,9 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::vector<uint8_t> clean_argb_;
   int clean_argb_width_ = 0;
   int clean_argb_height_ = 0;
+  std::vector<uint8_t> dirty_rect_buffer_;
+  mutable std::mutex dirty_rects_mutex_;
+  std::vector<CaptureDirtyRect> latest_dirty_rects_;
 };
 }  // namespace crossdesk
 

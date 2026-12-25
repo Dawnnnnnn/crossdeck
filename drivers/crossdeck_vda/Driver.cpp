@@ -98,10 +98,13 @@ constexpr UINT kModeScaleFactors[] = {
 };
 
 constexpr DWORD kStandardHighRefreshRatesMHz[] = {
+    30000u,
     60000u,
+    90000u,
     120000u,
     144000u,
     240000u,
+    360000u,
 };
 
 constexpr VirtualMonitorMode kDefaultModes[] = {
@@ -113,6 +116,7 @@ constexpr VirtualMonitorMode kDefaultModes[] = {
     {800u, 600u, 120000u},
     {800u, 600u, 144000u},
     {800u, 600u, 240000u},
+    {800u, 600u, 360000u},
     {1280u, 720u, 30000u},
     {1280u, 720u, 59940u},
     {1280u, 720u, 60000u},
@@ -121,6 +125,7 @@ constexpr VirtualMonitorMode kDefaultModes[] = {
     {1280u, 720u, 120000u},
     {1280u, 720u, 144000u},
     {1280u, 720u, 240000u},
+    {1280u, 720u, 360000u},
     {1366u, 768u, 30000u},
     {1366u, 768u, 59940u},
     {1366u, 768u, 60000u},
@@ -129,6 +134,7 @@ constexpr VirtualMonitorMode kDefaultModes[] = {
     {1366u, 768u, 120000u},
     {1366u, 768u, 144000u},
     {1366u, 768u, 240000u},
+    {1366u, 768u, 360000u},
     {1920u, 1080u, 30000u},
     {1920u, 1080u, 59940u},
     {1920u, 1080u, 60000u},
@@ -137,6 +143,7 @@ constexpr VirtualMonitorMode kDefaultModes[] = {
     {1920u, 1080u, 120000u},
     {1920u, 1080u, 144000u},
     {1920u, 1080u, 240000u},
+    {1920u, 1080u, 360000u},
     {2560u, 1440u, 30000u},
     {2560u, 1440u, 59940u},
     {2560u, 1440u, 60000u},
@@ -145,6 +152,7 @@ constexpr VirtualMonitorMode kDefaultModes[] = {
     {2560u, 1440u, 120000u},
     {2560u, 1440u, 144000u},
     {2560u, 1440u, 240000u},
+    {2560u, 1440u, 360000u},
     {3840u, 2160u, 30000u},
     {3840u, 2160u, 59940u},
     {3840u, 2160u, 60000u},
@@ -153,6 +161,7 @@ constexpr VirtualMonitorMode kDefaultModes[] = {
     {3840u, 2160u, 120000u},
     {3840u, 2160u, 144000u},
     {3840u, 2160u, 240000u},
+    {3840u, 2160u, 360000u},
 };
 
 inline bool AreGuidsEqual(const GUID& a, const GUID& b) {
@@ -263,8 +272,8 @@ void BuildMonitorModeList(const VirtualMonitorMode* pPreferredMode,
         AppendUniqueMode(outModes, prefW, prefH, prefVSync, hdrSupported);
     outPreferredIdx = static_cast<UINT>(prefIdx);
 
-    // Ensure standard high-refresh rates (60/120/144/240 Hz) are always exposed
-    // for the requested custom resolution.
+    // Ensure standard refresh rates (30/60/90/120/144/240/360 Hz) are always
+    // exposed for the requested custom resolution.
     for (DWORD stdRate : kStandardHighRefreshRatesMHz) {
       AppendUniqueMode(outModes, prefW, prefH, stdRate, hdrSupported);
     }
@@ -399,6 +408,17 @@ void RegisterEdidLookup(UINT connectorId,
     }
   }
   g_edidModeTable.push_back(entry);
+}
+
+void UpdateEdidPreferredMode(UINT connectorId,
+                             const VirtualMonitorMode& preferredMode) {
+  std::lock_guard<std::mutex> lock(g_edidLookupMutex);
+  for (auto& existing : g_edidModeTable) {
+    if (existing.connectorId == connectorId) {
+      existing.preferredMode = preferredMode;
+      return;
+    }
+  }
 }
 
 void UnregisterEdidLookup(UINT connectorId) {
@@ -890,8 +910,8 @@ IndirectMonitorContext::IndirectMonitorContext(_In_ IDDCX_MONITOR monitor)
     : m_Monitor(monitor) {}
 
 IndirectMonitorContext::~IndirectMonitorContext() {
+  StopHardwareCursorConsumer();
   m_ProcessingThread.reset();
-  m_hCursorEvent.Close();
   {
     std::lock_guard<std::mutex> lock(g_monitorListMutex);
     auto it = std::find(g_monitorCtxList.begin(), g_monitorCtxList.end(), this);
@@ -911,12 +931,277 @@ IDDCX_MONITOR IndirectMonitorContext::GetMonitor() const {
   return m_Monitor;
 }
 
+void IndirectMonitorContext::RecordCommittedMode(
+    const CommittedMonitorMode& mode) {
+  std::lock_guard<std::mutex> lock(m_modeMutex);
+  committedMode = mode;
+}
+
+VirtualMonitorMode IndirectMonitorContext::GetPreferredMode() const {
+  std::lock_guard<std::mutex> lock(m_modeMutex);
+  return preferredMode;
+}
+
+void IndirectMonitorContext::SetPreferredMode(const VirtualMonitorMode& mode) {
+  std::lock_guard<std::mutex> lock(m_modeMutex);
+  preferredMode = mode;
+}
+
+NTSTATUS IndirectMonitorContext::UpdateDynamicTargetModes(
+    const VirtualMonitorMode& newPreferredMode) {
+  if (m_Monitor == nullptr) {
+    return STATUS_DEVICE_NOT_READY;
+  }
+
+  std::vector<VirtualMonitorMode> modes;
+  UINT preferredIdx = 0u;
+  try {
+    BuildMonitorModeList(&newPreferredMode, modes, preferredIdx);
+  } catch (...) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+  if (modes.empty()) {
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  // Persist the updated preferred mode before notifying the OS so any
+  // concurrent QueryTargetModes[2] callback sees the new mode table.
+  SetPreferredMode(newPreferredMode);
+  UpdateEdidPreferredMode(connectorId, newPreferredMode);
+
+  if (g_isHdrSupported.load() &&
+      IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2)) {
+    std::vector<IDDCX_TARGET_MODE2> targetModes2;
+    try {
+      targetModes2.reserve(modes.size());
+      for (const auto& m : modes) {
+        targetModes2.push_back(
+            CreateIddCxTargetMode2(m.Width, m.Height, m.VSync));
+      }
+    } catch (...) {
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    IDARG_IN_UPDATEMODES2 updateArgs = {};
+    updateArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+    updateArgs.TargetModeCount = static_cast<UINT>(targetModes2.size());
+    updateArgs.pTargetModes = targetModes2.data();
+    return IddCxMonitorUpdateModes2(m_Monitor, &updateArgs);
+  }
+
+  std::vector<IDDCX_TARGET_MODE> targetModes;
+  try {
+    targetModes.reserve(modes.size());
+    for (const auto& m : modes) {
+      targetModes.push_back(CreateIddCxTargetMode(m.Width, m.Height, m.VSync));
+    }
+  } catch (...) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  IDARG_IN_UPDATEMODES updateArgs = {};
+  updateArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+  updateArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
+  updateArgs.pTargetModes = targetModes.data();
+  return IddCxMonitorUpdateModes(m_Monitor, &updateArgs);
+}
+
+void IndirectMonitorContext::StartHardwareCursorConsumer(
+    IDDCX_MONITOR monitorObject) {
+  StopHardwareCursorConsumer();
+
+  HANDLE cursorEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  HANDLE terminateEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (cursorEvent == nullptr || terminateEvent == nullptr) {
+    if (cursorEvent != nullptr) {
+      CloseHandle(cursorEvent);
+    }
+    if (terminateEvent != nullptr) {
+      CloseHandle(terminateEvent);
+    }
+    return;
+  }
+  m_hCursorEvent.Attach(cursorEvent);
+  m_hCursorTerminateEvent.Attach(terminateEvent);
+
+  // Negotiate high-DPI hardware cursor bounds (256x256 -> 128x128 -> 64x64)
+  // with full alpha & XOR cursor support; HDR brightness is queried via
+  // IddCxMonitorQueryHardwareCursor3 in the consumer thread.
+  constexpr UINT kCursorSizes[] = {256u, 128u, 64u};
+  NTSTATUS status = STATUS_UNSUCCESSFUL;
+  for (UINT dim : kCursorSizes) {
+    IDDCX_CURSOR_CAPS cursorInfo = {};
+    cursorInfo.Size = sizeof(cursorInfo);
+    cursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
+    cursorInfo.AlphaCursorSupport = TRUE;
+    cursorInfo.MaxX = dim;
+    cursorInfo.MaxY = dim;
+
+    IDARG_IN_SETUP_HWCURSOR hwCursor = {};
+    hwCursor.CursorInfo = cursorInfo;
+    hwCursor.hNewCursorDataAvailable = m_hCursorEvent.Get();
+
+    status = IddCxMonitorSetupHardwareCursor(monitorObject, &hwCursor);
+    if (NT_SUCCESS(status)) {
+      break;
+    }
+  }
+
+  if (!NT_SUCCESS(status)) {
+    m_hCursorEvent.Close();
+    m_hCursorTerminateEvent.Close();
+    return;
+  }
+
+  m_cursorStop.store(false, std::memory_order_release);
+  try {
+    m_cursorThread = std::thread(
+        &IndirectMonitorContext::RunHardwareCursorLoop, this, monitorObject);
+  } catch (...) {
+    m_cursorStop.store(true, std::memory_order_release);
+    m_hCursorEvent.Close();
+    m_hCursorTerminateEvent.Close();
+  }
+}
+
+void IndirectMonitorContext::StopHardwareCursorConsumer() {
+  m_cursorStop.store(true, std::memory_order_release);
+  if (m_hCursorTerminateEvent.IsValid()) {
+    SetEvent(m_hCursorTerminateEvent.Get());
+  }
+  if (m_cursorThread.joinable() &&
+      m_cursorThread.get_id() != std::this_thread::get_id()) {
+    m_cursorThread.join();
+  }
+  m_hCursorEvent.Close();
+  m_hCursorTerminateEvent.Close();
+}
+
+void IndirectMonitorContext::RunHardwareCursorLoop(
+    IDDCX_MONITOR monitorObject) {
+  constexpr size_t kInitialCursorBufferBytes = 256u * 256u * 4u;
+  constexpr size_t kMaxCursorBufferBytes = 512u * 512u * 4u;
+  std::vector<BYTE> shapeBuffer;
+  try {
+    shapeBuffer.resize(kInitialCursorBufferBytes, 0u);
+  } catch (...) {
+    return;
+  }
+
+  DWORD lastShapeId = 0u;
+  HANDLE waitHandles[2] = {
+      m_hCursorTerminateEvent.Get(),
+      m_hCursorEvent.Get(),
+  };
+
+  while (!m_cursorStop.load(std::memory_order_acquire)) {
+    const DWORD waitResult =
+        WaitForMultipleObjects(ARRAYSIZE(waitHandles), waitHandles, FALSE,
+                               INFINITE);
+    if (waitResult != WAIT_OBJECT_0 + 1u ||
+        m_cursorStop.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      IDARG_IN_QUERY_HWCURSOR inArgs = {};
+      inArgs.LastShapeId = lastShapeId;
+      inArgs.ShapeBufferSizeInBytes = static_cast<UINT>(shapeBuffer.size());
+      inArgs.pShapeBuffer = shapeBuffer.data();
+
+      HRESULT hr = E_FAIL;
+      HardwareCursorSnapshot snapshot{};
+      bool shapeUpdated = false;
+      UINT newShapeId = lastShapeId;
+
+      if (IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorQueryHardwareCursor3)) {
+        IDARG_OUT_QUERY_HWCURSOR3 outArgs = {};
+        outArgs.CursorShapeInfo.Size = sizeof(outArgs.CursorShapeInfo);
+        hr = IddCxMonitorQueryHardwareCursor3(monitorObject, &inArgs, &outArgs);
+        if (SUCCEEDED(hr)) {
+          snapshot.Visible = outArgs.IsCursorVisible != FALSE;
+          snapshot.PositionValid = outArgs.PositionValid != FALSE;
+          snapshot.X = outArgs.X;
+          snapshot.Y = outArgs.Y;
+          snapshot.PositionId = outArgs.PositionId;
+          snapshot.SdrWhiteLevel = outArgs.SdrWhiteLevel;
+          shapeUpdated = outArgs.IsCursorShapeUpdated != FALSE;
+          newShapeId = outArgs.CursorShapeInfo.ShapeId;
+          snapshot.ShapeId = newShapeId;
+          snapshot.Width = outArgs.CursorShapeInfo.Width;
+          snapshot.Height = outArgs.CursorShapeInfo.Height;
+        }
+      } else if (IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorQueryHardwareCursor2)) {
+        IDARG_OUT_QUERY_HWCURSOR2 outArgs = {};
+        outArgs.CursorShapeInfo.Size = sizeof(outArgs.CursorShapeInfo);
+        hr = IddCxMonitorQueryHardwareCursor2(monitorObject, &inArgs, &outArgs);
+        if (SUCCEEDED(hr)) {
+          snapshot.Visible = outArgs.IsCursorVisible != FALSE;
+          snapshot.PositionValid = outArgs.PositionValid != FALSE;
+          snapshot.X = outArgs.X;
+          snapshot.Y = outArgs.Y;
+          snapshot.PositionId = outArgs.PositionId;
+          shapeUpdated = outArgs.IsCursorShapeUpdated != FALSE;
+          newShapeId = outArgs.CursorShapeInfo.ShapeId;
+          snapshot.ShapeId = newShapeId;
+          snapshot.Width = outArgs.CursorShapeInfo.Width;
+          snapshot.Height = outArgs.CursorShapeInfo.Height;
+        }
+      } else {
+        IDARG_OUT_QUERY_HWCURSOR outArgs = {};
+        outArgs.CursorShapeInfo.Size = sizeof(outArgs.CursorShapeInfo);
+        hr = IddCxMonitorQueryHardwareCursor(monitorObject, &inArgs, &outArgs);
+        if (SUCCEEDED(hr)) {
+          snapshot.Visible = outArgs.IsCursorVisible != FALSE;
+          snapshot.PositionValid = snapshot.Visible;
+          snapshot.X = outArgs.X;
+          snapshot.Y = outArgs.Y;
+          shapeUpdated = outArgs.IsCursorShapeUpdated != FALSE;
+          newShapeId = outArgs.CursorShapeInfo.ShapeId;
+          snapshot.ShapeId = newShapeId;
+          snapshot.Width = outArgs.CursorShapeInfo.Width;
+          snapshot.Height = outArgs.CursorShapeInfo.Height;
+        }
+      }
+
+      if (SUCCEEDED(hr)) {
+        if (shapeUpdated && newShapeId != 0u) {
+          lastShapeId = newShapeId;
+        }
+        std::lock_guard<std::mutex> lock(m_cursorStateMutex);
+        m_cursorState = snapshot;
+        break;
+      }
+
+      const bool bufferTooSmall =
+          (hr == static_cast<HRESULT>(STATUS_BUFFER_TOO_SMALL)) ||
+          (hr == HRESULT_FROM_NT(STATUS_BUFFER_TOO_SMALL)) ||
+          (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+      if (bufferTooSmall && shapeBuffer.size() < kMaxCursorBufferBytes) {
+        try {
+          shapeBuffer.resize(
+              (std::min)(shapeBuffer.size() * 2u, kMaxCursorBufferBytes), 0u);
+          continue;
+        } catch (...) {
+          return;
+        }
+      }
+
+      if (hr == static_cast<HRESULT>(STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY) ||
+          hr == HRESULT_FROM_NT(STATUS_GRAPHICS_PATH_NOT_IN_TOPOLOGY)) {
+        return;
+      }
+      break;
+    }
+  }
+}
+
 void IndirectMonitorContext::AssignSwapChain(IDDCX_MONITOR monitorObject,
                                              IDDCX_SWAPCHAIN swapChain,
                                              const LUID& renderAdapter,
                                              HANDLE newFrameEvent) {
+  StopHardwareCursorConsumer();
   m_ProcessingThread.reset();
-  m_hCursorEvent.Close();
 
   auto device = std::make_shared<Direct3DDevice>(renderAdapter);
   if (FAILED(device->Init())) {
@@ -927,32 +1212,12 @@ void IndirectMonitorContext::AssignSwapChain(IDDCX_MONITOR monitorObject,
   m_ProcessingThread =
       std::make_unique<SwapChainProcessor>(swapChain, device, newFrameEvent);
 
-  HANDLE cursorEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (cursorEvent == nullptr) {
-    return;
-  }
-  m_hCursorEvent.Attach(cursorEvent);
-
-  IDDCX_CURSOR_CAPS cursorInfo = {};
-  cursorInfo.Size = sizeof(cursorInfo);
-  cursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
-  cursorInfo.AlphaCursorSupport = TRUE;
-  cursorInfo.MaxX = 64u;
-  cursorInfo.MaxY = 64u;
-
-  IDARG_IN_SETUP_HWCURSOR hwCursor = {};
-  hwCursor.CursorInfo = cursorInfo;
-  hwCursor.hNewCursorDataAvailable = m_hCursorEvent.Get();
-
-  const NTSTATUS status = IddCxMonitorSetupHardwareCursor(monitorObject, &hwCursor);
-  if (!NT_SUCCESS(status)) {
-    m_hCursorEvent.Close();
-  }
+  StartHardwareCursorConsumer(monitorObject);
 }
 
 void IndirectMonitorContext::UnassignSwapChain() {
+  StopHardwareCursorConsumer();
   m_ProcessingThread.reset();
-  m_hCursorEvent.Close();
 }
 
 #pragma endregion
@@ -1106,7 +1371,9 @@ NTSTATUS IndirectDeviceContext::CreateMonitor(
 
   WDF_OBJECT_ATTRIBUTES attr;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, IndirectMonitorContextWrapper);
-  attr.EvtCleanupCallback = [](WDFOBJECT object) {
+  // Defer context deletion to EvtDestroyCallback so in-flight IOCTLs holding a
+  // WdfObjectReference on the monitor object can never race with deletion.
+  attr.EvtDestroyCallback = [](WDFOBJECT object) {
     auto* pWrapper = WdfObjectGet_IndirectMonitorContextWrapper(object);
     if (pWrapper != nullptr) {
       pWrapper->Cleanup();
@@ -1504,7 +1771,27 @@ _Use_decl_annotations_
 NTSTATUS CrossDeckVdaAdapterCommitModes(IDDCX_ADAPTER AdapterObject,
                                         const IDARG_IN_COMMITMODES* pInArgs) {
   UNREFERENCED_PARAMETER(AdapterObject);
-  UNREFERENCED_PARAMETER(pInArgs);
+  if (pInArgs != nullptr && pInArgs->pPaths != nullptr) {
+    for (UINT i = 0; i < pInArgs->PathCount; ++i) {
+      const IDDCX_PATH& path = pInArgs->pPaths[i];
+      if (path.MonitorObject == nullptr) {
+        continue;
+      }
+      auto* pWrapper =
+          WdfObjectGet_IndirectMonitorContextWrapper(path.MonitorObject);
+      if (pWrapper == nullptr || pWrapper->pContext == nullptr) {
+        continue;
+      }
+      CrossDeckVda::CommittedMonitorMode committed{};
+      committed.Active = (path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0u;
+      committed.Width = path.TargetVideoSignalInfo.activeSize.cx;
+      committed.Height = path.TargetVideoSignalInfo.activeSize.cy;
+      committed.VSyncNumerator = path.TargetVideoSignalInfo.vSyncFreq.Numerator;
+      committed.VSyncDenominator =
+          path.TargetVideoSignalInfo.vSyncFreq.Denominator;
+      pWrapper->pContext->RecordCommittedMode(committed);
+    }
+  }
   return STATUS_SUCCESS;
 }
 
@@ -1512,7 +1799,31 @@ _Use_decl_annotations_
 NTSTATUS CrossDeckVdaAdapterCommitModes2(IDDCX_ADAPTER AdapterObject,
                                          const IDARG_IN_COMMITMODES2* pInArgs) {
   UNREFERENCED_PARAMETER(AdapterObject);
-  UNREFERENCED_PARAMETER(pInArgs);
+  if (pInArgs != nullptr && pInArgs->pPaths != nullptr) {
+    for (UINT i = 0; i < pInArgs->PathCount; ++i) {
+      const IDDCX_PATH2& path = pInArgs->pPaths[i];
+      if (path.MonitorObject == nullptr) {
+        continue;
+      }
+      auto* pWrapper =
+          WdfObjectGet_IndirectMonitorContextWrapper(path.MonitorObject);
+      if (pWrapper == nullptr || pWrapper->pContext == nullptr) {
+        continue;
+      }
+      CrossDeckVda::CommittedMonitorMode committed{};
+      committed.Active = (path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0u;
+      committed.Width = path.TargetVideoSignalInfo.activeSize.cx;
+      committed.Height = path.TargetVideoSignalInfo.activeSize.cy;
+      committed.VSyncNumerator = path.TargetVideoSignalInfo.vSyncFreq.Numerator;
+      committed.VSyncDenominator =
+          path.TargetVideoSignalInfo.vSyncFreq.Denominator;
+      committed.WireColorSpace =
+          static_cast<UINT>(path.WireFormatInfo.ColorSpace);
+      committed.WireBitsPerComponent =
+          static_cast<UINT>(path.WireFormatInfo.BitsPerComponent.Rgb);
+      pWrapper->pContext->RecordCommittedMode(committed);
+    }
+  }
   return STATUS_SUCCESS;
 }
 
@@ -1634,11 +1945,14 @@ NTSTATUS CrossDeckVdaMonitorQueryModes(IDDCX_MONITOR MonitorObject,
                                        const IDARG_IN_QUERYTARGETMODES* pInArgs,
                                        IDARG_OUT_QUERYTARGETMODES* pOutArgs) {
   auto* pWrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
-  const CrossDeckVda::VirtualMonitorMode* pPreferred =
-      (pWrapper != nullptr && pWrapper->pContext != nullptr &&
-       pWrapper->pContext->preferredMode.Width > 0u)
-          ? &pWrapper->pContext->preferredMode
-          : nullptr;
+  CrossDeckVda::VirtualMonitorMode preferredCopy{};
+  const CrossDeckVda::VirtualMonitorMode* pPreferred = nullptr;
+  if (pWrapper != nullptr && pWrapper->pContext != nullptr) {
+    preferredCopy = pWrapper->pContext->GetPreferredMode();
+    if (preferredCopy.Width > 0u) {
+      pPreferred = &preferredCopy;
+    }
+  }
 
   std::vector<CrossDeckVda::VirtualMonitorMode> modes;
   UINT preferredIdx = 0u;
@@ -1668,11 +1982,14 @@ NTSTATUS CrossDeckVdaMonitorQueryModes2(
     const IDARG_IN_QUERYTARGETMODES2* pInArgs,
     IDARG_OUT_QUERYTARGETMODES* pOutArgs) {
   auto* pWrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
-  const CrossDeckVda::VirtualMonitorMode* pPreferred =
-      (pWrapper != nullptr && pWrapper->pContext != nullptr &&
-       pWrapper->pContext->preferredMode.Width > 0u)
-          ? &pWrapper->pContext->preferredMode
-          : nullptr;
+  CrossDeckVda::VirtualMonitorMode preferredCopy{};
+  const CrossDeckVda::VirtualMonitorMode* pPreferred = nullptr;
+  if (pWrapper != nullptr && pWrapper->pContext != nullptr) {
+    preferredCopy = pWrapper->pContext->GetPreferredMode();
+    if (preferredCopy.Width > 0u) {
+      pPreferred = &preferredCopy;
+    }
+  }
 
   std::vector<CrossDeckVda::VirtualMonitorMode> modes;
   UINT preferredIdx = 0u;
@@ -1921,7 +2238,8 @@ VOID CrossDeckVdaIoDeviceControl(WDFDEVICE Device,
       }
 
       uint8_t* edidData = CrossDeckVda::GenerateEdid(
-          params->MonitorGuid.Data1, params->SerialNumber, params->DeviceName);
+          params->MonitorGuid.Data1, params->SerialNumber, params->DeviceName,
+          params->Width, params->Height, refreshMHz);
       const CrossDeckVda::VirtualMonitorMode preferredMode{
           params->Width, params->Height, refreshMHz};
 
@@ -2103,6 +2421,102 @@ VOID CrossDeckVdaIoDeviceControl(WDFDEVICE Device,
       }
 
       status = STATUS_SUCCESS;
+      break;
+    }
+
+    case IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES: {
+      if (InputBufferLength <
+          sizeof(CrossDeckVda::VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS)) {
+        status = STATUS_BUFFER_TOO_SMALL;
+        break;
+      }
+
+      CrossDeckVda::PVIRTUAL_DISPLAY_UPDATE_MODES_PARAMS params = nullptr;
+      status = WdfRequestRetrieveInputBuffer(
+          Request, sizeof(CrossDeckVda::VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS),
+          reinterpret_cast<PVOID*>(&params), nullptr);
+      if (!NT_SUCCESS(status)) {
+        break;
+      }
+
+      if (params->Flags != 0u) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+
+      uint32_t refreshMHz = 0;
+      if (!CrossDeckVda::ValidateVirtualDisplayParams(
+              params->Width, params->Height, params->RefreshRate, refreshMHz)) {
+        status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+
+      WDFFILEOBJECT requesterFileObject = WdfRequestGetFileObject(Request);
+      IDDCX_MONITOR targetMonitor = nullptr;
+      CrossDeckVda::IndirectMonitorContext* targetCtx = nullptr;
+      bool found = false;
+      bool needsPrivilegeCheck = false;
+
+      {
+        std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
+        for (auto* ctx : CrossDeckVda::g_monitorCtxList) {
+          if (ctx != nullptr &&
+              CrossDeckVda::AreGuidsEqual(ctx->monitorGuid,
+                                          params->MonitorGuid)) {
+            found = true;
+            if (requesterFileObject != nullptr &&
+                ctx->ownerFileObject == requesterFileObject) {
+              targetMonitor = ctx->GetMonitor();
+              targetCtx = ctx;
+              if (targetMonitor != nullptr) {
+                WdfObjectReference(reinterpret_cast<WDFOBJECT>(targetMonitor));
+              }
+            } else {
+              needsPrivilegeCheck = true;
+            }
+            break;
+          }
+        }
+      }
+
+      if (!found) {
+        status = STATUS_NOT_FOUND;
+        break;
+      }
+
+      if (needsPrivilegeCheck) {
+        if (!IsRequestFromSystemOrAdmin(Request)) {
+          status = STATUS_ACCESS_DENIED;
+          break;
+        }
+        std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
+        for (auto* ctx : CrossDeckVda::g_monitorCtxList) {
+          if (ctx != nullptr &&
+              CrossDeckVda::AreGuidsEqual(ctx->monitorGuid,
+                                          params->MonitorGuid)) {
+            targetMonitor = ctx->GetMonitor();
+            targetCtx = ctx;
+            if (targetMonitor != nullptr) {
+              WdfObjectReference(reinterpret_cast<WDFOBJECT>(targetMonitor));
+            }
+            break;
+          }
+        }
+      }
+
+      if (targetMonitor == nullptr || targetCtx == nullptr) {
+        if (targetMonitor != nullptr) {
+          WdfObjectDereference(reinterpret_cast<WDFOBJECT>(targetMonitor));
+        }
+        status = STATUS_NOT_FOUND;
+        break;
+      }
+
+      const CrossDeckVda::VirtualMonitorMode updatedMode{
+          params->Width, params->Height, refreshMHz};
+      status = targetCtx->UpdateDynamicTargetModes(updatedMode);
+      WdfObjectDereference(reinterpret_cast<WDFOBJECT>(targetMonitor));
+      bytesReturned = 0;
       break;
     }
 

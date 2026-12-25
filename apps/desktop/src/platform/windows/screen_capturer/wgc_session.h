@@ -5,7 +5,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <vector>
 
+#include "capture_dirty_rect.h"
 #include "minirtc.h"
 
 namespace crossdesk {
@@ -48,6 +50,19 @@ class WgcSession {
   virtual void RegisterObserver(wgc_session_observer* observer) = 0;
   virtual void SetNativeOutput(bool enabled) = 0;
   virtual void SetSoftwareDevice(bool enabled) { (void)enabled; }
+  virtual void SetTrueColor444Enabled(bool enabled) { (void)enabled; }
+  virtual bool SupportsTrueColor444() const { return false; }
+  virtual void SetHdrPassthroughEnabled(bool enabled) { (void)enabled; }
+  virtual bool IsCurrentDisplayHdr() const { return false; }
+  virtual bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const {
+    (void)out_metadata;
+    return false;
+  }
+  virtual bool ConsumeLatestDirtyRects(std::vector<CaptureDirtyRect>& out) {
+    out.clear();
+    return false;
+  }
 
   virtual int Start(bool show_cursor) = 0;
   virtual int Stop() = 0;

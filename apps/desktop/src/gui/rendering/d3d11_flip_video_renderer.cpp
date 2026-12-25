@@ -428,6 +428,11 @@ PresentSyncParams ComputePresentParams(bool low_latency_mode,
   return {1u, 0u};
 }
 
+bool CanUsePresent1DirtyRects(bool is_flip_discard, bool presented_once,
+                              bool allow_tearing_flag) noexcept {
+  return !is_flip_discard && presented_once && !allow_tearing_flag;
+}
+
 DCompProbeDecision EvaluateWindowedBackendProbe(
     const DCompProbeInput& input) noexcept {
   if (!input.os_supports_flip || !input.windowed_enabled) {
@@ -1332,6 +1337,67 @@ bool QueryMonitorHdrCached(HWND hwnd, bool force_refresh = false) {
     cached_at = now;
   }
   return hdr;
+}
+
+bool ProbeOutputMpoOverlaySupport(IDXGISwapChain1* swap_chain, HWND hwnd,
+                                  bool is_composition_swapchain,
+                                  bool present1_active,
+                                  MpoOverlayDiagnostics* out_diag) {
+  if (!out_diag) return false;
+  *out_diag = {};
+  out_diag->is_composition_swapchain = is_composition_swapchain;
+  out_diag->present1_active = present1_active;
+
+  ComPtr<IDXGIOutput> output;
+  if (swap_chain) {
+    swap_chain->GetContainingOutput(output.GetAddressOf());
+  }
+  if (!output) {
+    const HMONITOR monitor =
+        (hwnd && IsWindow(hwnd))
+            ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (monitor) {
+      ComPtr<IDXGIFactory1> factory;
+      if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT a = 0; !output && SUCCEEDED(factory->EnumAdapters1(
+                                        a, adapter.ReleaseAndGetAddressOf()));
+             ++a) {
+          ComPtr<IDXGIOutput> candidate;
+          for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(
+                               o, candidate.ReleaseAndGetAddressOf()));
+               ++o) {
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(candidate->GetDesc(&desc)) &&
+                desc.AttachedToDesktop && desc.Monitor == monitor) {
+              output = candidate;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!output) return false;
+
+  DXGI_OUTPUT_DESC desc{};
+  if (SUCCEEDED(output->GetDesc(&desc))) {
+    const LONG w = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+    const LONG h = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+    if (w > 0 && h > 0) {
+      out_diag->output_width = static_cast<uint32_t>(w);
+      out_diag->output_height = static_cast<uint32_t>(h);
+    }
+  }
+
+  ComPtr<IDXGIOutput2> output2;
+  if (SUCCEEDED(output.As(&output2))) {
+    out_diag->probed = true;
+    out_diag->supports_overlays = (output2->SupportsOverlays() != FALSE);
+    return true;
+  }
+  return false;
 }
 
 VideoRenderer::VideoColorSpace ResolveD3D11ColorSpace(
@@ -3612,6 +3678,8 @@ struct D3D11FlipVideoRenderer::Impl {
   bool tearing_supported = false;
   bool swapchain_allows_tearing = false;
   bool presented_once_on_swapchain = false;
+  bool present1_fallback_to_present = false;
+  MpoOverlayDiagnostics mpo_diagnostics{};
   bool nv12_direct_srv_failed = false;
   bool logged_nv12_srv_path = false;
   bool logged_p010_srv_path = false;
@@ -4330,6 +4398,11 @@ struct D3D11FlipVideoRenderer::Impl {
     applied_min_mastering = 0;
     swapchain_allows_tearing = false;
     presented_once_on_swapchain = false;
+    present1_fallback_to_present = false;
+    {
+      std::lock_guard lock(mutex);
+      mpo_diagnostics = {};
+    }
   }
 
   void ReleaseDeviceResourcesOnRenderThread() {
@@ -4754,6 +4827,7 @@ struct D3D11FlipVideoRenderer::Impl {
       tearing_supported = false;
       swapchain_allows_tearing = false;
       presented_once_on_swapchain = false;
+      present1_fallback_to_present = false;
 
       if (chosen.has_waitable) {
         ComPtr<IDXGISwapChain2> swap_chain2;
@@ -4770,9 +4844,15 @@ struct D3D11FlipVideoRenderer::Impl {
         return false;
       }
 
+      MpoOverlayDiagnostics probed_mpo{};
+      ProbeOutputMpoOverlaySupport(
+          swap_chain.Get(), host, /*is_composition_swapchain=*/true,
+          /*present1_active=*/!present1_fallback_to_present, &probed_mpo);
+
       dcomp_surface.SetSwapChainContent(swap_chain.Get());
       {
         std::lock_guard lock(mutex);
+        mpo_diagnostics = probed_mpo;
         dcomp_visible = false;
         if (visible_mode == PresentationMode::WindowedFlip) {
           visible_mode = PresentationMode::Disabled;
@@ -4784,12 +4864,16 @@ struct D3D11FlipVideoRenderer::Impl {
         logged_dcomp_swapchain_config = true;
         LOG_INFO(
             "D3D11 DirectComposition SwapChain ready: {}x{}, format={}, "
-            "buffers={}, waitable={}",
+            "buffers={}, waitable={}, present1={}, mpo_probed={}, "
+            "mpo_overlays={}, output={}x{}",
             width, height,
             desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2
                 ? "R10G10B10A2_HDR10"
                 : "BGRA8_SDR",
-            chosen.buffer_count, frame_latency_waitable != nullptr);
+            chosen.buffer_count, frame_latency_waitable != nullptr,
+            probed_mpo.present1_active, probed_mpo.probed,
+            probed_mpo.supports_overlays, probed_mpo.output_width,
+            probed_mpo.output_height);
       }
       return true;
     }
@@ -4882,6 +4966,7 @@ struct D3D11FlipVideoRenderer::Impl {
     swap_chain_color_mode = desired_color_mode;
     swapchain_allows_tearing = chosen.has_tearing;
     presented_once_on_swapchain = false;
+    present1_fallback_to_present = false;
 
     if (chosen.has_waitable) {
       ComPtr<IDXGISwapChain2> swap_chain2;
@@ -4896,17 +4981,29 @@ struct D3D11FlipVideoRenderer::Impl {
       return false;
     }
 
+    MpoOverlayDiagnostics probed_mpo{};
+    ProbeOutputMpoOverlaySupport(
+        swap_chain.Get(), child, /*is_composition_swapchain=*/false,
+        /*present1_active=*/!present1_fallback_to_present, &probed_mpo);
+    {
+      std::lock_guard lock(mutex);
+      mpo_diagnostics = probed_mpo;
+    }
+
     if (!logged_swapchain_config ||
         desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2) {
       logged_swapchain_config = true;
       LOG_INFO("D3D11 Flip SwapChain ready: {}x{}, format={}, buffers={}, "
-               "waitable={}, allow_tearing={}",
+               "waitable={}, allow_tearing={}, present1={}, mpo_probed={}, "
+               "mpo_overlays={}, output={}x{}",
                width, height,
                desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2
                    ? "R10G10B10A2_HDR10"
                    : "BGRA8_SDR",
                chosen.buffer_count, frame_latency_waitable != nullptr,
-               swapchain_allows_tearing);
+               swapchain_allows_tearing, probed_mpo.present1_active,
+               probed_mpo.probed, probed_mpo.supports_overlays,
+               probed_mpo.output_width, probed_mpo.output_height);
     }
     return true;
   }
@@ -5762,9 +5859,38 @@ struct D3D11FlipVideoRenderer::Impl {
         low_latency, tearing_supported, swapchain_allows_tearing,
         /*warmup_hidden_present=*/!surface_is_visible,
         /*is_composition_swapchain=*/swap_chain_is_composition);
+    const bool allow_tearing_flag =
+        (present_params.flags & DXGI_PRESENT_ALLOW_TEARING) != 0u;
+    const bool use_dirty_rects = d3d11_flip::CanUsePresent1DirtyRects(
+        /*is_flip_discard=*/true, presented_once_on_swapchain,
+        allow_tearing_flag);
+    DXGI_PRESENT_PARAMETERS dxgi_present_params{};
+    // FLIP_DISCARD requires DirtyRectsCount == 0 and pDirtyRects == nullptr;
+    // keep the Present1 parameters struct wired for future FLIP_SEQUENTIAL use
+    // while maintaining strict DXGI spec compliance.
+    (void)use_dirty_rects;
     const auto commit_now = VideoLatencyFrame::Clock::now();
-    const HRESULT hr =
-        swap_chain->Present(present_params.sync_interval, present_params.flags);
+    HRESULT hr = S_OK;
+    if (!present1_fallback_to_present) {
+      hr = swap_chain->Present1(present_params.sync_interval,
+                                present_params.flags, &dxgi_present_params);
+      if (hr == DXGI_ERROR_INVALID_CALL || hr == E_NOTIMPL) {
+        LOG_WARN(
+            "D3D11 Flip Present1 returned 0x{:08x}; falling back to "
+            "IDXGISwapChain::Present",
+            static_cast<uint32_t>(hr));
+        present1_fallback_to_present = true;
+        {
+          std::lock_guard lock(mutex);
+          mpo_diagnostics.present1_active = false;
+        }
+        hr = swap_chain->Present(present_params.sync_interval,
+                                 present_params.flags);
+      }
+    } else {
+      hr = swap_chain->Present(present_params.sync_interval,
+                               present_params.flags);
+    }
 
     if (IsDeviceLostHresult(hr)) {
       const HRESULT reason =
@@ -6325,6 +6451,11 @@ bool D3D11FlipVideoRenderer::IsHdrOutputActive() const {
 
 bool D3D11FlipVideoRenderer::IsReceivingHdrContent() const {
   return impl_->receiving_hdr_atomic.load(std::memory_order_acquire);
+}
+
+MpoOverlayDiagnostics D3D11FlipVideoRenderer::QueryMpoDiagnostics() const {
+  std::lock_guard lock(impl_->mutex);
+  return impl_->mpo_diagnostics;
 }
 
 void D3D11FlipVideoRenderer::UpdateDirectScanoutStatsOverlay(

@@ -75,7 +75,9 @@ inline constexpr uint32_t kCrossDeckVdaMaxWidth = 7680u;
 inline constexpr uint32_t kCrossDeckVdaMinHeight = 240u;
 inline constexpr uint32_t kCrossDeckVdaMaxHeight = 4320u;
 inline constexpr uint32_t kCrossDeckVdaMinRefreshHz = 24u;
-inline constexpr uint32_t kCrossDeckVdaMaxRefreshHz = 240u;
+inline constexpr uint32_t kCrossDeckVdaMaxRefreshHz = 360u;
+inline constexpr uint32_t kCrossDeckVdaMinRefreshMHz = 24000u;
+inline constexpr uint32_t kCrossDeckVdaMaxRefreshMHz = 360000u;
 
 #if defined(_WIN32) && !defined(CROSSDESK_VDA_POLICY_ONLY)
 using VdaGuid = ::GUID;
@@ -138,6 +140,8 @@ inline constexpr uint32_t kIoctlSetRenderAdapter =
     MakeVdaCtlCode(kFileDeviceUnknown, 0x802u, kMethodBuffered, kFileAnyAccess);
 inline constexpr uint32_t kIoctlGetWatchdog =
     MakeVdaCtlCode(kFileDeviceUnknown, 0x803u, kMethodBuffered, kFileAnyAccess);
+inline constexpr uint32_t kIoctlUpdateVirtualDisplayModes =
+    MakeVdaCtlCode(kFileDeviceUnknown, 0x804u, kMethodBuffered, kFileAnyAccess);
 inline constexpr uint32_t kIoctlDriverPing =
     MakeVdaCtlCode(kFileDeviceUnknown, 0x888u, kMethodBuffered, kFileAnyAccess);
 inline constexpr uint32_t kIoctlGetProtocolVersion =
@@ -151,6 +155,8 @@ static_assert(kIoctlSetRenderAdapter == 0x00222008u,
               "IOCTL SET_RENDER_ADAPTER control code mismatch");
 static_assert(kIoctlGetWatchdog == 0x0022200Cu,
               "IOCTL GET_WATCHDOG control code mismatch");
+static_assert(kIoctlUpdateVirtualDisplayModes == 0x00222010u,
+              "IOCTL UPDATE_VIRTUAL_DISPLAY_MODES control code mismatch");
 static_assert(kIoctlDriverPing == 0x00222220u,
               "IOCTL PING control code mismatch");
 static_assert(kIoctlGetProtocolVersion == 0x002223FCu,
@@ -173,6 +179,10 @@ static_assert(kIoctlGetWatchdog ==
                   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED,
                            FILE_ANY_ACCESS),
               "CTL_CODE mismatch for GET_WATCHDOG");
+static_assert(kIoctlUpdateVirtualDisplayModes ==
+                  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED,
+                           FILE_ANY_ACCESS),
+              "CTL_CODE mismatch for UPDATE_VIRTUAL_DISPLAY_MODES");
 static_assert(kIoctlDriverPing ==
                   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x888, METHOD_BUFFERED,
                            FILE_ANY_ACCESS),
@@ -225,6 +235,14 @@ struct VdaGetProtocolVersionOut {
   VdaProtocolVersion Version{};
 };
 
+struct VdaUpdateModesParams {
+  VdaGuid MonitorGuid{};
+  uint32_t Width = 0;
+  uint32_t Height = 0;
+  uint32_t RefreshRate = 0;
+  uint32_t Flags = 0;
+};
+
 static_assert(sizeof(VdaProtocolVersion) == 4,
               "VdaProtocolVersion must be 4 bytes");
 static_assert(sizeof(VdaAddParams) == 56, "VdaAddParams must be 56 bytes");
@@ -251,6 +269,18 @@ static_assert(sizeof(VdaGetWatchdogOut) == 8,
               "VdaGetWatchdogOut must be 8 bytes");
 static_assert(sizeof(VdaGetProtocolVersionOut) == 4,
               "VdaGetProtocolVersionOut must be 4 bytes");
+static_assert(sizeof(VdaUpdateModesParams) == 32,
+              "VdaUpdateModesParams must be 32 bytes");
+static_assert(offsetof(VdaUpdateModesParams, MonitorGuid) == 0,
+              "VdaUpdateModesParams::MonitorGuid offset mismatch");
+static_assert(offsetof(VdaUpdateModesParams, Width) == 16,
+              "VdaUpdateModesParams::Width offset mismatch");
+static_assert(offsetof(VdaUpdateModesParams, Height) == 20,
+              "VdaUpdateModesParams::Height offset mismatch");
+static_assert(offsetof(VdaUpdateModesParams, RefreshRate) == 24,
+              "VdaUpdateModesParams::RefreshRate offset mismatch");
+static_assert(offsetof(VdaUpdateModesParams, Flags) == 28,
+              "VdaUpdateModesParams::Flags offset mismatch");
 
 inline bool IsProtocolVersionCompatible(const VdaProtocolVersion& reported) {
   return reported.Major == kCrossDeckVdaProtocolVersion.Major &&
@@ -326,7 +356,8 @@ inline uint32_t ClampVdaHeight(int height) {
 
 inline uint32_t ClampVdaRefreshHz(int refresh_hz) {
   if (refresh_hz <= 0) return 60u;
-  if (refresh_hz >= 24000 && refresh_hz <= 240000) {
+  if (refresh_hz >= static_cast<int>(kCrossDeckVdaMinRefreshMHz) &&
+      refresh_hz <= static_cast<int>(kCrossDeckVdaMaxRefreshMHz)) {
     return static_cast<uint32_t>(refresh_hz);
   }
   return static_cast<uint32_t>(
@@ -356,6 +387,18 @@ inline VdaAddParams BuildVdaAddParams(VdaMonitorRole role, int width,
   params.MonitorGuid = GetDeterministicMonitorGuid(role, slot);
   CopyBoundedAscii(params.DeviceName, GetRoleDeviceName(role));
   CopyBoundedAscii(params.SerialNumber, GetRoleSerialPrefix(role));
+  return params;
+}
+
+inline VdaUpdateModesParams BuildVdaUpdateModesParams(const VdaGuid& guid,
+                                                      int width, int height,
+                                                      int refresh_hz) {
+  VdaUpdateModesParams params{};
+  params.MonitorGuid = guid;
+  params.Width = ClampVdaWidth(width);
+  params.Height = ClampVdaHeight(height);
+  params.RefreshRate = ClampVdaRefreshHz(refresh_hz);
+  params.Flags = 0u;
   return params;
 }
 

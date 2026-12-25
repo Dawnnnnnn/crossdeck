@@ -212,7 +212,23 @@ struct PresentSyncParams {
   uint32_t flags = 0;
 };
 
+struct MpoOverlayDiagnostics {
+  bool probed = false;
+  bool supports_overlays = false;
+  bool is_composition_swapchain = false;
+  bool present1_active = false;
+  uint32_t output_width = 0;
+  uint32_t output_height = 0;
+};
+
 constexpr uint32_t kDxgiPresentAllowTearingFlag = 0x00000200u;
+
+// Evaluates whether non-empty DXGI_PRESENT_PARAMETERS dirty rectangles are
+// legal for IDXGISwapChain1::Present1 (DXGI forbids partial dirty rects on
+// FLIP_DISCARD, on the first present after creation/resize, or with
+// DXGI_PRESENT_ALLOW_TEARING).
+bool CanUsePresent1DirtyRects(bool is_flip_discard, bool presented_once,
+                              bool allow_tearing_flag) noexcept;
 
 struct StatsCardMetrics {
   float pad_x = 12.0f;
@@ -526,6 +542,7 @@ class D3D11FlipVideoRenderer {
   bool IsLocalDisplayHdrCapable() const;
   bool IsHdrOutputActive() const;
   bool IsReceivingHdrContent() const;
+  d3d11_flip::MpoOverlayDiagnostics QueryMpoDiagnostics() const;
 
   void UpdateDirectScanoutStatsOverlay(
       const VideoRenderer::DirectScanoutStatsOverlay& overlay);

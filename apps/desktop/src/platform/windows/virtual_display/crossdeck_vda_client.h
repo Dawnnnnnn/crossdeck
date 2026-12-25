@@ -212,6 +212,27 @@ inline bool SetCrossDeckVdaRenderAdapter(HANDLE device, const LUID& luid,
   return true;
 }
 
+inline bool UpdateCrossDeckVdaMonitorModes(HANDLE device, const VdaGuid& guid,
+                                           int width, int height,
+                                           int refresh_hz,
+                                           DWORD* error_out = nullptr) {
+  if (error_out != nullptr) *error_out = ERROR_SUCCESS;
+  if (device == INVALID_HANDLE_VALUE || device == nullptr) {
+    if (error_out != nullptr) *error_out = ERROR_INVALID_HANDLE;
+    return false;
+  }
+  VdaUpdateModesParams params =
+      BuildVdaUpdateModesParams(guid, width, height, refresh_hz);
+  DWORD bytes_returned = 0;
+  if (!DeviceIoControl(device, kIoctlUpdateVirtualDisplayModes, &params,
+                       static_cast<DWORD>(sizeof(params)), nullptr, 0,
+                       &bytes_returned, nullptr)) {
+    if (error_out != nullptr) *error_out = GetLastError();
+    return false;
+  }
+  return true;
+}
+
 // Enumerates DXGI adapters via dynamically loaded dxgi.dll, filters out WARP /
 // Microsoft Basic Render Driver (VendorId == 0x1414 or DXGI_ADAPTER_FLAG_SOFTWARE),
 // and selects the hardware GPU with the largest dedicated VRAM so CrossDeckVda
@@ -370,6 +391,31 @@ class CrossDeckVdaMonitorLease {
     LOG_INFO("CrossDeckVda: acquired monitor role={} {}x{}@{} target_id={}",
              static_cast<int>(role), params.Width, params.Height,
              params.RefreshRate, out.TargetId);
+    return true;
+  }
+
+  // Zero-unplug in-place mode table update via IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES
+  // (backed by IddCxMonitorUpdateModes2 on IddCx 1.10+). Falls back cleanly when
+  // talking to an older driver lacking this IOCTL.
+  bool UpdateModes(int width, int height, int refresh_hz,
+                   std::string* error = nullptr) {
+    std::lock_guard<std::mutex> lock(ioctl_mutex_);
+    if (!active_.load(std::memory_order_acquire) ||
+        device_ == INVALID_HANDLE_VALUE) {
+      client_detail::SetError(error, "vda_lease_inactive");
+      return false;
+    }
+    DWORD ioctl_err = ERROR_SUCCESS;
+    if (!UpdateCrossDeckVdaMonitorModes(device_, monitor_guid_, width, height,
+                                        refresh_hz, &ioctl_err)) {
+      client_detail::SetError(
+          error, "vda_update_modes_failed:" + std::to_string(ioctl_err));
+      return false;
+    }
+    LOG_INFO(
+        "CrossDeckVda: updated modes in-place role={} {}x{}@{} target_id={}",
+        static_cast<int>(role_), ClampVdaWidth(width), ClampVdaHeight(height),
+        ClampVdaRefreshHz(refresh_hz), target_id_);
     return true;
   }
 

@@ -2648,12 +2648,25 @@ bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
 
   if (is_vda) {
     // Hot-switch in place without replug whenever the driver mode table already
-    // exposes the requested size (all standard + initial preferred modes at
-    // 60/120/144/240Hz). Only recreate the monitor lease when switching to a
-    // brand-new custom resolution absent from the active EDID mode list.
-    const bool already_supported =
+    // exposes the requested size (standard + initial preferred modes at
+    // 30/60/90/120/144/240/360Hz). When switching to a new custom resolution,
+    // first invoke IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES (IddCxMonitorUpdateModes2)
+    // for zero-unplug seamless resize; only recreate the lease if talking to an
+    // older driver that does not implement dynamic mode updates.
+    bool already_supported =
         !handle->device_name.empty() &&
         UsbmmiddDeviceSupportsMode(handle->device_name, norm_w, norm_h);
+    if (!already_supported) {
+      std::string update_err;
+      if (!handle->device_name.empty() &&
+          handle->vda_lease->UpdateModes(norm_w, norm_h, norm_hz,
+                                         &update_err)) {
+        already_supported = WaitUntil(800, [&] {
+          return UsbmmiddDeviceSupportsMode(handle->device_name, norm_w,
+                                            norm_h);
+        });
+      }
+    }
     if (!already_supported) {
       std::string vda_err;
       if (handle->vda_lease->Acquire(vda::VdaMonitorRole::kExtended, norm_w,

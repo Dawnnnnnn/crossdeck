@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "screen_capturer.h"
+#include "capture_dirty_rect.h"
 #include "capture_dib.h"
 #include "capture_backend_policy.h"
 #include "privacy_controller.h"
@@ -64,6 +65,10 @@ class ScreenCapturerWin : public ScreenCapturer {
   bool IsCurrentDisplayHdr() const override;
   bool GetCurrentDisplayHdrMetadata(
       MiniRtcHdrMetadata* out_metadata) const override;
+  // Thread-safe snapshot of the latest normalized capture dirty rectangles
+  // from DXGI GetFrameDirtyRects or Win11 24H2 WGC DirtyRegions (ready to
+  // drive MiniRtcSetNextVideoDirtyRects ROI encoding).
+  bool ConsumeLatestDirtyRects(std::vector<CaptureDirtyRect>& out);
   bool BindAdaptiveVirtualDisplay(const std::string& display_name,
                                   int slot = 0) override;
   void ClearAdaptiveVirtualDisplay() override;

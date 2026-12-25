@@ -4,6 +4,7 @@
 #include <d3d10.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
+#include <inspectable.h>
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 
 #include <algorithm>
@@ -21,6 +22,106 @@
 namespace crossdesk {
 
 namespace {
+
+// SDK-independent Win11 24H2+ WGC COM definitions (UniversalApiContract v19)
+// so older Windows SDKs compile cleanly and Win10/older Win11 runtimes degrade
+// gracefully via QueryInterface E_NOINTERFACE.
+enum class WgcDirtyRegionMode : int32_t {
+  ReportOnly = 0,
+  ReportAndRender = 1,
+};
+
+struct WgcRectInt32 {
+  int32_t X;
+  int32_t Y;
+  int32_t Width;
+  int32_t Height;
+};
+
+// ABI::Windows::Graphics::Capture::IGraphicsCaptureSession4 (DirtyRegionMode)
+struct __declspec(uuid("AE99813C-C257-5759-8ED0-668C9B557ED4"))
+IWgcGraphicsCaptureSession4 : ::IInspectable {
+  virtual HRESULT __stdcall get_DirtyRegionMode(WgcDirtyRegionMode* value) = 0;
+  virtual HRESULT __stdcall put_DirtyRegionMode(WgcDirtyRegionMode value) = 0;
+};
+
+// ABI::Windows::Graphics::Capture::IGraphicsCaptureSession6 (Win11 24H2+ probe)
+struct __declspec(uuid("D7419236-BE20-5E9F-BCD6-C4E98FD6AFDC"))
+IWgcGraphicsCaptureSession6 : ::IInspectable {
+  virtual HRESULT __stdcall get_IncludeSecondaryWindows(uint8_t* value) = 0;
+  virtual HRESULT __stdcall put_IncludeSecondaryWindows(uint8_t value) = 0;
+};
+
+// ABI::Windows::Foundation::Collections::IVectorView<RectInt32>
+// Standard WinRT IVectorView<T> vtable order after IInspectable (slots 6..9):
+//   slot 6: GetAt, slot 7: get_Size, slot 8: IndexOf, slot 9: GetMany.
+struct IWgcRectInt32VectorView : ::IInspectable {
+  virtual HRESULT __stdcall GetAt(uint32_t index, WgcRectInt32* item) = 0;
+  virtual HRESULT __stdcall get_Size(uint32_t* size) = 0;
+  virtual HRESULT __stdcall IndexOf(WgcRectInt32 value, uint32_t* index,
+                                    uint8_t* found) = 0;
+  virtual HRESULT __stdcall GetMany(uint32_t start_index, uint32_t capacity,
+                                    WgcRectInt32* items, uint32_t* actual) = 0;
+};
+
+// ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame2 (DirtyRegions)
+struct __declspec(uuid("37869CFA-2B48-5EBF-9AFB-DFFD805DEFDB"))
+IWgcDirect3D11CaptureFrame2 : ::IInspectable {
+  virtual HRESULT __stdcall get_DirtyRegions(
+      IWgcRectInt32VectorView** value) = 0;
+  virtual HRESULT __stdcall get_DirtyRegionMode(WgcDirtyRegionMode* value) = 0;
+};
+
+MiniRtcHdrMetadata MakeWgcHdrMetadata(const HdrOutputInfo& info) {
+  MiniRtcHdrMetadata meta{};
+  if (!info.is_hdr) return meta;
+  meta.max_cll = info.max_cll;
+  meta.max_fall = info.max_fall;
+  meta.max_display_mastering_luminance = info.max_display_mastering_luminance;
+  meta.min_display_mastering_luminance = info.min_display_mastering_luminance;
+  meta.valid = true;
+  return meta;
+}
+
+bool ConfigureDirtyRegionReportOnly(
+    const winrt::Windows::Graphics::Capture::GraphicsCaptureSession& session,
+    int session_id) {
+  auto* raw_unknown = static_cast<::IUnknown*>(winrt::get_abi(session));
+  if (!raw_unknown) return false;
+
+  bool has_session6 = false;
+  Microsoft::WRL::ComPtr<IWgcGraphicsCaptureSession6> session6;
+  if (SUCCEEDED(raw_unknown->QueryInterface(
+          __uuidof(IWgcGraphicsCaptureSession6),
+          reinterpret_cast<void**>(session6.GetAddressOf()))) &&
+      session6) {
+    has_session6 = true;
+  }
+
+  Microsoft::WRL::ComPtr<IWgcGraphicsCaptureSession4> session4;
+  if (FAILED(raw_unknown->QueryInterface(
+          __uuidof(IWgcGraphicsCaptureSession4),
+          reinterpret_cast<void**>(session4.GetAddressOf()))) ||
+      !session4) {
+    return false;
+  }
+
+  const HRESULT hr =
+      session4->put_DirtyRegionMode(WgcDirtyRegionMode::ReportOnly);
+  if (FAILED(hr)) {
+    LOG_DEBUG(
+        "WGC: session {} DirtyRegionMode::ReportOnly unavailable (hr=0x{:08X}, "
+        "session6={})",
+        session_id, static_cast<uint32_t>(hr), has_session6);
+    return false;
+  }
+
+  LOG_INFO(
+      "WGC: session {} DirtyRegionMode=ReportOnly enabled (win11_24h2_session6={})",
+      session_id, has_session6);
+  return true;
+}
+
 Microsoft::WRL::ComPtr<IDXGIAdapter1> FindHardwareAdapterForMonitor(
     HMONITOR monitor) {
   if (!monitor) return nullptr;
@@ -129,6 +230,7 @@ void WgcSessionImpl::SetNativeOutput(bool enabled) {
   if (!enabled) {
     cached_gpu_frame_.Reset();
     gpu_frames_.reset();
+    gpu_444_available_.store(false, std::memory_order_release);
   }
 }
 
@@ -138,7 +240,113 @@ void WgcSessionImpl::SetSoftwareDevice(bool enabled) {
   if (enabled) {
     cached_gpu_frame_.Reset();
     gpu_frames_.reset();
+    gpu_444_available_.store(false, std::memory_order_release);
   }
+}
+
+void WgcSessionImpl::SetTrueColor444Enabled(bool enabled) {
+  true_color_444_enabled_.store(enabled, std::memory_order_release);
+  std::lock_guard locker(lock_);
+  if (gpu_frames_) {
+    gpu_frames_->SetPreferAyuv444(enabled);
+  }
+}
+
+bool WgcSessionImpl::SupportsTrueColor444() const {
+  return gpu_444_available_.load(std::memory_order_acquire);
+}
+
+void WgcSessionImpl::SetHdrPassthroughEnabled(bool enabled) {
+  hdr_passthrough_enabled_.store(enabled, std::memory_order_release);
+}
+
+bool WgcSessionImpl::IsCurrentDisplayHdr() const {
+  return current_display_hdr_.load(std::memory_order_acquire);
+}
+
+bool WgcSessionImpl::GetCurrentDisplayHdrMetadata(
+    MiniRtcHdrMetadata* out_metadata) const {
+  if (!out_metadata) return false;
+  std::lock_guard<std::mutex> lock(hdr_state_mutex_);
+  *out_metadata = MakeWgcHdrMetadata(published_hdr_info_);
+  return published_hdr_info_.is_hdr;
+}
+
+void WgcSessionImpl::UpdatePublishedHdrState(const HdrOutputInfo& info) {
+  current_display_hdr_.store(info.is_hdr, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(hdr_state_mutex_);
+  published_hdr_info_ = info;
+}
+
+void WgcSessionImpl::StoreDirtyRects(std::vector<CaptureDirtyRect> rects) {
+  std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+  latest_dirty_rects_ = std::move(rects);
+}
+
+void WgcSessionImpl::ClearDirtyRects() {
+  std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+  latest_dirty_rects_.clear();
+}
+
+bool WgcSessionImpl::ConsumeLatestDirtyRects(
+    std::vector<CaptureDirtyRect>& out) {
+  out.clear();
+  std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+  if (latest_dirty_rects_.empty()) return false;
+  out.swap(latest_dirty_rects_);
+  return true;
+}
+
+bool WgcSessionImpl::ExtractFrameDirtyRectsLocked(
+    const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame,
+    int32_t frame_width, int32_t frame_height,
+    std::vector<CaptureDirtyRect>& out_rects, bool* out_empty_frame) {
+  out_rects.clear();
+  if (out_empty_frame) *out_empty_frame = false;
+  if (!dirty_region_report_only_enabled_ || frame_width <= 0 ||
+      frame_height <= 0) {
+    return false;
+  }
+
+  auto* raw_unknown = static_cast<::IUnknown*>(winrt::get_abi(frame));
+  if (!raw_unknown) return false;
+
+  Microsoft::WRL::ComPtr<IWgcDirect3D11CaptureFrame2> frame2;
+  if (FAILED(raw_unknown->QueryInterface(
+          __uuidof(IWgcDirect3D11CaptureFrame2),
+          reinterpret_cast<void**>(frame2.GetAddressOf()))) ||
+      !frame2) {
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IWgcRectInt32VectorView> regions;
+  if (FAILED(frame2->get_DirtyRegions(regions.GetAddressOf())) || !regions) {
+    return false;
+  }
+
+  uint32_t count = 0;
+  if (FAILED(regions->get_Size(&count))) {
+    return false;
+  }
+  if (count == 0u) {
+    if (out_empty_frame) *out_empty_frame = true;
+    return true;
+  }
+
+  std::vector<CaptureDirtyRect> raw;
+  const uint32_t capped = (std::min)(count, uint32_t{256});
+  raw.reserve(capped);
+  for (uint32_t i = 0; i < capped; ++i) {
+    WgcRectInt32 r{};
+    if (SUCCEEDED(regions->GetAt(i, &r)) && r.Width > 0 && r.Height > 0) {
+      raw.push_back({r.X, r.Y, r.X + r.Width, r.Y + r.Height});
+    }
+  }
+  NormalizeAndMergeDirtyRects(raw, frame_width, frame_height, out_rects);
+  if (out_rects.empty() && out_empty_frame) {
+    *out_empty_frame = true;
+  }
+  return true;
 }
 
 int WgcSessionImpl::Start(bool show_cursor) {
@@ -166,6 +374,8 @@ int WgcSessionImpl::Pause() {
 
   is_paused_ = true;
   restart_on_sample_ = false;
+  has_delivered_initial_frame_ = false;
+  ClearDirtyRects();
   if (mailbox_) mailbox_->Pause();
   if (window_compositor_) window_compositor_->ResetAll();
   cached_gpu_frame_.Reset();
@@ -417,17 +627,24 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
         if (current_size.Height < 2) current_size.Height = 2;
       }
       display_refresh_hz_ = QueryDisplayRefreshHz();
-      hdr_white_scale_ = target_.is_window ? 0 : ReadHdrWhiteScale(target_.hmonitor);
+      hdr_output_info_ =
+          target_.is_window ? HdrOutputInfo{} : ReadHdrOutputInfo(target_.hmonitor);
+      hdr_white_scale_ = hdr_output_info_.sdr_white_scale;
+      UpdatePublishedHdrState(hdr_output_info_);
       next_hdr_check_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
       capture_framepool_ =
           winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::
               CreateFreeThreaded(d3d11_direct_device_, CapturePixelFormat(),
                                  3, current_size);
       if (hdr_white_scale_ > 0)
-        LOG_INFO("WGC: HDR session {}, SDR white={:.1f} nits", id_,
-                 hdr_white_scale_ * 80.0f);
+        LOG_INFO("WGC: HDR session {}, SDR white={:.1f} nits, max_lum={:.0f} nits",
+                 id_, hdr_white_scale_ * 80.0f, hdr_output_info_.max_luminance);
       capture_session_ = capture_framepool_.CreateCaptureSession(capture_item_);
       capture_frame_size_ = current_size;
+      dirty_region_report_only_enabled_ =
+          ConfigureDirtyRegionReportOnly(capture_session_, id_);
+      has_delivered_initial_frame_ = false;
+      ClearDirtyRects();
       mailbox_ = std::make_shared<FrameMailbox>();
       mailbox_->paused = is_paused_;
       capture_framepool_trigger_ = capture_framepool_.FrameArrived(
@@ -473,11 +690,21 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
     if (native_output_enabled_ && !software_device_ && is_hardware_device_ &&
         !gpu_frames_ && d3d11_device_) {
       gpu_frames_ = WgcNv12Frames::CreateForCapture(
-          d3d11_device_.Get(), d3d11_vendor_id_, wmf_demand_);
+          d3d11_device_.Get(), d3d11_vendor_id_, wmf_demand_,
+          true_color_444_enabled_.load(std::memory_order_acquire));
       if (gpu_frames_) {
-        LOG_INFO("WGC: session {} GPU NV12 zero-copy enabled (vendor=0x{:04X})",
-                 id_, d3d11_vendor_id_);
+        gpu_444_available_.store(!gpu_frames_->IsAyuv444Disabled(),
+                                 std::memory_order_release);
+        LOG_INFO(
+            "WGC: session {} GPU zero-copy enabled (vendor=0x{:04X}, "
+            "bt709_full=true, ayuv444_ready={}, hdr_p010_ready=true)",
+            id_, d3d11_vendor_id_, !gpu_frames_->IsAyuv444Disabled());
+      } else {
+        gpu_444_available_.store(false, std::memory_order_release);
       }
+    } else if (!native_output_enabled_ || software_device_ ||
+               !is_hardware_device_) {
+      gpu_444_available_.store(false, std::memory_order_release);
     }
     if (target_.is_window && !window_compositor_ && d3d11_device_ &&
         d3d11_direct_device_) {
@@ -534,6 +761,13 @@ void WgcSessionImpl::StopLocked() {
   is_running_ = false;
   restart_on_sample_ = false;
   frame_failure_reported_ = false;
+  dirty_region_report_only_enabled_ = false;
+  has_delivered_initial_frame_ = false;
+  ClearDirtyRects();
+  UpdatePublishedHdrState({});
+  hdr_output_info_ = {};
+  hdr_white_scale_ = 0;
+  gpu_444_available_.store(false, std::memory_order_release);
 
   // Release buffered surfaces before closing the pool. An in-flight callback
   // may still own the mailbox, but cannot publish into the next generation.
@@ -757,9 +991,11 @@ bool WgcSessionImpl::ReadFrameLocked(
   const auto now = std::chrono::steady_clock::now();
   if (!target_.is_window && now >= next_hdr_check_) {
     next_hdr_check_ = now + std::chrono::seconds(1);
-    const float white_scale = ReadHdrWhiteScale(target_.hmonitor);
-    hdr_changed = (hdr_white_scale_ > 0) != (white_scale > 0);
-    hdr_white_scale_ = white_scale;
+    const HdrOutputInfo probed_hdr = ReadHdrOutputInfo(target_.hmonitor);
+    hdr_changed = (hdr_white_scale_ > 0) != probed_hdr.is_hdr;
+    hdr_output_info_ = probed_hdr;
+    hdr_white_scale_ = probed_hdr.sdr_white_scale;
+    UpdatePublishedHdrState(probed_hdr);
     const int previous_refresh_hz = display_refresh_hz_;
     display_refresh_hz_ = QueryDisplayRefreshHz();
     if (display_refresh_hz_ != previous_refresh_hz) {
@@ -773,7 +1009,12 @@ bool WgcSessionImpl::ReadFrameLocked(
     frame.Close();
     d3d11_texture_mapped_ = nullptr;
     cached_gpu_frame_.Reset();
-    if (hdr_changed) hdr_tone_mapper_.reset();
+    has_delivered_initial_frame_ = false;
+    ClearDirtyRects();
+    if (hdr_changed) {
+      hdr_tone_mapper_.reset();
+      if (gpu_frames_) gpu_frames_->ReleaseP010Resources();
+    }
     capture_framepool_.Recreate(d3d11_direct_device_, CapturePixelFormat(),
                                 3, frame_size);
     capture_frame_size_ = frame_size;
@@ -785,27 +1026,28 @@ bool WgcSessionImpl::ReadFrameLocked(
     return false;
   }
 
+  std::vector<CaptureDirtyRect> dirty_rects;
+  bool empty_dirty_frame = false;
+  const bool got_dirty_regions = ExtractFrameDirtyRectsLocked(
+      frame, frame_size.Width, frame_size.Height, dirty_rects,
+      &empty_dirty_frame);
+  if (got_dirty_regions && empty_dirty_frame && has_delivered_initial_frame_) {
+    // Win11 24H2 DirtyRegionMode::ReportOnly reported zero dirty regions on an
+    // unchanged desktop: skip redundant GPU shader conversion and readback.
+    frame.Close();
+    return false;
+  }
+  if (!got_dirty_regions || dirty_rects.empty()) {
+    dirty_rects.push_back(
+        {0, 0, frame_size.Width & ~1, frame_size.Height & ~1});
+  }
+
   auto frame_captured =
       GetDXGIInterfaceFromObject<ID3D11Texture2D>(frame.Surface());
   D3D11_TEXTURE2D_DESC desc{};
   frame_captured->GetDesc(&desc);
   if (desc.Width != static_cast<UINT>(frame_size.Width) ||
       desc.Height != static_cast<UINT>(frame_size.Height)) {
-    frame.Close();
-    return false;
-  }
-  auto* sdr_texture = frame_captured.get();
-  if (hdr_white_scale_ > 0) {
-    if (!hdr_tone_mapper_) hdr_tone_mapper_ = std::make_unique<HdrToneMapper>();
-    const HRESULT result = hdr_tone_mapper_->Convert(
-        d3d11_device_context_.get(), sdr_texture, hdr_white_scale_);
-    if (FAILED(result)) {
-      frame.Close();
-      ReportFrameFailure(result);
-      return false;
-    }
-    sdr_texture = hdr_tone_mapper_->Output();
-  } else if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
     frame.Close();
     return false;
   }
@@ -829,6 +1071,52 @@ bool WgcSessionImpl::ReadFrameLocked(
       frame_bounds_height = ext.height;
     }
   }
+
+  StoreDirtyRects(std::move(dirty_rects));
+
+  // Direct 10-bit P010 HDR10 zero-copy passthrough when capturing FP16 scRGB
+  // on an HDR monitor with HDR10 passthrough enabled (matches DXGI quality).
+  const bool want_hdr_p010 =
+      hdr_white_scale_ > 0 &&
+      hdr_passthrough_enabled_.load(std::memory_order_acquire) &&
+      desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+      native_output_enabled_ && !software_device_ && gpu_frames_ &&
+      (!wmf_demand_ || wmf_demand_->TryNative()) &&
+      !gpu_frames_->IsP010Disabled();
+  if (want_hdr_p010) {
+    bool frame_closed = false;
+    if (DeliverP010TextureLocked(frame_captured.get(), has_frame_bounds,
+                                 frame_left, frame_top, frame_bounds_width,
+                                 frame_bounds_height, false, &frame,
+                                 &frame_closed)) {
+      return true;
+    }
+    // If DeliverP010TextureLocked already consumed/closed the frame (e.g.
+    // transient 3-slot backpressure), stop here without double-closing.
+    // Otherwise (P010 became disabled or GPU pool reset), fall through to SDR.
+    if (frame_closed) {
+      return false;
+    }
+  } else if (gpu_frames_ && gpu_frames_->HasP010Resources()) {
+    gpu_frames_->ReleaseP010Resources();
+  }
+
+  auto* sdr_texture = frame_captured.get();
+  if (hdr_white_scale_ > 0) {
+    if (!hdr_tone_mapper_) hdr_tone_mapper_ = std::make_unique<HdrToneMapper>();
+    const HRESULT result = hdr_tone_mapper_->Convert(
+        d3d11_device_context_.get(), sdr_texture, hdr_white_scale_);
+    if (FAILED(result)) {
+      frame.Close();
+      ReportFrameFailure(result);
+      return false;
+    }
+    sdr_texture = hdr_tone_mapper_->Output();
+  } else if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+    frame.Close();
+    return false;
+  }
+
   return DeliverSdrTextureLocked(sdr_texture, has_frame_bounds, frame_left,
                                  frame_top, frame_bounds_width,
                                  frame_bounds_height, false, &frame);
@@ -874,6 +1162,66 @@ bool WgcSessionImpl::ConsumeMainFrameForCompositeLocked(
   return copied;
 }
 
+bool WgcSessionImpl::DeliverP010TextureLocked(
+    ID3D11Texture2D* fp16_texture, bool has_frame_bounds, int32_t frame_left,
+    int32_t frame_top, int32_t frame_bounds_width,
+    int32_t frame_bounds_height, bool has_popup,
+    const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame*
+        close_after_copy,
+    bool* frame_closed_out) {
+  if (frame_closed_out) *frame_closed_out = false;
+  if (!fp16_texture || !gpu_frames_) return false;
+  if (gpu_frames_->HasPersistentReadbackFailure()) {
+    LOG_WARN(
+        "WGC: session {} disabling GPU frames after persistent readback "
+        "failures",
+        id_);
+    cached_gpu_frame_.Reset();
+    gpu_frames_.reset();
+    gpu_444_available_.store(false, std::memory_order_release);
+    return false;
+  }
+
+  cached_gpu_frame_.Reset();
+  cached_gpu_frame_ = gpu_frames_->ConvertP010(
+      fp16_texture, hdr_white_scale_, MakeWgcHdrMetadata(hdr_output_info_));
+  if (!cached_gpu_frame_) {
+    if (!gpu_frames_->IsP010Disabled() && close_after_copy) {
+      close_after_copy->Close();
+      if (frame_closed_out) *frame_closed_out = true;
+    }
+    return false;
+  }
+
+  hdr_tone_mapper_.reset();
+  if (close_after_copy) {
+    close_after_copy->Close();
+    if (frame_closed_out) *frame_closed_out = true;
+  }
+  if (!observer_) return false;
+
+  const auto* native = cached_gpu_frame_->Descriptor();
+  wgc_session_frame out{};
+  out.width = native->width;
+  out.height = native->height;
+  out.row_pitch = 0;
+  out.data = nullptr;
+  out.cursor_captured = ComputeCursorCaptured();
+  out.native_frame = native;
+  out.has_frame_bounds = has_frame_bounds;
+  out.frame_left = frame_left;
+  out.frame_top = frame_top;
+  out.frame_bounds_width = frame_bounds_width;
+  out.frame_bounds_height = frame_bounds_height;
+  out.has_popup = has_popup;
+  observer_->OnFrame(out, id_);
+  frame_failure_reported_ = false;
+  has_delivered_initial_frame_ = true;
+  repeat_after_ = std::chrono::steady_clock::now() +
+                  ScreenCapturer::kFinalFrameRefreshDelay;
+  return true;
+}
+
 bool WgcSessionImpl::DeliverSdrTextureLocked(
     ID3D11Texture2D* sdr_texture, bool has_frame_bounds, int32_t frame_left,
     int32_t frame_top, int32_t frame_bounds_width,
@@ -897,14 +1245,22 @@ bool WgcSessionImpl::DeliverSdrTextureLocked(
         id_);
     cached_gpu_frame_.Reset();
     gpu_frames_.reset();
+    gpu_444_available_.store(false, std::memory_order_release);
   }
 
-  // Release the cached GPU slot before converting so all 3 shared NV12 slots
+  // Release the cached GPU slot before converting so all 3 shared slots
   // remain available for the asynchronous hardware encoder.
   cached_gpu_frame_.Reset();
   if (native_output_enabled_ && !software_device_ && gpu_frames_ &&
       (!wmf_demand_ || wmf_demand_->TryNative())) {
+    const bool want_444 =
+        true_color_444_enabled_.load(std::memory_order_acquire);
+    if (gpu_frames_->PreferAyuv444() != want_444) {
+      gpu_frames_->SetPreferAyuv444(want_444);
+    }
     cached_gpu_frame_ = gpu_frames_->Convert(sdr_texture);
+    gpu_444_available_.store(!gpu_frames_->IsAyuv444Disabled(),
+                             std::memory_order_release);
     if (cached_gpu_frame_) {
       if (close_after_copy) close_after_copy->Close();
       if (observer_) {
@@ -924,6 +1280,7 @@ bool WgcSessionImpl::DeliverSdrTextureLocked(
         out.has_popup = has_popup;
         observer_->OnFrame(out, id_);
         frame_failure_reported_ = false;
+        has_delivered_initial_frame_ = true;
         repeat_after_ = std::chrono::steady_clock::now() +
                         ScreenCapturer::kFinalFrameRefreshDelay;
         return true;
@@ -984,6 +1341,7 @@ bool WgcSessionImpl::DeliverSdrTextureLocked(
       out.has_popup = has_popup;
       observer_->OnFrame(out, id_);
       frame_failure_reported_ = false;
+      has_delivered_initial_frame_ = true;
       repeat_after_ = std::chrono::steady_clock::now() +
                       ScreenCapturer::kFinalFrameRefreshDelay;
       delivered = true;

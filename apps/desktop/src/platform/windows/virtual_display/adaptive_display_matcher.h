@@ -148,6 +148,15 @@ struct AdaptiveDisplayBackend {
                      int* applied_width, int* applied_height,
                      std::string* error)>
       resize_virtual_display;
+  // Optional zero-unplug driver mode-table hot-update (e.g. CrossDeckVda
+  // IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES via IddCxMonitorUpdateModes2) invoked
+  // before falling back to unplug+replug when resize_virtual_display cannot
+  // find a brand-new custom mode in the active mode table.
+  std::function<bool(const std::shared_ptr<void>& ownership_token,
+                     const std::string& device_name, int width, int height,
+                     int refresh_hz, int* applied_width, int* applied_height,
+                     std::string* error)>
+      update_virtual_display_modes;
   // Releases only the virtual display identified by |ownership_token|. Sets
   // *deferred = true if another owner (e.g. privacy) sits above it in LIFO
   // stack order and must be unplugged first.
@@ -463,14 +472,21 @@ class AdaptiveDisplayMatcher {
       return result;
     }
 
-    // Try resizing our existing owned virtual display in place first.
+    // Try resizing our existing owned virtual display in place first:
+    //   1. Fast path: apply directly when mode already exists in active table.
+    //   2. Zero-unplug hot-update: refresh driver mode table via
+    //      IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES (IddCxMonitorUpdateModes2) and
+    //      apply without flickering or desktop window reshuffling.
     if (mode_ == AdaptiveMatchMode::kVirtualDisplay &&
         virtual_display_slot_ == request.display_slot &&
-        backend_.resize_virtual_display && !virtual_device_name_.empty()) {
+        !virtual_device_name_.empty() &&
+        (backend_.resize_virtual_display ||
+         backend_.update_virtual_display_modes)) {
       int resized_w = 0;
       int resized_h = 0;
       std::string resize_err;
-      if (backend_.resize_virtual_display(virtual_device_name_, virtual_w,
+      if (backend_.resize_virtual_display &&
+          backend_.resize_virtual_display(virtual_device_name_, virtual_w,
                                           virtual_h, &resized_w, &resized_h,
                                           &resize_err) &&
           resized_w == virtual_w && resized_h == virtual_h) {
@@ -483,8 +499,24 @@ class AdaptiveDisplayMatcher {
         result.virtual_display_label = virtual_display_label_;
         return result;
       }
-      // Existing virtual connector does not expose the new custom mode;
-      // release cleanly before provisioning a fresh connector with the mode.
+      if (backend_.update_virtual_display_modes && virtual_ownership_) {
+        std::string update_err;
+        if (backend_.update_virtual_display_modes(
+                virtual_ownership_, virtual_device_name_, virtual_w, virtual_h,
+                60, &resized_w, &resized_h, &update_err) &&
+            resized_w == virtual_w && resized_h == virtual_h) {
+          virtual_applied_width_ = resized_w;
+          virtual_applied_height_ = resized_h;
+          result.status = AdaptiveMatchStatus::kMatchedVirtual;
+          result.active_mode = AdaptiveMatchMode::kVirtualDisplay;
+          result.applied_width = resized_w;
+          result.applied_height = resized_h;
+          result.virtual_display_label = virtual_display_label_;
+          return result;
+        }
+      }
+      // Existing virtual connector could not expose the new custom mode in
+      // place; release cleanly before provisioning a fresh connector.
       auto restored = RestoreLocked();
       if (!restored.restored) {
         result.status = restored.deferred

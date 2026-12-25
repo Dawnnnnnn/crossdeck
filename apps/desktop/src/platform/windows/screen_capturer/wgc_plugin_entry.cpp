@@ -77,6 +77,60 @@ void CrossDeskSetWgcSoftwareDevice(crossdesk::ScreenCapturer* capturer,
       enabled);
 }
 
+bool CrossDeskSetWgcTrueColor444(crossdesk::ScreenCapturer* capturer,
+                                 bool enabled) {
+  if (!capturer) return false;
+  return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)
+      ->SetTrueColor444Enabled(enabled);
+}
+
+bool CrossDeskSupportsWgcTrueColor444(crossdesk::ScreenCapturer* capturer) {
+  if (!capturer) return false;
+  return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)
+      ->SupportsTrueColor444Capture();
+}
+
+bool CrossDeskSetWgcHdrPassthrough(crossdesk::ScreenCapturer* capturer,
+                                   bool enabled) {
+  if (!capturer) return false;
+  return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)
+      ->SetHdrPassthroughEnabled(enabled);
+}
+
+bool CrossDeskGetWgcHdrMetadata(crossdesk::ScreenCapturer* capturer,
+                                MiniRtcHdrMetadata* out_metadata) {
+  if (!capturer) return false;
+  if (!out_metadata) {
+    return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)
+        ->IsCurrentDisplayHdr();
+  }
+  return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)
+      ->GetCurrentDisplayHdrMetadata(out_metadata);
+}
+
+bool CrossDeskConsumeWgcDirtyRects(crossdesk::ScreenCapturer* capturer,
+                                   CrossDeskCaptureDirtyRect* out_rects,
+                                   uint32_t capacity, uint32_t* out_count) {
+  if (out_count) *out_count = 0;
+  if (!capturer || !out_count) return false;
+  std::vector<crossdesk::CaptureDirtyRect> rects;
+  if (!static_cast<crossdesk::ScreenCapturerWgc*>(capturer)
+           ->ConsumeLatestDirtyRects(rects) ||
+      rects.empty()) {
+    return false;
+  }
+  const uint32_t total = static_cast<uint32_t>(rects.size());
+  *out_count = total;
+  if (out_rects && capacity > 0) {
+    const uint32_t copy_count = total < capacity ? total : capacity;
+    for (uint32_t i = 0; i < copy_count; ++i) {
+      out_rects[i] = {rects[i].left, rects[i].top, rects[i].right,
+                      rects[i].bottom};
+    }
+  }
+  return true;
+}
+
 bool CrossDeskWgcFrameIsRepeat() {
   return crossdesk::current_capture_frame.repeated;
 }

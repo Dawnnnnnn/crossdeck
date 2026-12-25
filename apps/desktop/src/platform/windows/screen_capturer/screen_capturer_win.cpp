@@ -668,6 +668,9 @@ bool ScreenCapturerWin::SupportsTrueColor444Capture() const {
     return false;
   }
   std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (const auto* wgc = dynamic_cast<const WgcPluginCapturer*>(impl_.get())) {
+    return wgc->SupportsPluginTrueColor444Capture();
+  }
   return impl_ ? impl_->SupportsTrueColor444Capture() : false;
 }
 
@@ -687,6 +690,9 @@ bool ScreenCapturerWin::IsCurrentDisplayHdr() const {
     std::lock_guard<std::mutex> lock(impl_mutex_);
     if (auto* dxgi = dynamic_cast<const ScreenCapturerDxgi*>(impl_.get())) {
       return dxgi->IsCurrentDisplayHdr();
+    }
+    if (auto* wgc = dynamic_cast<const WgcPluginCapturer*>(impl_.get())) {
+      return wgc->IsCurrentDisplayHdr();
     }
   }
   HMONITOR monitor = nullptr;
@@ -713,6 +719,9 @@ bool ScreenCapturerWin::GetCurrentDisplayHdrMetadata(
     if (auto* dxgi = dynamic_cast<const ScreenCapturerDxgi*>(impl_.get())) {
       return dxgi->GetCurrentDisplayHdrMetadata(out_metadata);
     }
+    if (auto* wgc = dynamic_cast<const WgcPluginCapturer*>(impl_.get())) {
+      return wgc->GetCurrentDisplayHdrMetadata(out_metadata);
+    }
   }
   HMONITOR monitor = nullptr;
   {
@@ -738,6 +747,22 @@ bool ScreenCapturerWin::GetCurrentDisplayHdrMetadata(
       info.min_display_mastering_luminance;
   out_metadata->valid = true;
   return true;
+}
+
+bool ScreenCapturerWin::ConsumeLatestDirtyRects(
+    std::vector<CaptureDirtyRect>& out) {
+  out.clear();
+  if (secure_desktop_capture_active_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(impl_.get())) {
+    return dxgi->ConsumeLatestDirtyRects(out);
+  }
+  if (auto* wgc = dynamic_cast<WgcPluginCapturer*>(impl_.get())) {
+    return wgc->ConsumeLatestDirtyRects(out);
+  }
+  return false;
 }
 
 void ScreenCapturerWin::SaveAdaptiveStreamMappingLocked() {

@@ -48,6 +48,8 @@ typedef struct _LUID {
   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_GET_WATCHDOG \
   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES \
+  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_DRIVER_PING \
   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x888, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_GET_PROTOCOL_VERSION \
@@ -63,7 +65,7 @@ typedef struct _CROSSDECK_VDA_PROTOCOL_VERSION {
 } CROSSDECK_VDA_PROTOCOL_VERSION, *PCROSSDECK_VDA_PROTOCOL_VERSION;
 
 inline constexpr CROSSDECK_VDA_PROTOCOL_VERSION kProtocolVersion = {
-    1, 0, 0, false};
+    1, 1, 0, false};
 
 inline constexpr const char* kHardwareId = "Root\\CrossDeck\\VDA";
 inline constexpr const wchar_t* kHardwareIdW = L"Root\\CrossDeck\\VDA";
@@ -93,9 +95,9 @@ inline constexpr uint32_t kMaxDisplayWidth = 7680u;
 inline constexpr uint32_t kMinDisplayHeight = 240u;
 inline constexpr uint32_t kMaxDisplayHeight = 4320u;
 inline constexpr uint32_t kMinRefreshHz = 24u;
-inline constexpr uint32_t kMaxRefreshHz = 240u;
+inline constexpr uint32_t kMaxRefreshHz = 360u;
 inline constexpr uint32_t kMinRefreshMHz = 24000u;
-inline constexpr uint32_t kMaxRefreshMHz = 240000u;
+inline constexpr uint32_t kMaxRefreshMHz = 360000u;
 inline constexpr uint32_t kDefaultWatchdogTimeoutSec = 8u;
 inline constexpr uint32_t kDefaultMaxVirtualMonitors = 10u;
 inline constexpr uint32_t kMaxAllowedVirtualMonitors = 16u;
@@ -134,6 +136,14 @@ typedef struct _VIRTUAL_DISPLAY_GET_PROTOCOL_VERSION_OUT {
 } VIRTUAL_DISPLAY_GET_PROTOCOL_VERSION_OUT,
     *PVIRTUAL_DISPLAY_GET_PROTOCOL_VERSION_OUT;
 
+typedef struct _VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS {
+  GUID MonitorGuid;
+  uint32_t Width;
+  uint32_t Height;
+  uint32_t RefreshRate;
+  uint32_t Flags;
+} VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS, *PVIRTUAL_DISPLAY_UPDATE_MODES_PARAMS;
+
 static_assert(IOCTL_ADD_VIRTUAL_DISPLAY == 0x00222000u,
               "IOCTL_ADD_VIRTUAL_DISPLAY code mismatch");
 static_assert(IOCTL_REMOVE_VIRTUAL_DISPLAY == 0x00222004u,
@@ -142,6 +152,8 @@ static_assert(IOCTL_SET_RENDER_ADAPTER == 0x00222008u,
               "IOCTL_SET_RENDER_ADAPTER code mismatch");
 static_assert(IOCTL_GET_WATCHDOG == 0x0022200Cu,
               "IOCTL_GET_WATCHDOG code mismatch");
+static_assert(IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES == 0x00222010u,
+              "IOCTL_UPDATE_VIRTUAL_DISPLAY_MODES code mismatch");
 static_assert(IOCTL_DRIVER_PING == 0x00222220u,
               "IOCTL_DRIVER_PING code mismatch");
 static_assert(IOCTL_GET_PROTOCOL_VERSION == 0x002223FCu,
@@ -177,6 +189,18 @@ static_assert(sizeof(VIRTUAL_DISPLAY_GET_WATCHDOG_OUT) == 8,
               "VIRTUAL_DISPLAY_GET_WATCHDOG_OUT ABI size mismatch");
 static_assert(sizeof(VIRTUAL_DISPLAY_GET_PROTOCOL_VERSION_OUT) == 4,
               "VIRTUAL_DISPLAY_GET_PROTOCOL_VERSION_OUT ABI size mismatch");
+static_assert(sizeof(VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS) == 32,
+              "VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS ABI size mismatch");
+static_assert(offsetof(VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS, MonitorGuid) == 0,
+              "VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS::MonitorGuid offset mismatch");
+static_assert(offsetof(VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS, Width) == 16,
+              "VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS::Width offset mismatch");
+static_assert(offsetof(VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS, Height) == 20,
+              "VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS::Height offset mismatch");
+static_assert(offsetof(VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS, RefreshRate) == 24,
+              "VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS::RefreshRate offset mismatch");
+static_assert(offsetof(VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS, Flags) == 28,
+              "VIRTUAL_DISPLAY_UPDATE_MODES_PARAMS::Flags offset mismatch");
 
 inline bool NormalizeRefreshRateMHz(uint32_t raw_refresh, uint32_t& out_mhz) {
   if (raw_refresh >= kMinRefreshHz && raw_refresh <= kMaxRefreshHz) {

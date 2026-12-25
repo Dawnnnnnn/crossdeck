@@ -69,6 +69,15 @@ class ScreenCapturerWgc : public ScreenCapturer,
   }
   void SetNativeOutput(bool enabled);
   void SetSoftwareDevice(bool enabled);
+  bool SetTrueColor444Enabled(bool enabled) override;
+  bool IsTrueColor444Enabled() const override;
+  bool SupportsTrueColor444Capture() const override;
+  bool SetHdrPassthroughEnabled(bool enabled) override;
+  bool IsHdrPassthroughEnabled() const override;
+  bool IsCurrentDisplayHdr() const override;
+  bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const override;
+  bool ConsumeLatestDirtyRects(std::vector<CaptureDirtyRect>& out);
 
   int Pause(int monitor_index) override;
   int Resume(int monitor_index) override;
@@ -120,6 +129,8 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int SetTargetWindowOnWorker(HWND hwnd);
   void SetNativeOutputOnWorker(bool enabled);
   void SetSoftwareDeviceOnWorker(bool enabled, bool changed);
+  void SetTrueColor444OnWorker(bool enabled);
+  void SetHdrPassthroughOnWorker(bool enabled);
   int PauseOnWorker(int monitor_index);
   int ResumeOnWorker(int monitor_index);
   int SwitchToOnWorker(int monitor_index);
@@ -159,6 +170,8 @@ class ScreenCapturerWgc : public ScreenCapturer,
   std::atomic_bool refresh_pointer_{false};
   std::atomic_bool native_output_enabled_{true};
   std::atomic_bool software_device_enabled_{false};
+  std::atomic_bool true_color_444_enabled_{false};
+  std::atomic_bool hdr_passthrough_enabled_{false};
   std::atomic_bool inited_{false};
 
   // Persistent MTA worker owning all WinRT/WGC creation, sampling, and teardown
@@ -199,6 +212,8 @@ class ScreenCapturerWgc : public ScreenCapturer,
   WgcCpuNv12Frame* cached_cpu_frame_ = nullptr;
 
   std::mutex frame_mutex_;
+  mutable std::mutex dirty_rects_mutex_;
+  std::vector<CaptureDirtyRect> latest_dirty_rects_;
 };
 }  // namespace crossdesk
 #endif

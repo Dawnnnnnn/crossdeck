@@ -998,6 +998,106 @@ void ScreenCapturerWgc::SetSoftwareDeviceOnWorker(bool enabled, bool changed) {
   }
 }
 
+bool ScreenCapturerWgc::SetTrueColor444Enabled(bool enabled) {
+  if (enabled && software_device_enabled_.load(std::memory_order_acquire)) {
+    true_color_444_enabled_.store(false, std::memory_order_release);
+    return false;
+  }
+  true_color_444_enabled_.store(enabled, std::memory_order_release);
+  RunOnMta([this, enabled]() { SetTrueColor444OnWorker(enabled); });
+  return true;
+}
+
+void ScreenCapturerWgc::SetTrueColor444OnWorker(bool enabled) {
+  for (auto& session : sessions_) {
+    if (session.session_) session.session_->SetTrueColor444Enabled(enabled);
+  }
+}
+
+bool ScreenCapturerWgc::IsTrueColor444Enabled() const {
+  return true_color_444_enabled_.load(std::memory_order_acquire) &&
+         SupportsTrueColor444Capture();
+}
+
+bool ScreenCapturerWgc::SupportsTrueColor444Capture() const {
+  if (software_device_enabled_.load(std::memory_order_acquire) ||
+      !native_output_enabled_.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  if (!inited_.load(std::memory_order_acquire)) return true;
+  bool supported = false;
+  if (!const_cast<ScreenCapturerWgc*>(this)->RunOnMta([this, &supported]() {
+        if (monitor_index_ >= 0 &&
+            monitor_index_ < static_cast<int>(sessions_.size()) &&
+            sessions_[monitor_index_].session_) {
+          supported = sessions_[monitor_index_].session_->SupportsTrueColor444();
+        }
+      })) {
+    return false;
+  }
+  return supported;
+}
+
+bool ScreenCapturerWgc::SetHdrPassthroughEnabled(bool enabled) {
+  hdr_passthrough_enabled_.store(enabled, std::memory_order_release);
+  RunOnMta([this, enabled]() { SetHdrPassthroughOnWorker(enabled); });
+  return true;
+}
+
+void ScreenCapturerWgc::SetHdrPassthroughOnWorker(bool enabled) {
+  for (auto& session : sessions_) {
+    if (session.session_) session.session_->SetHdrPassthroughEnabled(enabled);
+  }
+}
+
+bool ScreenCapturerWgc::IsHdrPassthroughEnabled() const {
+  return hdr_passthrough_enabled_.load(std::memory_order_acquire);
+}
+
+bool ScreenCapturerWgc::IsCurrentDisplayHdr() const {
+  if (window_mode_) return false;
+  bool is_hdr = false;
+  if (!const_cast<ScreenCapturerWgc*>(this)->RunOnMta([this, &is_hdr]() {
+        if (monitor_index_ >= 0 &&
+            monitor_index_ < static_cast<int>(sessions_.size()) &&
+            sessions_[monitor_index_].session_) {
+          is_hdr = sessions_[monitor_index_].session_->IsCurrentDisplayHdr();
+        }
+      })) {
+    return false;
+  }
+  return is_hdr;
+}
+
+bool ScreenCapturerWgc::GetCurrentDisplayHdrMetadata(
+    MiniRtcHdrMetadata* out_metadata) const {
+  if (!out_metadata) return false;
+  *out_metadata = {};
+  if (window_mode_) return false;
+  bool ok = false;
+  if (!const_cast<ScreenCapturerWgc*>(this)->RunOnMta(
+          [this, out_metadata, &ok]() {
+            if (monitor_index_ >= 0 &&
+                monitor_index_ < static_cast<int>(sessions_.size()) &&
+                sessions_[monitor_index_].session_) {
+              ok = sessions_[monitor_index_]
+                       .session_->GetCurrentDisplayHdrMetadata(out_metadata);
+            }
+          })) {
+    return false;
+  }
+  return ok;
+}
+
+bool ScreenCapturerWgc::ConsumeLatestDirtyRects(
+    std::vector<CaptureDirtyRect>& out) {
+  out.clear();
+  std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+  if (latest_dirty_rects_.empty()) return false;
+  out.swap(latest_dirty_rects_);
+  return true;
+}
+
 ScreenCapturerWgc::~ScreenCapturerWgc() {
   StopMtaWorker();
 
@@ -1104,6 +1204,12 @@ int ScreenCapturerWgc::RebuildSessionsOnWorker(int preferred_monitor_index) {
     sessions_.back().session_->SetNativeOutput(
         !use_software_device &&
         native_output_enabled_.load(std::memory_order_relaxed));
+    sessions_.back().session_->SetTrueColor444Enabled(
+        !use_software_device &&
+        true_color_444_enabled_.load(std::memory_order_acquire));
+    sessions_.back().session_->SetHdrPassthroughEnabled(
+        !use_software_device &&
+        hdr_passthrough_enabled_.load(std::memory_order_acquire));
     const int error = sessions_.back().session_->Initialize(target_hwnd_);
     if (error != 0) {
       LOG_ERROR("WGC: initialize window session failed, ret={}", error);
@@ -1158,6 +1264,12 @@ int ScreenCapturerWgc::RebuildSessionsOnWorker(int preferred_monitor_index) {
     sessions_.back().session_->SetNativeOutput(
         !use_software_device &&
         native_output_enabled_.load(std::memory_order_relaxed));
+    sessions_.back().session_->SetTrueColor444Enabled(
+        !use_software_device &&
+        true_color_444_enabled_.load(std::memory_order_acquire));
+    sessions_.back().session_->SetHdrPassthroughEnabled(
+        !use_software_device &&
+        hdr_passthrough_enabled_.load(std::memory_order_acquire));
     error = sessions_.back().session_->Initialize((HMONITOR)display.handle);
     if (error != 0) {
       LOG_ERROR("WGC: initialize session {} failed, ret={}", i, error);
@@ -1245,6 +1357,12 @@ void ScreenCapturerWgc::RefreshDisplayBounds(bool resized) {
       session->RegisterObserver(this);
       session->SetSoftwareDevice(use_software_device);
       session->SetNativeOutput(use_native_output);
+      session->SetTrueColor444Enabled(
+          !use_software_device &&
+          true_color_444_enabled_.load(std::memory_order_acquire));
+      session->SetHdrPassthroughEnabled(
+          !use_software_device &&
+          hdr_passthrough_enabled_.load(std::memory_order_acquire));
       const int init_ret =
           session->Initialize(static_cast<HMONITOR>(display.handle));
       if (init_ret != 0) {
@@ -1518,6 +1636,10 @@ int ScreenCapturerWgc::StopOnWorker() {
   }
 
   {
+    std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+    latest_dirty_rects_.clear();
+  }
+  {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     cached_monitor_ = -1;
     cached_frame_is_native_ = false;
@@ -1647,6 +1769,14 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
     if (id < 0 || id >= static_cast<int>(sessions_.size())) {
       LOG_ERROR("WGC OnFrame invalid display index: {}", id);
       return;
+    }
+
+    if (sessions_[id].session_) {
+      std::vector<CaptureDirtyRect> dirty_rects;
+      if (sessions_[id].session_->ConsumeLatestDirtyRects(dirty_rects)) {
+        std::lock_guard<std::mutex> dirty_lock(dirty_rects_mutex_);
+        latest_dirty_rects_ = std::move(dirty_rects);
+      }
     }
 
     const auto build_frame_bounds = [&]() -> WgcFrameBoundsMetadata {

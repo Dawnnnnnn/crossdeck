@@ -20,8 +20,12 @@
 #include <dxgi1_5.h>
 #include <wrl.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace Microsoft {
 namespace WRL {
@@ -39,6 +43,28 @@ struct VirtualMonitorMode {
   DWORD Width = 0;
   DWORD Height = 0;
   DWORD VSync = 0;  // Refresh rate in millihertz (e.g. 60000 = 60 Hz)
+};
+
+struct CommittedMonitorMode {
+  bool Active = false;
+  DWORD Width = 0;
+  DWORD Height = 0;
+  DWORD VSyncNumerator = 0;
+  DWORD VSyncDenominator = 1;
+  UINT WireColorSpace = 0;
+  UINT WireBitsPerComponent = 0;
+};
+
+struct HardwareCursorSnapshot {
+  bool Visible = false;
+  bool PositionValid = false;
+  INT X = 0;
+  INT Y = 0;
+  UINT ShapeId = 0;
+  UINT PositionId = 0;
+  UINT SdrWhiteLevel = 0;
+  UINT Width = 0;
+  UINT Height = 0;
 };
 
 struct Direct3DDevice {
@@ -86,7 +112,9 @@ class IndirectMonitorContext {
 
   uint8_t* pEdidData = nullptr;
   VirtualMonitorMode preferredMode{};
+  CommittedMonitorMode committedMode{};
   IDDCX_ADAPTER m_Adapter = nullptr;
+  mutable std::mutex m_modeMutex;
 
   explicit IndirectMonitorContext(_In_ IDDCX_MONITOR monitor);
   virtual ~IndirectMonitorContext();
@@ -99,13 +127,26 @@ class IndirectMonitorContext {
                        const LUID& renderAdapter,
                        HANDLE newFrameEvent);
   void UnassignSwapChain();
+  void RecordCommittedMode(const CommittedMonitorMode& mode);
+  VirtualMonitorMode GetPreferredMode() const;
+  void SetPreferredMode(const VirtualMonitorMode& mode);
+  NTSTATUS UpdateDynamicTargetModes(const VirtualMonitorMode& newPreferredMode);
 
   IDDCX_MONITOR GetMonitor() const;
 
  private:
+  void StartHardwareCursorConsumer(IDDCX_MONITOR monitorObject);
+  void StopHardwareCursorConsumer();
+  void RunHardwareCursorLoop(IDDCX_MONITOR monitorObject);
+
   IDDCX_MONITOR m_Monitor = nullptr;
   std::unique_ptr<SwapChainProcessor> m_ProcessingThread;
   Microsoft::WRL::Wrappers::Event m_hCursorEvent;
+  Microsoft::WRL::Wrappers::Event m_hCursorTerminateEvent;
+  std::atomic<bool> m_cursorStop{false};
+  std::thread m_cursorThread;
+  mutable std::mutex m_cursorStateMutex;
+  HardwareCursorSnapshot m_cursorState{};
 };
 
 class IndirectDeviceContext {

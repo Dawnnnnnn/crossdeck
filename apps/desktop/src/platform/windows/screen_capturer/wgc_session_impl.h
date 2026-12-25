@@ -10,7 +10,9 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <vector>
 
+#include "hdr_capture.h"
 #include "wgc_session.h"
 
 namespace crossdesk {
@@ -58,6 +60,13 @@ class WgcSessionImpl : public WgcSession {
   void RegisterObserver(wgc_session_observer* observer) override;
   void SetNativeOutput(bool enabled) override;
   void SetSoftwareDevice(bool enabled) override;
+  void SetTrueColor444Enabled(bool enabled) override;
+  bool SupportsTrueColor444() const override;
+  void SetHdrPassthroughEnabled(bool enabled) override;
+  bool IsCurrentDisplayHdr() const override;
+  bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const override;
+  bool ConsumeLatestDirtyRects(std::vector<CaptureDirtyRect>& out) override;
 
   int Start(bool show_cursor) override;
   int Stop() override;
@@ -83,6 +92,20 @@ class WgcSessionImpl : public WgcSession {
   bool ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
   bool ConsumeMainFrameForCompositeLocked(
       const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
+  void UpdatePublishedHdrState(const HdrOutputInfo& info);
+  void StoreDirtyRects(std::vector<CaptureDirtyRect> rects);
+  void ClearDirtyRects();
+  bool ExtractFrameDirtyRectsLocked(
+      const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame,
+      int32_t frame_width, int32_t frame_height,
+      std::vector<CaptureDirtyRect>& out_rects, bool* out_empty_frame);
+  bool DeliverP010TextureLocked(
+      ID3D11Texture2D* fp16_texture, bool has_frame_bounds, int32_t frame_left,
+      int32_t frame_top, int32_t frame_bounds_width,
+      int32_t frame_bounds_height, bool has_popup,
+      const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame*
+          close_after_copy,
+      bool* frame_closed_out);
   bool DeliverSdrTextureLocked(
       ID3D11Texture2D* sdr_texture, bool has_frame_bounds, int32_t frame_left,
       int32_t frame_top, int32_t frame_bounds_width,
@@ -113,13 +136,24 @@ class WgcSessionImpl : public WgcSession {
   bool is_hardware_device_ = false;
   UINT d3d11_vendor_id_ = 0;
   bool frame_failure_reported_ = false;
+  bool dirty_region_report_only_enabled_ = false;
+  bool has_delivered_initial_frame_ = false;
   std::atomic<bool> window_closed_{false};
+  std::atomic<bool> true_color_444_enabled_{false};
+  std::atomic<bool> hdr_passthrough_enabled_{false};
+  std::atomic<bool> gpu_444_available_{false};
+  std::atomic<bool> current_display_hdr_{false};
   int applied_fps_ = 0;
   int applied_refresh_hz_ = -1;
   int display_refresh_hz_ = 0;
   std::chrono::steady_clock::time_point repeat_after_{};
   std::chrono::steady_clock::time_point next_hdr_check_{};
+  HdrOutputInfo hdr_output_info_{};
   float hdr_white_scale_ = 0;
+  mutable std::mutex hdr_state_mutex_;
+  HdrOutputInfo published_hdr_info_{};
+  mutable std::mutex dirty_rects_mutex_;
+  std::vector<CaptureDirtyRect> latest_dirty_rects_;
   std::unique_ptr<HdrToneMapper> hdr_tone_mapper_;
   std::unique_ptr<WgcWindowCompositor> window_compositor_;
   Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device_;

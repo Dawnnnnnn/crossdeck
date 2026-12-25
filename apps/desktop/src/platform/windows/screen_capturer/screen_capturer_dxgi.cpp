@@ -100,6 +100,68 @@ MiniRtcHdrMetadata MakeHdrMetadata(const HdrOutputInfo& info) {
   return meta;
 }
 
+int DxgiRotationToDegrees(DXGI_MODE_ROTATION rotation) {
+  switch (rotation) {
+    case DXGI_MODE_ROTATION_ROTATE90:
+      return 90;
+    case DXGI_MODE_ROTATION_ROTATE180:
+      return 180;
+    case DXGI_MODE_ROTATION_ROTATE270:
+      return 270;
+    default:
+      return 0;
+  }
+}
+
+void ExtractDxgiFrameDirtyRects(IDXGIOutputDuplication* duplication,
+                                UINT total_metadata_bytes, UINT surface_width,
+                                UINT surface_height,
+                                DXGI_MODE_ROTATION rotation,
+                                std::vector<uint8_t>& scratch_buffer,
+                                std::vector<CaptureDirtyRect>& out_rects) {
+  out_rects.clear();
+  const int rotation_deg = DxgiRotationToDegrees(rotation);
+  const bool swap_axes = (rotation_deg == 90 || rotation_deg == 270);
+  const int32_t out_w =
+      static_cast<int32_t>((swap_axes ? surface_height : surface_width) & ~1u);
+  const int32_t out_h =
+      static_cast<int32_t>((swap_axes ? surface_width : surface_height) & ~1u);
+  if (out_w <= 0 || out_h <= 0) return;
+
+  if (duplication && total_metadata_bytes >= sizeof(RECT)) {
+    if (scratch_buffer.size() < total_metadata_bytes) {
+      scratch_buffer.resize(total_metadata_bytes);
+    }
+    UINT dirty_bytes = 0;
+    const HRESULT hr = duplication->GetFrameDirtyRects(
+        static_cast<UINT>(scratch_buffer.size()),
+        reinterpret_cast<RECT*>(scratch_buffer.data()), &dirty_bytes);
+    if (SUCCEEDED(hr) && dirty_bytes >= sizeof(RECT)) {
+      const size_t rect_count = dirty_bytes / sizeof(RECT);
+      const auto* rects = reinterpret_cast<const RECT*>(scratch_buffer.data());
+      std::vector<CaptureDirtyRect> raw;
+      raw.reserve(rect_count);
+      const int32_t src_w = static_cast<int32_t>(surface_width);
+      const int32_t src_h = static_cast<int32_t>(surface_height);
+      for (size_t i = 0; i < rect_count; ++i) {
+        CaptureDirtyRect r{static_cast<int32_t>(rects[i].left),
+                           static_cast<int32_t>(rects[i].top),
+                           static_cast<int32_t>(rects[i].right),
+                           static_cast<int32_t>(rects[i].bottom)};
+        if (rotation_deg != 0) {
+          r = RotateDirtyRect(r, src_w, src_h, rotation_deg);
+        }
+        if (!r.empty()) raw.push_back(r);
+      }
+      NormalizeAndMergeDirtyRects(raw, out_w, out_h, out_rects);
+    }
+  }
+
+  if (out_rects.empty()) {
+    out_rects.push_back({0, 0, out_w, out_h});
+  }
+}
+
 }  // namespace
 
 struct ScreenCapturerDxgi::FrameCursor {
@@ -205,6 +267,26 @@ bool ScreenCapturerDxgi::GetCurrentDisplayHdrMetadata(
   return info.is_hdr;
 }
 
+void ScreenCapturerDxgi::StoreLatestDirtyRects(
+    std::vector<CaptureDirtyRect> rects) {
+  std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+  latest_dirty_rects_ = std::move(rects);
+}
+
+void ScreenCapturerDxgi::ClearLatestDirtyRects() {
+  std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+  latest_dirty_rects_.clear();
+}
+
+bool ScreenCapturerDxgi::ConsumeLatestDirtyRects(
+    std::vector<CaptureDirtyRect>& out) {
+  out.clear();
+  std::lock_guard<std::mutex> lock(dirty_rects_mutex_);
+  if (latest_dirty_rects_.empty()) return false;
+  out.swap(latest_dirty_rects_);
+  return true;
+}
+
 int ScreenCapturerDxgi::Destroy() {
   Stop();
   ReleaseDuplication();
@@ -293,6 +375,7 @@ int ScreenCapturerDxgi::Pause(int monitor_index) {
   std::lock_guard lock(switch_mutex_);
   paused_ = true;
   pending_readbacks_ = 0;
+  ClearLatestDirtyRects();
   ++duplication_generation_;
   return 0;
 }
@@ -584,6 +667,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
 
 void ScreenCapturerDxgi::ReleaseDuplication() {
   ++duplication_generation_;
+  ClearLatestDirtyRects();
   gpu_frames_.reset();
   hdr_tone_mapper_.reset();
   hdr_output_info_ = {};
@@ -1421,6 +1505,18 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (cursor_probe_deadline)
       LOG_DEBUG("DXGI: confirmed cursor-free present on monitor {}", frame_monitor);
     cursor_probe_deadline.reset();
+
+    D3D11_TEXTURE2D_DESC acq_desc{};
+    acquired_tex->GetDesc(&acq_desc);
+    {
+      std::vector<CaptureDirtyRect> frame_dirty_rects;
+      ExtractDxgiFrameDirtyRects(duplication_.Get(),
+                                 frame_info.TotalMetadataBufferSize,
+                                 acq_desc.Width, acq_desc.Height, rotation_,
+                                 dirty_rect_buffer_, frame_dirty_rects);
+      StoreLatestDirtyRects(std::move(frame_dirty_rects));
+    }
+
     const bool want_hdr_passthrough =
         hdr_white_scale_ > 0 &&
         hdr_passthrough_.load(std::memory_order_acquire) &&
@@ -1428,8 +1524,6 @@ void ScreenCapturerDxgi::CaptureLoop() {
         (!wmf_demand_ || wmf_demand_->TryNative()) &&
         !gpu_frames_->IsP010Disabled();
     if (want_hdr_passthrough) {
-      D3D11_TEXTURE2D_DESC acq_desc{};
-      acquired_tex->GetDesc(&acq_desc);
       if (acq_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         cached_gpu.Reset();
         clean_cpu_from_gpu = false;

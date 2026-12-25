@@ -54,6 +54,14 @@ struct CrossDeskWgcWindowState {
   bool has_popup;
 };
 
+// POD dirty rectangle exchanged across the wgc_plugin.dll C ABI boundary.
+struct CrossDeskCaptureDirtyRect {
+  int32_t left;
+  int32_t top;
+  int32_t right;
+  int32_t bottom;
+};
+
 CROSSDESK_WGC_PLUGIN_API crossdesk::ScreenCapturer*
 CrossDeskCreateWgcCapturer();
 CROSSDESK_WGC_PLUGIN_API void CrossDeskDestroyWgcCapturer(
@@ -83,6 +91,17 @@ CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcNativeOutput(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcSoftwareDevice(
     crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskSetWgcTrueColor444(
+    crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskSupportsWgcTrueColor444(
+    crossdesk::ScreenCapturer* capturer);
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskSetWgcHdrPassthrough(
+    crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskGetWgcHdrMetadata(
+    crossdesk::ScreenCapturer* capturer, MiniRtcHdrMetadata* out_metadata);
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskConsumeWgcDirtyRects(
+    crossdesk::ScreenCapturer* capturer, CrossDeskCaptureDirtyRect* out_rects,
+    uint32_t capacity, uint32_t* out_count);
 }
 
 namespace crossdesk {

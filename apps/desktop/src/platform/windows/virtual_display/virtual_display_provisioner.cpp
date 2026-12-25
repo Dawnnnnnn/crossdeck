@@ -342,7 +342,22 @@ bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
   if (active_.load(std::memory_order_relaxed)) {
     if (active_backend_ == VirtualDisplayBackendKind::kCrossDeckVda &&
         vda_lease_ && vda_lease_->Active() && CountCrossDeckVdaMonitors() > 0) {
-      return ApplyManagedVirtualDisplayMode(mode, error);
+      if (ApplyManagedVirtualDisplayMode(mode, error)) {
+        return true;
+      }
+      std::string update_err;
+      if (vda_lease_->UpdateModes(mode.width, mode.height, refresh_hz,
+                                  &update_err)) {
+        const ULONGLONG deadline = GetTickCount64() + 800u;
+        while (true) {
+          if (ApplyManagedVirtualDisplayMode(mode, error)) {
+            return true;
+          }
+          if (Cancelled() || GetTickCount64() >= deadline) break;
+          Sleep(50u);
+        }
+      }
+      return false;
     }
     if (active_backend_ != VirtualDisplayBackendKind::kCrossDeckVda &&
         CountUsbmmiddMonitors() > 0) {
@@ -820,6 +835,47 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
     if (applied_width) *applied_width = applied.width;
     if (applied_height) *applied_height = applied.height;
     return true;
+  };
+
+  backend.update_virtual_display_modes =
+      [](const std::shared_ptr<void>& token, const std::string& device_utf8,
+         int width, int height, int refresh_hz, int* applied_width,
+         int* applied_height, std::string* error) -> bool {
+    auto ownership = std::static_pointer_cast<AdaptiveVirtualOwnership>(token);
+    if (!ownership || !ownership->vda_lease || !ownership->vda_lease->Active()) {
+      if (error) *error = "vda_lease_unavailable";
+      return false;
+    }
+    const std::wstring device = Utf8ToWideLocal(device_utf8);
+    if (device.empty()) {
+      if (error) *error = "invalid_virtual_device";
+      return false;
+    }
+    std::string ioctl_err;
+    if (!ownership->vda_lease->UpdateModes(width, height, refresh_hz,
+                                           &ioctl_err)) {
+      if (error) *error = ioctl_err;
+      return false;
+    }
+    // Wait briefly for Windows display mode table to publish the new target
+    // mode emitted by IddCxMonitorUpdateModes2, then apply in place.
+    const ULONGLONG deadline = GetTickCount64() + 800u;
+    while (true) {
+      VirtualDisplayMode applied{};
+      std::string mode_err;
+      if (ApplyManagedVirtualDisplayModeOnDevice(device, {width, height},
+                                                 &applied, &mode_err) &&
+          applied.width == width && applied.height == height) {
+        if (applied_width) *applied_width = applied.width;
+        if (applied_height) *applied_height = applied.height;
+        return true;
+      }
+      if (GetTickCount64() >= deadline) {
+        if (error) *error = mode_err.empty() ? "vda_mode_settle_timeout" : mode_err;
+        return false;
+      }
+      Sleep(50u);
+    }
   };
 
   backend.release_virtual_display =
