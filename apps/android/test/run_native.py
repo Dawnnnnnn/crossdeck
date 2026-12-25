@@ -27,5 +27,13 @@ with tempfile.TemporaryDirectory(prefix='crossdesk-android-protocol-') as tempor
                     str(ANDROID / 'test/native/video_pipeline_test.cpp'),
                     '-o', str(video_test)], check=True)
     subprocess.run([str(video_test)], check=True, timeout=10)
+    audio_test = Path(temporary) / 'audio-output-test'
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-pthread',
+                    '-I' + str(ANDROID / 'test/native/stubs'),
+                    '-I' + str(ANDROID / 'native'),
+                    str(ANDROID / 'test/native/audio_output_test.cpp'),
+                    '-o', str(audio_test)], check=True)
+    subprocess.run([str(audio_test)], check=True, timeout=10)
 print('PASS: Android video settings / desktop wire round-trip and native network fields')
 print('PASS: long video latency, invalid clocks, latest-frame rendering and shutdown')
+print('PASS: native AAudio lock-free SPSC ring buffer, gain ramp, fallback and hotplug reconnect')

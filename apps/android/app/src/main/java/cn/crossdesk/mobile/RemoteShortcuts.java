@@ -78,8 +78,8 @@ final class RemoteShortcuts {
     }
     List<String> pins(String os){
         List<String> result=new ArrayList<>();String stored=preferences.getString("pins_"+platform(os),null);
-        if(stored==null)stored="[\"esc\",\"tab\",\"copy\",\"paste\"]";
-        try{JSONArray array=new JSONArray(stored);for(int i=0;i<array.length()&&result.size()<MAX_PINNED;i++){String id=array.optString(i);if(!id.isEmpty()&&!result.contains(id))result.add(id);}}catch(Exception ignored){result.addAll(Arrays.asList("esc","tab","copy","paste"));}
+        if(stored==null)stored="[\"esc\",\"tab\",\"copy\",\"paste\",\"undo\",\"all\",\"switch\",\"desktop\"]";
+        try{JSONArray array=new JSONArray(stored);for(int i=0;i<array.length()&&result.size()<MAX_PINNED;i++){String id=array.optString(i);if(!id.isEmpty()&&!result.contains(id))result.add(id);}}catch(Exception ignored){result.addAll(Arrays.asList("esc","tab","copy","paste","undo","all","switch","desktop"));}
         List<Item> available=items(os);result.removeIf(id->available.stream().noneMatch(item->item.id.equals(id)));
         return result;
     }

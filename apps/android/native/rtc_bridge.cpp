@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <vector>
 #include "controller_protocol.h"
+#include "audio_output.h"
 #include "microphone_input.h"
 #include <mobile_game_input.h>
 #include <mobile_game_layout.h>
@@ -98,6 +99,7 @@ struct Session {
             cursor_method = nullptr, rumble_method = nullptr;
   std::array<bool, kMaxGamepadSlots> active_gamepads{};
   std::array<uint32_t, kMaxGamepadSlots> gamepad_sequences{};
+  android_controller::AudioOutput audio_output;
   mobile_controller::MobileMicrophone<android_controller::MicrophoneInput> microphone;
   mobile_controller::DirectConnection direct;
   mobile_controller::WindowsUnlock windows_unlock;
@@ -328,6 +330,7 @@ struct Session {
     width = height = 0;
   }
   ~Session() {
+    audio_output.SetEnabled(false);
     microphone.Stop();
     // API calls and destruction share the Java RTC executor. Release any
     // delivered input even when queued Java key-up events were cancelled.
@@ -386,6 +389,7 @@ struct Session {
       else MiniRtcLeaveConnection(ctrl, remote.c_str());
       MiniRtcDestroyPeer(&ctrl);
     }
+    audio_output.Stop();
     if (identity) MiniRtcDestroyPeer(&identity);
     Environment scope;
     Surface(scope.env, nullptr);
@@ -592,6 +596,7 @@ void Audio(const char* data, size_t size, const char*, size_t,
   auto* ctx = static_cast<CallbackContext*>(user);
   auto* s = ctx->owner;
   if (!ctx->controller || s->stopping || !data || !size || size > 23040) return;
+  if (s->audio_output.Push(data, size)) return;
   Environment scope;
   if (!scope.env) return;
   auto bytes = scope.env->NewByteArray(size);
@@ -1564,6 +1569,29 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nNetworkChanged)(
         session->route_preference.load(std::memory_order_acquire) == MiniRtcRouteAuto) {
       MiniRtcRestartP2pPunch(ctrl);
     }
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nAudioStart)(JNIEnv*, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || s->stopping.load(std::memory_order_acquire)) return JNI_FALSE;
+  return s->audio_output.Start() ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nAudioStop)(JNIEnv*, jclass, jlong handle) {
+  if (auto* s = From(handle)) s->audio_output.Stop();
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nAudioSetEnabled)(
+    JNIEnv*, jclass, jlong handle, jboolean enabled) {
+  if (auto* s = From(handle)) s->audio_output.SetEnabled(enabled != JNI_FALSE);
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nAudioSetVolume)(
+    JNIEnv*, jclass, jlong handle, jfloat volume) {
+  if (auto* s = From(handle)) s->audio_output.SetVolume(volume);
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nAudioSetFocusState)(
+    JNIEnv*, jclass, jlong handle, jboolean paused, jfloat duck_gain) {
+  if (auto* s = From(handle)) {
+    s->audio_output.SetFocusState(paused != JNI_FALSE, duck_gain);
   }
 }
 

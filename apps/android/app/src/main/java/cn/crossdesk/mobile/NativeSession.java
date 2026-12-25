@@ -85,7 +85,8 @@ final class NativeSession implements AutoCloseable {
     static final String SESSION_PROXY_PREFERENCE = "proxyRemoteSession";
     static final String FORCE_RELAY_PREFERENCE = "forceRelay";
     final boolean proxyRemoteSession;
-    private final boolean forceRelay;
+    private boolean forceRelay;
+    void setForceRelayOverride(boolean value) { if (value) forceRelay = true; }
     private final int preferredVideoCodec;
     private final String host, scope;
     private final boolean direct;
@@ -601,9 +602,47 @@ final class NativeSession implements AutoCloseable {
                 scheduleFirstFrameRetry(Math.min(8, delaySeconds * 2));
         }, delaySeconds, TimeUnit.SECONDS);
     }
+    static final String AUDIO_VOLUME_PREFERENCE = "audioVolume";
     private volatile AudioPlayer audio;
+    private volatile float audioVolume = 1.0f;
     private AudioPlayer createAudioPlayer() {
-        return new AudioPlayer(context, () -> ui(() -> listener.audioPausedByNoisy()));
+        AudioPlayer.NativeAudioBridge bridge = new AudioPlayer.NativeAudioBridge() {
+            @Override public boolean start() {
+                synchronized (handleLock) {
+                    return !closed && handle != 0 && nAudioStart(handle);
+                }
+            }
+            @Override public void stop() {
+                synchronized (handleLock) {
+                    if (handle != 0) nAudioStop(handle);
+                }
+            }
+            @Override public void setEnabled(boolean enabled) {
+                synchronized (handleLock) {
+                    if (handle != 0) nAudioSetEnabled(handle, enabled);
+                }
+            }
+            @Override public void setVolume(float volume) {
+                synchronized (handleLock) {
+                    if (handle != 0) nAudioSetVolume(handle, volume);
+                }
+            }
+            @Override public void setFocusState(boolean paused, float duckGain) {
+                synchronized (handleLock) {
+                    if (handle != 0) nAudioSetFocusState(handle, paused, duckGain);
+                }
+            }
+        };
+        return new AudioPlayer(context, () -> ui(() -> listener.audioPausedByNoisy()), bridge, audioVolume);
+    }
+    void setAudioVolume(float volume) {
+        float clamped = Float.isFinite(volume) ? Math.max(0.0f, Math.min(1.0f, volume)) : 1.0f;
+        audioVolume = clamped;
+        AudioPlayer player = audio;
+        if (player != null) player.setVolume(clamped);
+    }
+    float getAudioVolume() {
+        return audioVolume;
     }
     private final SessionDocuments documents;
     private volatile boolean supportsFileBrowser;
@@ -646,6 +685,7 @@ final class NativeSession implements AutoCloseable {
         cacheDirectory = this.context.getCacheDir().getAbsolutePath();
         this.host = host; this.port = port; this.remote = remote; this.password = password;
         settings = this.context.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        audioVolume = Math.max(0, Math.min(100, settings.getInt(AUDIO_VOLUME_PREFERENCE, 100))) / 100.0f;
         forceRelay = settings.getBoolean(FORCE_RELAY_PREFERENCE, false);
         preferredVideoCodec = Math.max(0, Math.min(3, settings.getInt(PREFERRED_VIDEO_CODEC_PREFERENCE, 0)));
         proxyRemoteSession = settings.getBoolean(SESSION_PROXY_PREFERENCE, false);
@@ -1634,5 +1674,10 @@ final class NativeSession implements AutoCloseable {
     private static native void nSurface(long handle, Surface surface);
     private static native void nVerifySignaling(long handle, boolean afterBackground);
     private static native void nNetworkChanged(long handle, boolean hasActiveNetwork);
+    private static native boolean nAudioStart(long handle);
+    private static native void nAudioStop(long handle);
+    private static native void nAudioSetEnabled(long handle, boolean enabled);
+    private static native void nAudioSetVolume(long handle, float volume);
+    private static native void nAudioSetFocusState(long handle, boolean paused, float duckGain);
     private static native void nDestroy(long handle);
 }

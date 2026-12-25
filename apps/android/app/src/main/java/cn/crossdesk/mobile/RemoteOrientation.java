@@ -6,6 +6,8 @@ import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 
 final class RemoteOrientation {
+    enum Mode { AUTO, LANDSCAPE, PORTRAIT }
+
     private static final String AUTO_ROTATE = "autoRotate";
     private static final String LOCKED_LANDSCAPE = "lockedLandscape";
 
@@ -18,6 +20,37 @@ final class RemoteOrientation {
         // A saved autoRotate=false had no direction. Only the older explicit landscape option implies landscape.
         return profile.getBoolean(LOCKED_LANDSCAPE,
                 !profile.contains(AUTO_ROTATE) && global.getBoolean("autoLandscape", false));
+    }
+
+    static Mode mode(SharedPreferences profile, SharedPreferences global) {
+        if (enabled(profile, global)) return Mode.AUTO;
+        return lockedLandscape(profile, global) ? Mode.LANDSCAPE : Mode.PORTRAIT;
+    }
+
+    static void setMode(SharedPreferences profile, Mode mode) {
+        Mode target = mode == null ? Mode.AUTO : mode;
+        profile.edit()
+                .putBoolean(AUTO_ROTATE, target == Mode.AUTO)
+                .putBoolean(LOCKED_LANDSCAPE, target == Mode.LANDSCAPE)
+                .apply();
+    }
+
+    static Mode flipOrientation(Activity activity, SharedPreferences profile, SharedPreferences global) {
+        Mode current = mode(profile, global);
+        Mode next;
+        if (current == Mode.LANDSCAPE) {
+            next = Mode.PORTRAIT;
+        } else if (current == Mode.PORTRAIT) {
+            next = Mode.LANDSCAPE;
+        } else {
+            next = isLandscape(activity) ? Mode.PORTRAIT : Mode.LANDSCAPE;
+        }
+        setMode(profile, next);
+        return next;
+    }
+
+    static String[] modeLabels() {
+        return new String[]{L10n.tr("自动"), L10n.tr("横屏"), L10n.tr("竖屏")};
     }
 
     static void copyDefaults(SharedPreferences global, SharedPreferences.Editor profile) {
@@ -39,17 +72,15 @@ final class RemoteOrientation {
         int orientation;
         if (!fullScreenPhone) {
             orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
-        } else if (enabled(profile, global)) {
-            // Rotate this session independently of the phone's rotation lock.
-            orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
         } else {
-            boolean landscape = lockedLandscape(profile, global);
-            if (landscape == isLandscape(activity)) {
-                // Keep the current side, including reverse landscape.
-                orientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
+            Mode current = mode(profile, global);
+            if (current == Mode.AUTO) {
+                // Rotate this session independently of the phone's rotation lock.
+                orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+            } else if (current == Mode.LANDSCAPE) {
+                orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
             } else {
-                // Restore the saved direction after reconnecting or leaving multi-window mode.
-                orientation = landscape ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
             }
         }
         if (activity.getRequestedOrientation() != orientation) activity.setRequestedOrientation(orientation);

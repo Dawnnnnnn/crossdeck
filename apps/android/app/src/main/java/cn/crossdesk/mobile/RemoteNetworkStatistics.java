@@ -370,4 +370,71 @@ final class RemoteNetworkStatistics {
         return !Double.isFinite(value) || value < 0 ? "—"
                 : value < 1 ? "<1 ms" : String.format(Locale.ROOT, "%.0f ms", value);
     }
+
+    enum StutterCause { NONE, NETWORK, DECODE }
+
+    /**
+     * Evaluates 1 Hz statistics snapshots and surfaces a human-readable attribution
+     * only after 5 consecutive degraded seconds so transient spikes never nag.
+     */
+    static final class StutterDetector {
+        private static final int TRIGGER_SECONDS = 5;
+        private static final double HIGH_RTT_MS = 120.0;
+        private static final double HIGH_LOSS_RATE = 0.03;
+        private static final double HIGH_DECODE_LATENCY_MS = 100.0;
+        private static final double LOW_RTT_FOR_DECODE_MS = 80.0;
+        private static final long DEFAULT_COOLDOWN_MS = 60_000L;
+
+        private int networkBadSeconds;
+        private int decodeBadSeconds;
+        private long suppressedUntilMs;
+        private boolean permanentlyDismissed;
+
+        void reset() {
+            networkBadSeconds = 0;
+            decodeBadSeconds = 0;
+            suppressedUntilMs = 0;
+            permanentlyDismissed = false;
+        }
+
+        void dismiss(long nowMs, boolean permanent) {
+            networkBadSeconds = 0;
+            decodeBadSeconds = 0;
+            if (permanent) permanentlyDismissed = true;
+            else suppressedUntilMs = nowMs + DEFAULT_COOLDOWN_MS;
+        }
+
+        StutterCause observe(Snapshot snapshot, int targetFps, long nowMs) {
+            if (permanentlyDismissed || snapshot == null || nowMs < suppressedUntilMs) {
+                return StutterCause.NONE;
+            }
+            double videoLoss = snapshot.report != null && snapshot.report.traffic[0] != null
+                    ? snapshot.report.traffic[0].loss : Double.NaN;
+            boolean highRtt = Double.isFinite(snapshot.rtt) && snapshot.rtt > HIGH_RTT_MS;
+            boolean highLoss = Double.isFinite(videoLoss) && videoLoss > HIGH_LOSS_RATE;
+            boolean networkBad = highRtt || highLoss;
+
+            boolean highDecodeLatency = Double.isFinite(snapshot.latency)
+                    && snapshot.latency > HIGH_DECODE_LATENCY_MS
+                    && (!Double.isFinite(snapshot.rtt) || snapshot.rtt < LOW_RTT_FOR_DECODE_MS);
+            boolean lowFps = targetFps >= 60 && snapshot.fps > 0
+                    && snapshot.fps < Math.round(targetFps * 0.6f);
+            boolean decodeBad = !networkBad && (highDecodeLatency || lowFps);
+
+            if (networkBad) {
+                networkBadSeconds++;
+                decodeBadSeconds = 0;
+            } else if (decodeBad) {
+                decodeBadSeconds++;
+                networkBadSeconds = 0;
+            } else {
+                networkBadSeconds = 0;
+                decodeBadSeconds = 0;
+            }
+
+            if (networkBadSeconds >= TRIGGER_SECONDS) return StutterCause.NETWORK;
+            if (decodeBadSeconds >= TRIGGER_SECONDS) return StutterCause.DECODE;
+            return StutterCause.NONE;
+        }
+    }
 }

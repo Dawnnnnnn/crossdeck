@@ -276,6 +276,25 @@ final class MobileUi {
                     hiddenEye.cubicTo(7,20,13,21,18,17);
                     hiddenEye.moveTo(10,10);hiddenEye.cubicTo(8,13,11,16,14,14);
                     c.drawPath(hiddenEye,paint);path(c,3,3,21,21);break;
+                case "power":
+                    c.drawArc(4.5f,5.5f,19.5f,20.5f,-50,280,false,paint);
+                    c.drawLine(12,3,12,11,paint);break;
+                case "touch":
+                    c.drawCircle(12,10,3.2f,paint);
+                    c.drawArc(5,3,19,17,-150,120,false,paint);
+                    path(c,12,13.5f,12,21);break;
+                case "shortcuts":
+                    c.drawRoundRect(2,7,22,17,3,3,paint);
+                    c.drawLine(6,12,9,12,paint);c.drawLine(11,12,14,12,paint);c.drawLine(16,12,18,12,paint);break;
+                case "shield":
+                    Path shield=new Path();
+                    shield.moveTo(12,2.5f);shield.lineTo(19.5f,5.5f);shield.lineTo(19.5f,11.5f);
+                    shield.quadTo(19.5f,17.5f,12,21.5f);shield.quadTo(4.5f,17.5f,4.5f,11.5f);
+                    shield.lineTo(4.5f,5.5f);shield.close();
+                    c.drawPath(shield,paint);break;
+                case "search":
+                    c.drawCircle(10.5f,10.5f,6.5f,paint);
+                    c.drawLine(15.5f,15.5f,20.5f,20.5f,paint);break;
                 default:c.drawCircle(12,12,9,paint);path(c,12,10,12,17);c.drawPoint(12,6,paint);
             }c.restore();
         }

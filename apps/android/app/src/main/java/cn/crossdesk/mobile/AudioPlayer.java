@@ -16,19 +16,29 @@ import java.util.ArrayDeque;
 import java.util.concurrent.TimeUnit;
 
 final class AudioPlayer implements AutoCloseable {
+    interface NativeAudioBridge {
+        boolean start();
+        void stop();
+        void setEnabled(boolean enabled);
+        void setVolume(float volume);
+        void setFocusState(boolean paused, float duckGain);
+    }
+
     private static final int SAMPLE_RATE = 48_000;
     private static final int CHANNEL_COUNT = 2;
     private static final int CHANNEL_MASK = AudioFormat.CHANNEL_OUT_STEREO;
     private static final int BYTES_PER_FRAME = CHANNEL_COUNT * 2;
     private static final int START_FRAMES = SAMPLE_RATE * 12 / 1000;
     private static final int MAX_QUEUED_BYTES = SAMPLE_RATE * BYTES_PER_FRAME * 80 / 1000;
-    private static final float NORMAL_VOLUME = 1.0f;
-    private static final float DUCKED_VOLUME = 0.2f;
+    private static final float NORMAL_DUCK = 1.0f;
+    private static final float DUCKED_GAIN = 0.2f;
 
     private final Context appContext;
     private final AudioManager audioManager;
     private final AudioFocusRequest focusRequest;
     private final Runnable onBecomingNoisy;
+    private final NativeAudioBridge nativeBridge;
+    private final boolean nativeActive;
     private final Object focusLock = new Object();
     private boolean receiverRegistered;
     private boolean hasFocus;
@@ -37,10 +47,11 @@ final class AudioPlayer implements AutoCloseable {
     private int queuedBytes;
     private boolean enabled = true;
     private boolean focusPaused;
-    private volatile float volume = NORMAL_VOLUME;
+    private volatile float userVolume = 1.0f;
+    private volatile float focusDuck = NORMAL_DUCK;
     private volatile boolean closed;
     private volatile long generation;
-    private final Thread thread = new Thread(this::play, "CrossDeck audio");
+    private final Thread thread;
 
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -49,6 +60,7 @@ final class AudioPlayer implements AutoCloseable {
                 if (closed || !enabled) return;
                 focusPaused = true;
                 invalidate();
+                syncNativeFocusLocked();
             }
             abandonFocus();
             if (onBecomingNoisy != null) onBecomingNoisy.run();
@@ -56,12 +68,18 @@ final class AudioPlayer implements AutoCloseable {
     };
 
     AudioPlayer() {
-        this(null, null);
+        this(null, null, null, 1.0f);
     }
 
     AudioPlayer(Context context, Runnable onBecomingNoisy) {
+        this(context, onBecomingNoisy, null, 1.0f);
+    }
+
+    AudioPlayer(Context context, Runnable onBecomingNoisy, NativeAudioBridge nativeBridge, float initialVolume) {
         this.appContext = context == null ? null : context.getApplicationContext();
         this.onBecomingNoisy = onBecomingNoisy;
+        this.nativeBridge = nativeBridge;
+        this.userVolume = clampVolume(initialVolume);
         this.audioManager = appContext == null ? null : appContext.getSystemService(AudioManager.class);
         this.focusRequest = audioManager == null ? null : new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(audioAttributes())
@@ -69,9 +87,33 @@ final class AudioPlayer implements AutoCloseable {
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(this::onAudioFocusChange)
                 .build();
+        boolean startedNative = false;
+        if (nativeBridge != null) {
+            nativeBridge.setVolume(this.userVolume);
+            nativeBridge.setEnabled(true);
+            nativeBridge.setFocusState(false, NORMAL_DUCK);
+            startedNative = nativeBridge.start();
+        }
+        this.nativeActive = startedNative;
+        this.thread = nativeActive ? null : new Thread(this::play, "CrossDeck audio");
         registerNoisyReceiver();
         requestFocus();
-        thread.start();
+        if (this.thread != null) this.thread.start();
+    }
+
+    private static float clampVolume(float value) {
+        if (!Float.isFinite(value)) return 1.0f;
+        return Math.max(0.0f, Math.min(1.0f, value));
+    }
+
+    boolean isNativeActive() {
+        return nativeActive;
+    }
+
+    private void syncNativeFocusLocked() {
+        if (nativeActive && nativeBridge != null) {
+            nativeBridge.setFocusState(focusPaused, focusDuck);
+        }
     }
 
     private void registerNoisyReceiver() {
@@ -126,7 +168,8 @@ final class AudioPlayer implements AutoCloseable {
                 synchronized (this) {
                     if (!closed && enabled) {
                         focusPaused = false;
-                        volume = NORMAL_VOLUME;
+                        focusDuck = NORMAL_DUCK;
+                        syncNativeFocusLocked();
                         notifyAll();
                     }
                 }
@@ -136,6 +179,7 @@ final class AudioPlayer implements AutoCloseable {
                     if (!closed) {
                         focusPaused = true;
                         invalidate();
+                        syncNativeFocusLocked();
                     }
                 }
             }
@@ -159,18 +203,21 @@ final class AudioPlayer implements AutoCloseable {
             if (closed) return;
             switch (focusChange) {
                 case AudioManager.AUDIOFOCUS_GAIN -> {
-                    volume = NORMAL_VOLUME;
+                    focusDuck = NORMAL_DUCK;
                     focusPaused = false;
+                    syncNativeFocusLocked();
                     notifyAll();
                 }
                 case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                    volume = DUCKED_VOLUME;
+                    focusDuck = DUCKED_GAIN;
+                    syncNativeFocusLocked();
                     notifyAll();
                 }
                 case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                      AudioManager.AUDIOFOCUS_LOSS -> {
                     focusPaused = true;
                     invalidate();
+                    syncNativeFocusLocked();
                 }
                 default -> {
                 }
@@ -188,7 +235,7 @@ final class AudioPlayer implements AutoCloseable {
     }
 
     synchronized void offer(byte[] pcm) {
-        if (!enabled || focusPaused || closed || pcm == null || pcm.length == 0 ||
+        if (nativeActive || !enabled || focusPaused || closed || pcm == null || pcm.length == 0 ||
                 pcm.length % BYTES_PER_FRAME != 0 || pcm.length > MAX_QUEUED_BYTES) return;
         while (queuedBytes + pcm.length > MAX_QUEUED_BYTES) queuedBytes -= queue.removeFirst().length;
         queue.addLast(pcm);
@@ -198,18 +245,37 @@ final class AudioPlayer implements AutoCloseable {
 
     synchronized boolean isEnabled() { return enabled; }
 
+    float getVolume() { return userVolume; }
+
+    void setVolume(float value) {
+        float clamped = clampVolume(value);
+        synchronized (this) {
+            if (closed) return;
+            userVolume = clamped;
+            if (nativeActive && nativeBridge != null) {
+                nativeBridge.setVolume(clamped);
+            }
+            notifyAll();
+        }
+    }
+
     void setEnabled(boolean value) {
         boolean needsFocus = false;
         synchronized (this) {
             if (closed) return;
             boolean changed = enabled != value;
             enabled = value;
+            if (nativeActive && nativeBridge != null) {
+                nativeBridge.setEnabled(value);
+            }
             if (!value) {
                 focusPaused = false;
                 invalidate();
+                syncNativeFocusLocked();
             } else if (changed || focusPaused) {
                 focusPaused = false;
-                volume = NORMAL_VOLUME;
+                focusDuck = NORMAL_DUCK;
+                syncNativeFocusLocked();
                 needsFocus = true;
             }
         }
@@ -218,6 +284,10 @@ final class AudioPlayer implements AutoCloseable {
         } else if (needsFocus) {
             requestFocus();
         }
+    }
+
+    private float effectiveVolume() {
+        return userVolume * focusDuck;
     }
 
     // Called under this player's monitor. Wake the writer even when no more PCM arrives.
@@ -349,7 +419,7 @@ final class AudioPlayer implements AutoCloseable {
                         continue;
                     }
                 }
-                float targetVolume = volume;
+                float targetVolume = effectiveVolume();
                 if (targetVolume != appliedVolume) {
                     try {
                         track.setVolume(targetVolume);
@@ -382,7 +452,7 @@ final class AudioPlayer implements AutoCloseable {
                 int offset = 0;
                 boolean deadTrack = false;
                 while (offset < data.length && current == generation && !closed) {
-                    float latestVolume = volume;
+                    float latestVolume = effectiveVolume();
                     if (latestVolume != appliedVolume) {
                         try {
                             track.setVolume(latestVolume);
@@ -429,6 +499,9 @@ final class AudioPlayer implements AutoCloseable {
             if (closed) return;
             closed = true;
             invalidate();
+        }
+        if (nativeActive && nativeBridge != null) {
+            nativeBridge.stop();
         }
         unregisterNoisyReceiver();
         abandonFocus();

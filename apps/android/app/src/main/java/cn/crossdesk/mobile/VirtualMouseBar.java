@@ -1,16 +1,18 @@
 package cn.crossdesk.mobile;
 
 import android.annotation.SuppressLint;
-import android.graphics.Color;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -39,6 +41,7 @@ final class VirtualMouseBar extends LinearLayout {
     private final Path[] faces = {new Path(), new Path(), new Path()};
     private int gripPointer = MotionEvent.INVALID_POINTER_ID;
     private int generation;
+    private int wheelHapticTicks;
     private enum WheelMode { IDLE, PENDING, SCROLL, DRAG }
     private WheelMode wheelMode = WheelMode.IDLE;
     private float wheelStartX, wheelRemainder;
@@ -144,6 +147,7 @@ final class VirtualMouseBar extends LinearLayout {
     private void startWheel(float x) {
         wheelStartX = x;
         wheelRemainder = 0;
+        wheelHapticTicks = 0;
         wheelMode = WheelMode.PENDING;
         postDelayed(middleHold, MIDDLE_HOLD_MS);
     }
@@ -151,6 +155,7 @@ final class VirtualMouseBar extends LinearLayout {
     private void beginMiddleDrag() {
         if (wheelMode != WheelMode.PENDING) return;
         wheelMode = WheelMode.DRAG;
+        keys[1].performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         input.virtualButton(MotionEvent.BUTTON_TERTIARY, true);
     }
 
@@ -165,13 +170,22 @@ final class VirtualMouseBar extends LinearLayout {
         }
         int ticks = (int)(wheelRemainder / step);
         // Positive protocol wheel values scroll up; finger-down scrolls down.
-        for (int i = 0; i < Math.min(Math.abs(ticks), 32); i++) input.scroll(ticks > 0 ? -1 : 1);
+        int count = Math.min(Math.abs(ticks), 32);
+        for (int i = 0; i < count; i++) input.scroll(ticks > 0 ? -1 : 1);
+        if (count > 0) {
+            wheelHapticTicks += count;
+            if (wheelHapticTicks >= 3) {
+                wheelHapticTicks %= 3;
+                keys[1].performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            }
+        }
         wheelRemainder -= ticks * step;
     }
 
     private void resetWheel() {
         removeCallbacks(middleHold);
         wheelMode = WheelMode.IDLE;
+        wheelHapticTicks = 0;
     }
 
     @SuppressLint("ClickableViewAccessibility") // Touch sends real down/up; performClick serves accessibility only.
@@ -182,8 +196,15 @@ final class VirtualMouseBar extends LinearLayout {
         key.setContentDescription(description);
         key.setClickable(true); key.setFocusable(true);
         key.setTextColor(ink);
+        if (index != 1) {
+            key.setText(index == 0 ? "L" : "R");
+            key.setTextSize(12);
+            key.setTypeface(Typeface.DEFAULT_BOLD);
+            key.setIncludeFontPadding(false);
+        }
         key.setOnClickListener(v -> {
             if (key.isPressed()) return;
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             input.virtualButton(bit, true);
             input.virtualButton(bit, false);
         });
@@ -214,8 +235,12 @@ final class VirtualMouseBar extends LinearLayout {
                     pointer = event.getPointerId(0); startedGeneration = generation;
                     lastX = event.getRawX(); lastY = event.getRawY();
                     highlight(key, true);
-                    if (index == 1) startWheel(lastX);
-                    else input.virtualButton(bit, true);
+                    if (index == 1) {
+                        startWheel(lastX);
+                    } else {
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                        input.virtualButton(bit, true);
+                    }
                     return true;
                 }
                 if (startedGeneration != generation || pointer == -1) return true;
@@ -236,7 +261,10 @@ final class VirtualMouseBar extends LinearLayout {
                 }
                 if (up || cancelled) {
                     if (index == 1) {
-                        if (!cancelled && wheelMode == WheelMode.PENDING) input.virtualButton(bit, true);
+                        if (!cancelled && wheelMode == WheelMode.PENDING) {
+                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                            input.virtualButton(bit, true);
+                        }
                         resetWheel();
                     }
                     input.virtualButton(bit, false);

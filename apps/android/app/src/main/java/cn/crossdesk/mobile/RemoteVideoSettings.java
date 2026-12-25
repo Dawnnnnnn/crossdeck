@@ -5,7 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.json.JSONObject;
 
-/** Per-session requests and acknowledgements for the remote video settings. */
+/** Per-session requests, scenario presets and acknowledgements for remote video settings. */
 final class RemoteVideoSettings {
     private static final int UNSET_QUALITY = -1;
     static final int MIN_QUALITY = 0;
@@ -16,6 +16,63 @@ final class RemoteVideoSettings {
     static final String DEFAULT_QUALITY = "defaultVideoQuality";
     static final String DEFAULT_FRAME_RATE = "defaultVideoFrameRate";
     static final int SAVE_QUALITY = 1, SAVE_FRAME_RATE = 2, SAVE_PREFERENCE = 4;
+    static final int PREFERENCE_SMOOTHNESS = 0, PREFERENCE_CLARITY = 1, PREFERENCE_BALANCED = 2;
+
+    enum Preset {
+        BALANCED("智能均衡", "日常办公与多任务，兼顾清晰与流畅"),
+        OFFICE_TEXT("办公文字", "写代码、文档与表格，优先原生清晰度"),
+        CINEMA_ORIGINAL("影视原画", "影音娱乐与细节审看，高码率原画质"),
+        ESPORTS("极速电竞", "游戏与高刷操控，优先帧率与低延迟"),
+        DATA_SAVER("省流弱网", "移动流量或弱网环境，低码率保流畅");
+
+        final String titleKey;
+        final String subtitleKey;
+
+        Preset(String titleKey, String subtitleKey) {
+            this.titleKey = titleKey;
+            this.subtitleKey = subtitleKey;
+        }
+
+        String title() { return L10n.tr(titleKey); }
+        String subtitle() { return L10n.tr(subtitleKey); }
+    }
+
+    static Values valuesForPreset(Preset preset, int recommendedQuality,
+                                  boolean highFrameRate, boolean extendedQuality) {
+        int rec = Math.max(MIN_QUALITY, Math.min(LEGACY_MAX_QUALITY, recommendedQuality));
+        return switch (preset) {
+            case BALANCED -> new Values(Math.max(rec, 1), 60, PREFERENCE_BALANCED);
+            case OFFICE_TEXT -> new Values(extendedQuality ? 3 : LEGACY_MAX_QUALITY, 60, PREFERENCE_CLARITY);
+            case CINEMA_ORIGINAL -> new Values(extendedQuality ? 4 : LEGACY_MAX_QUALITY, 60, PREFERENCE_CLARITY);
+            case ESPORTS -> new Values(extendedQuality ? 3 : LEGACY_MAX_QUALITY, highFrameRate ? 120 : 60, PREFERENCE_SMOOTHNESS);
+            case DATA_SAVER -> new Values(0, 30, PREFERENCE_SMOOTHNESS);
+        };
+    }
+
+    Values valuesForPreset(Preset preset) {
+        return valuesForPreset(preset, recommendedQuality, highFrameRate, extendedQuality);
+    }
+
+    static Values valuesForPreset(Preset preset) {
+        return valuesForPreset(preset, DEFAULT_FALLBACK_QUALITY, true, true);
+    }
+
+    static Preset matchingPreset(Values values, int recommendedQuality,
+                                 boolean highFrameRate, boolean extendedQuality) {
+        if (values == null) return null;
+        for (Preset preset : Preset.values()) {
+            Values target = valuesForPreset(preset, recommendedQuality, highFrameRate, extendedQuality);
+            if (target.quality == values.quality && target.frameRate == values.frameRate
+                    && target.preference == values.preference) {
+                return preset;
+            }
+        }
+        return null;
+    }
+
+    static Preset matchingPreset(Values values) {
+        return matchingPreset(values, DEFAULT_FALLBACK_QUALITY, true, true);
+    }
 
     private static String bi(String zh, String en) {
         return L10n.isChinese() ? zh : en;
@@ -110,6 +167,9 @@ final class RemoteVideoSettings {
         initial = new Values(quality >= MIN_QUALITY && quality <= MAX_QUALITY ? quality : recommendedQuality,
                 validFrameRate(frameRate) ? frameRate : DEFAULT_FRAME_RATE_VALUE, policy);
         selection = initial;
+    }
+    Preset activePreset() {
+        return matchingPreset(selection, recommendedQuality, highFrameRate, extendedQuality);
     }
     boolean isLegacyQualityHost() { return supported && !extendedQuality; }
     void setSupported(boolean value){setSupported(value,false,false);}

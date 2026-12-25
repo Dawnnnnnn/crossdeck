@@ -4,7 +4,7 @@
     <color name="app_background_dark">#18191B</color>
 
     <style name="AppTheme" parent="AppThemeLight" />
-    <style name="AppThemeLight" parent="@android:style/Theme.Material.Light.NoActionBar">
+    <style name="BaseAppThemeLight" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="appDarkTheme">false</item>
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#2E7ADB</item>
@@ -14,7 +14,7 @@
         <item name="android:forceDarkAllowed" tools:targetApi="29">false</item>
         <item name="android:windowBackground">@color/app_background_light</item>
     </style>
-    <style name="AppThemeDark" parent="@android:style/Theme.Material.NoActionBar">
+    <style name="BaseAppThemeDark" parent="@android:style/Theme.Material.NoActionBar">
         <item name="appDarkTheme">true</item>
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#82ADFF</item>
@@ -24,4 +24,6 @@
         <item name="android:forceDarkAllowed" tools:targetApi="29">false</item>
         <item name="android:windowBackground">@color/app_background_dark</item>
     </style>
+    <style name="AppThemeLight" parent="BaseAppThemeLight" />
+    <style name="AppThemeDark" parent="BaseAppThemeDark" />
 </resources>

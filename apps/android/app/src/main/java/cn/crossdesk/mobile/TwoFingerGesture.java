@@ -1,6 +1,9 @@
 package cn.crossdesk.mobile;
 
-/** 双指区分滚轮与捏合，三指及以上留给本地画面平移。 */
+/**
+ * 双指区分滚轮与捏合（含捏合同步平移 Pinch-Pan），三指拖拽作兼容平移回退。
+ * 放大态在触控模式下支持单指快速平移，三指轻点释放给快捷键条/控制栏唤出。
+ */
 final class TwoFingerGesture {
     enum Mode { UNDECIDED, SCROLL, PINCH, PAN }
 
@@ -30,8 +33,12 @@ final class TwoFingerGesture {
         startX1 = x1;
         startY1 = y1;
         startSpan = length(x1 - x0, y1 - y0);
-        // 三指平移与双指滚轮使用独立的触点组合，缩放比例不参与分类。
+        // 三指平移与双指滚轮使用独立的触点组合；放大态双指捏合时天然支持同步 Pinch-Pan。
         mode = contacts >= 3 ? Mode.PAN : Mode.UNDECIDED;
+    }
+
+    Mode currentMode() {
+        return mode;
     }
 
     Mode update(float x0, float y0, float x1, float y1) {
