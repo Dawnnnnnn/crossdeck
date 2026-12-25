@@ -84,6 +84,13 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private EditText recentSearchInput;
     private View recentSearchClear;
     private TextView recentCount, recentFilterButton;
+    private LanDiscovery lanDiscovery;
+    private List<LanDiscovery.Device> discoveredLanDevices = new ArrayList<>();
+    private boolean lanDiscoveryScanning, lanNetworkAvailable;
+    private LinearLayout lanSection, lanDeviceRow;
+    private HorizontalScrollView lanDeviceScroll;
+    private TextView lanStatusText;
+    private View lanRefreshButton;
     private String recentFilter, recentFilterServer, recentSearchQuery = "";
     private int recentColumns=2;
     private final Runnable presenceTick=new Runnable(){public void run(){
@@ -108,6 +115,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (signaling != null && !signaling.isClosed()) signaling.onNetworkChanged(hasActiveNetwork);
         if (session != null && session != signaling && !session.isClosed()) {
             session.onNetworkChanged(hasActiveNetwork);
+        }
+        if ("home".equals(page) && resumed && session == null && lanDiscovery != null) {
+            if (hasActiveNetwork) lanDiscovery.refresh(recentLanEndpoints());
+            else lanDiscovery.stop();
         }
     }
     private void verifySignaling() {
@@ -174,7 +185,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private JSONArray displays=new JSONArray();
     private boolean muted,ready,rememberPassword;
     private boolean remoteServiceAvailable;
-    private boolean physicalMouseConnected;
+    private boolean physicalMouseConnected, physicalKeyboardConnected;
+    private boolean workstationActive, workstationAutoSwitchedMode, savedRelativeBeforeWorkstation;
     private boolean userInitiatedDisconnect, sessionAutoReconnectActive;
     private int sessionReconnectAttempt;
     private String reconnectTargetId = "", reconnectExpectedKey = "";
@@ -250,16 +262,16 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private PhysicalGamepadBridge physicalGamepad;
     private final InputManager.InputDeviceListener inputDevices = new InputManager.InputDeviceListener() {
         @Override public void onInputDeviceAdded(int id) {
-            updatePhysicalMouseState(true);
+            updateExternalPeripherals(true);
         }
         @Override public void onInputDeviceChanged(int id) {
             physicalKeyboard.releaseDevice(id);
-            updatePhysicalMouseState(false);
+            updateExternalPeripherals(false);
         }
         @Override public void onInputDeviceRemoved(int id) {
             physicalKeyboard.releaseDevice(id);
             if (video != null) video.inputDeviceRemoved(id);
-            updatePhysicalMouseState(false);
+            updateExternalPeripherals(true);
         }
     };
     private boolean hasConnectedPhysicalMouse() {
@@ -268,17 +280,74 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         for (int id : im.getInputDeviceIds()) {
             InputDevice dev = im.getInputDevice(id);
             if (dev == null || dev.isVirtual()) continue;
-            if ((dev.getSources() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true;
+            int sources = dev.getSources();
+            if ((sources & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                    || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE) {
+                return true;
+            }
         }
         return false;
     }
-    private void updatePhysicalMouseState(boolean notifyAdded) {
-        boolean connected = hasConnectedPhysicalMouse();
-        boolean changed = connected != physicalMouseConnected;
-        physicalMouseConnected = connected;
-        if (controls != null) controls.setExternalMouseActive(connected);
-        if (notifyAdded && changed && connected && ready && "session".equals(page) && session != null && !session.isViewOnly()) {
-            toast(L10n.tr("已接入外接鼠标，已自动隐藏虚拟鼠标条"));
+    private boolean hasConnectedPhysicalKeyboard() {
+        InputManager im = getSystemService(InputManager.class);
+        if (im == null) return false;
+        for (int id : im.getInputDeviceIds()) {
+            InputDevice dev = im.getInputDevice(id);
+            if (dev == null || dev.isVirtual()) continue;
+            if ((dev.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+                    && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true;
+            }
+        }
+        return false;
+    }
+    private void updateExternalPeripherals(boolean allowToast) {
+        boolean mouseNow = hasConnectedPhysicalMouse();
+        boolean keyboardNow = hasConnectedPhysicalKeyboard();
+        boolean mouseAdded = mouseNow && !physicalMouseConnected;
+        boolean keyboardAdded = keyboardNow && !physicalKeyboardConnected;
+        physicalMouseConnected = mouseNow;
+        physicalKeyboardConnected = keyboardNow;
+        if (controls != null) controls.setExternalPeripherals(mouseNow, keyboardNow);
+
+        boolean activeDesktopSession = ready && "session".equals(page) && session != null
+                && !session.isViewOnly() && video != null && controls != null;
+        if (!activeDesktopSession) return;
+
+        boolean anyPeripheral = mouseNow || keyboardNow;
+        if (!workstationActive && anyPeripheral) {
+            workstationActive = true;
+            savedRelativeBeforeWorkstation = sessionDefaults.getBoolean("relativeMouse", true);
+            if (!savedRelativeBeforeWorkstation) {
+                video.setRelative(true);
+                controls.setRelative(true);
+                workstationAutoSwitchedMode = true;
+            } else {
+                workstationAutoSwitchedMode = false;
+            }
+            if (allowToast) {
+                if (mouseNow && keyboardNow) {
+                    toast(L10n.tr("已连接外接键鼠，已自动切换指针模式并隐藏虚拟鼠标"));
+                } else if (mouseNow) {
+                    toast(L10n.tr("已连接外接鼠标，已自动切换指针模式并隐藏虚拟鼠标"));
+                } else {
+                    toast(L10n.tr("已连接外接键盘，已自动切换指针模式并隐藏虚拟鼠标"));
+                }
+            }
+        } else if (workstationActive && anyPeripheral) {
+            if (allowToast && (mouseAdded || keyboardAdded) && mouseNow && keyboardNow) {
+                toast(L10n.tr("已连接外接键鼠，已自动切换指针模式并隐藏虚拟鼠标"));
+            }
+        } else if (workstationActive) {
+            workstationActive = false;
+            if (workstationAutoSwitchedMode) {
+                video.setRelative(savedRelativeBeforeWorkstation);
+                controls.setRelative(savedRelativeBeforeWorkstation);
+                workstationAutoSwitchedMode = false;
+            }
+            if (allowToast) {
+                toast(L10n.tr("外接键鼠已断开，已恢复原触控布局"));
+            }
         }
     }
     private boolean isCutoutFullScreen() {
@@ -304,11 +373,34 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                     }
                 },
                 this::acceptsRemoteGamepad);
-        physicalGamepad.setOnConnectedCountChanged(() -> {
+        physicalGamepad.setConnectionListener((count, addedName, removedName) -> {
             if (controls != null) controls.refreshGamepadStatus();
             refreshSettingsGamepadCount();
+            if (!foreground || !resumed) return;
+            boolean inControlSession = "session".equals(page) && session != null && !session.isViewOnly();
+            if (addedName != null) {
+                if (inControlSession) {
+                    toast(addedName.isEmpty()
+                            ? L10n.tr("已连接游戏手柄，已在控制中心启用手柄状态")
+                            : L10n.format("已连接游戏手柄：{0}，已在控制中心启用手柄状态", addedName));
+                } else {
+                    toast(addedName.isEmpty()
+                            ? L10n.tr("已连接游戏手柄")
+                            : L10n.format("已连接游戏手柄：{0}", addedName));
+                }
+            } else if (removedName != null && inControlSession) {
+                toast(removedName.isEmpty()
+                        ? L10n.tr("游戏手柄已断开")
+                        : L10n.format("游戏手柄已断开：{0}", removedName));
+            }
         });
         physicalGamepad.start();
+        lanDiscovery = new LanDiscovery(this, (devices, scanning, available) -> {
+            discoveredLanDevices = devices;
+            lanDiscoveryScanning = scanning;
+            lanNetworkAvailable = available;
+            renderLanDevices();
+        });
         CrossDeskApplication.addNetworkListener(networkListener);
         ui=new MobileUi(this);history=new RecentConnections(this);portForwardStore=new PortForwardRuleStore(this);
         homeRemoteUpdate = new HomeRemoteUpdateController(this, ui, new HomeRemoteUpdateController.Host() {
@@ -469,6 +561,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         gamepadSettingsCount=null;homeReconnectBanner=null;homeReconnectText=null;
         previewSwitch=null;clearPreviewsButton=null;previewCleanupError=null;previewCards.clear();
         recentGrid=null;recentSearchBar=null;recentSearchInput=null;recentSearchClear=null;recentGroupPills=null;recentGroupScroll=null;
+        lanSection=null;lanDeviceRow=null;lanDeviceScroll=null;lanStatusText=null;lanRefreshButton=null;
         if(!"port-forward".equals(nextPage)&&portForwardDialog==null)portForwardView=null;
         if(!"files".equals(nextPage)&&standaloneFilesView!=null){standaloneFilesView.close();standaloneFilesView=null;}
         if(!"session".equals(nextPage)&&extendedDisplayOverlay!=null){extendedDisplayOverlay.release();extendedDisplayOverlay=null;}
@@ -522,6 +615,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if(sessionPage)observeSessionImeAnimation(safeArea);
         root.setFocusableInTouchMode(true);pageHost.show(canvas,motion);
         applySystemBars();
+        syncLanDiscovery();
     }
     // Some Android 15 taskbars tint the three buttons with the system palette even
     // when the app requests another appearance. Leave gesture insets transparent.
@@ -702,7 +796,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         root.addView(homeReconnectBanner, reconnectBannerLp);
         renderRemoteUpdateUi();
         HomeLayout layout=new HomeLayout(ui);root.addView(layout,new LinearLayout.LayoutParams(-1,0,1));LinearLayout content=layout.panels;
-        LinearLayout connection=column();connection.setPadding(dp(18),dp(18),dp(18),dp(18));content.addView(ui.shadowCard(connection,20));
+        LinearLayout leftPanel = column();
+        leftPanel.setClipChildren(false);
+        leftPanel.setClipToPadding(false);
+        LinearLayout connection=column();connection.setPadding(dp(18),dp(18),dp(18),dp(18));leftPanel.addView(ui.shadowCard(connection,20));
+        content.addView(leftPanel);
         LinearLayout connectionHeader = row();
         connectionHeader.addView(text(L10n.tr("远程桌面"), 20, true), new LinearLayout.LayoutParams(0, -2, 1));
         Switch viewOnly = new Switch(this);
@@ -746,6 +844,40 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             portForwardButton.setEnabled(readyInput);portForwardButton.setAlpha(readyInput?1:.45f);
         };update.run();
         remote.addTextChangedListener(new TextWatcher(){boolean editing;public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){update.run();}public void afterTextChanged(Editable value){if(editing)return;String formatted=formatId(value.toString());if(!formatted.equals(value.toString())){editing=true;int cursor=remote.getSelectionStart(),digits=value.subSequence(0,Math.max(0,cursor)).toString().replaceAll("[^0-9]","").length();remote.setText(formatted);remote.setSelection(Math.min(formatted.length(),digits+Math.max(0,digits-1)/3));editing=false;}}});
+        lanSection = column();
+        lanSection.setPadding(dp(14), dp(12), dp(14), dp(12));
+        ui.card(lanSection, 18);
+        LinearLayout lanHeader = row();
+        lanHeader.addView(ui.icon("display", ui.blue), ui.size(18, 18));
+        TextView lanTitle = text(L10n.tr("局域网设备"), 15, true);
+        lanTitle.setPadding(dp(8), 0, dp(8), 0);
+        lanHeader.addView(lanTitle);
+        lanStatusText = text("", 12, false);
+        lanStatusText.setTextColor(ui.secondary);
+        lanStatusText.setSingleLine();
+        lanStatusText.setEllipsize(TextUtils.TruncateAt.END);
+        lanHeader.addView(lanStatusText, new LinearLayout.LayoutParams(0, -2, 1));
+        lanRefreshButton = ui.iconButton("refresh", L10n.tr("刷新局域网设备"), () -> {
+            if (lanDiscovery != null && hasNetworkConsent()) {
+                lanDiscovery.refresh(recentLanEndpoints());
+            }
+        });
+        lanHeader.addView(lanRefreshButton, ui.size(32, 32));
+        lanSection.addView(lanHeader);
+        lanDeviceScroll = new HorizontalScrollView(this);
+        lanDeviceScroll.setHorizontalScrollBarEnabled(false);
+        lanDeviceScroll.setClipToPadding(false);
+        lanDeviceRow = row();
+        lanDeviceScroll.addView(lanDeviceRow, new FrameLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams lanScrollLp = new LinearLayout.LayoutParams(-1, -2);
+        lanScrollLp.topMargin = dp(10);
+        lanSection.addView(lanDeviceScroll, lanScrollLp);
+        LinearLayout.LayoutParams lanCardLp = new LinearLayout.LayoutParams(-1, -2);
+        lanCardLp.topMargin = dp(14);
+        lanSection.setVisibility(View.GONE);
+        leftPanel.addView(lanSection, lanCardLp);
+        renderLanDevices();
+        syncLanDiscovery();
         int panelInset = dp(16);
         int scrollGutter = dp(8);
         LinearLayout recent = column();
@@ -849,6 +981,104 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         connectionDialog = builder.create();
         connectionDialog.setOnDismissListener(dialog->connectionDialog=null);
         pendingConnectionMessage="";connectionDialog.show();
+    }
+    private List<String> recentLanEndpoints() {
+        List<String> endpoints = new ArrayList<>();
+        if (history == null) return endpoints;
+        JSONArray records = history.list(serverKey());
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject item = records.optJSONObject(i);
+            if (item == null) continue;
+            String id = item.optString("id", "");
+            if (id.contains(":")) endpoints.add(id);
+        }
+        return endpoints;
+    }
+    private void syncLanDiscovery() {
+        if (lanDiscovery == null) return;
+        boolean shouldRun = foreground && resumed && "home".equals(page)
+                && hasNetworkConsent() && session == null;
+        if (shouldRun) {
+            lanDiscovery.start(recentLanEndpoints());
+        } else {
+            lanDiscovery.stop();
+        }
+    }
+    private void renderLanDevices() {
+        if (lanSection == null || lanDeviceRow == null || lanStatusText == null) return;
+        if (!hasNetworkConsent() || (!lanNetworkAvailable && discoveredLanDevices.isEmpty())) {
+            lanSection.setVisibility(View.GONE);
+            return;
+        }
+        lanSection.setVisibility(View.VISIBLE);
+        int count = discoveredLanDevices.size();
+        if (lanDiscoveryScanning) {
+            lanStatusText.setText(count > 0
+                    ? L10n.format("已发现 {0} 台 · 扫描中…", count)
+                    : L10n.tr("正在发现同网段设备…"));
+        } else if (count > 0) {
+            lanStatusText.setText(L10n.format("{0} 台可直连", count));
+        } else {
+            lanStatusText.setText(L10n.tr("未发现同网段桌面端"));
+        }
+        lanDeviceRow.removeAllViews();
+        if (count == 0) {
+            lanDeviceScroll.setVisibility(View.GONE);
+            return;
+        }
+        lanDeviceScroll.setVisibility(View.VISIBLE);
+        for (int i = 0; i < count; i++) {
+            final LanDiscovery.Device device = discoveredLanDevices.get(i);
+            JSONObject saved = history != null ? history.find(serverKey(), device.endpoint) : null;
+            String title = saved != null ? RecentConnections.displayName(saved) : device.displayName;
+            if (title == null || title.isEmpty() || title.equals(device.host) || title.equals(device.endpoint)) {
+                title = L10n.tr("局域网主机");
+            }
+            String subtitle = device.port == LanDiscovery.DEFAULT_LAN_PORT ? device.host : device.endpoint;
+
+            LinearLayout chip = row();
+            GradientDrawable bg = ui.background(ui.dark ? ui.control : 0xFFF3F5FA, 12);
+            bg.setStroke(dp(0.5f), ui.line);
+            chip.setBackground(bg);
+            chip.setPadding(dp(12), dp(9), dp(10), dp(9));
+            chip.setMinimumWidth(dp(156));
+            chip.setClickable(true);
+            chip.setFocusable(true);
+            chip.setContentDescription(L10n.format("一键直连 {0}", title));
+
+            View dot = new View(this);
+            dot.setBackground(ui.background(ui.green, 4));
+            LinearLayout.LayoutParams dotLp = ui.size(8, 8);
+            dotLp.rightMargin = dp(8);
+            chip.addView(dot, dotLp);
+
+            LinearLayout labels = column();
+            TextView nameView = text(title, 13, true);
+            nameView.setSingleLine();
+            nameView.setMaxWidth(dp(140));
+            nameView.setEllipsize(TextUtils.TruncateAt.END);
+            labels.addView(nameView);
+            TextView addrView = text(subtitle, 11, false);
+            addrView.setTextColor(ui.secondary);
+            addrView.setSingleLine();
+            addrView.setFontFeatureSettings("tnum");
+            labels.addView(addrView);
+            chip.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+
+            View arrow = ui.icon("arrow", ui.blue);
+            LinearLayout.LayoutParams arrowLp = ui.size(16, 16);
+            arrowLp.leftMargin = dp(8);
+            chip.addView(arrow, arrowLp);
+
+            chip.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                promptConnection(device.endpoint, connectViewOnly, false, false);
+            });
+
+            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(-2, -2);
+            if (i > 0) chipLp.setMarginStart(dp(10));
+            lanDeviceRow.addView(chip, chipLp);
+        }
     }
     private String id(){String value=remote.getText().toString().trim();return value.matches("[0-9 ]+")?value.replace(" ",""):value;}
     static String formatId(String value) {
@@ -1291,7 +1521,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         final boolean[] didAccept = {false};
         Dialog dialog=new PrivacyConsentDialog(this,ui,()->{
             didAccept[0] = true;
-            preferences.edit().putBoolean("networkConsent",true).apply();appUpdates.setEnabled(foreground);renderSignaling();ensureSignaling();accepted.run();
+            preferences.edit().putBoolean("networkConsent",true).apply();appUpdates.setEnabled(foreground);renderSignaling();ensureSignaling();syncLanDiscovery();accepted.run();
         });
         privacyDialog=dialog;
         dialog.setOnDismissListener(d->{
@@ -1375,6 +1605,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         }
         userInitiatedDisconnect = false;
         cancelSessionAutoReconnect();
+        if (lanDiscovery != null) lanDiscovery.stop();
         lastFailedRemote = "";
         if (remoteUpdateReconnect.isActive() && !remoteUpdateReconnect.matches(serverKey(), id)) {
             cancelRemoteUpdateReconnect();
@@ -1721,6 +1952,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         video.setRelative(sessionDefaults.getBoolean("relativeMouse",true));
         video.setPointerSensitivity(sessionDefaults.getFloat(
                 RemoteVideoView.POINTER_SENSITIVITY_KEY, RemoteVideoView.DEFAULT_POINTER_SENSITIVITY));
+        video.setTouchLoupeEnabled(sessionDefaults.getBoolean(RemoteVideoView.TOUCH_LOUPE_KEY, false));
+        video.setPointerFingerOffsetEnabled(sessionDefaults.getBoolean(RemoteVideoView.POINTER_FINGER_OFFSET_KEY, false));
         VirtualMousePreference virtualMousePreference = new VirtualMousePreference(sessionDefaults);
         video.setMouseBarMode(virtualMousePreference.mode());
         video.setInvertWheel(sessionDefaults.getBoolean(VirtualMousePreference.INVERT_WHEEL_KEY, false));
@@ -1762,6 +1995,20 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             public void setPointerSensitivity(float value){
                 sessionDefaults.edit().putFloat(RemoteVideoView.POINTER_SENSITIVITY_KEY, value).apply();
                 if(video!=null)video.setPointerSensitivity(value);
+            }
+            public boolean touchLoupeEnabled(){
+                return sessionDefaults.getBoolean(RemoteVideoView.TOUCH_LOUPE_KEY, false);
+            }
+            public void setTouchLoupeEnabled(boolean enabled){
+                sessionDefaults.edit().putBoolean(RemoteVideoView.TOUCH_LOUPE_KEY, enabled).apply();
+                if(video!=null)video.setTouchLoupeEnabled(enabled);
+            }
+            public boolean pointerFingerOffsetEnabled(){
+                return sessionDefaults.getBoolean(RemoteVideoView.POINTER_FINGER_OFFSET_KEY, false);
+            }
+            public void setPointerFingerOffsetEnabled(boolean enabled){
+                sessionDefaults.edit().putBoolean(RemoteVideoView.POINTER_FINGER_OFFSET_KEY, enabled).apply();
+                if(video!=null)video.setPointerFingerOffsetEnabled(enabled);
             }
             public boolean clipboardAutoSync(){return preferences.getBoolean(CLIPBOARD_AUTO_SYNC, false);}
             public void setClipboardAutoSync(boolean enabled){
@@ -1829,6 +2076,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             public boolean isGamepadPassthroughEnabled(){return physicalGamepad!=null&&physicalGamepad.isPassthroughEnabled();}
             public boolean isGamepadRumbleEnabled(){return physicalGamepad!=null&&physicalGamepad.isRumbleEnabled();}
             public int connectedGamepadCount(){return physicalGamepad==null?0:physicalGamepad.connectedGamepadCount();}
+            public List<String> connectedGamepadNames(){return physicalGamepad==null?java.util.Collections.emptyList():physicalGamepad.connectedGamepadNames();}
             public void displayDpi(int dpiPercent){updateDisplayDpi(dpiPercent);}
             public void triggerRemoteUpdate(){MainActivity.this.triggerRemoteUpdate();}
             public void cancelRemoteUpdateReconnect(){MainActivity.this.cancelRemoteUpdateReconnect();}
@@ -1838,7 +2086,14 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             public boolean textEdit(int count,String value){return sendTextEdit(count,value);}
             public void chord(int code,int[] modifiers){sendKeyChord(code,modifiers);}public void shortcut(int code){MainActivity.this.shortcut(code);}public void text(String value){sendText(value);}
             public void mute(){muted=!muted;if(session!=null)session.control(2,muted?0:1);controls.setMuted(muted);}
-            public void mouse(){boolean relative=!sessionDefaults.getBoolean("relativeMouse",true);sessionDefaults.edit().putBoolean("relativeMouse",relative).apply();video.setRelative(relative);controls.setRelative(relative);}
+            public void mouse(){
+                boolean currentRelative = workstationAutoSwitchedMode ? true : sessionDefaults.getBoolean("relativeMouse",true);
+                boolean relative = !currentRelative;
+                workstationAutoSwitchedMode = false;
+                sessionDefaults.edit().putBoolean("relativeMouse",relative).apply();
+                video.setRelative(relative);
+                controls.setRelative(relative);
+            }
             public void virtualMouse(){controls.setVirtualMouseVisible(virtualMousePreference.toggle());}
             public boolean autoRotate() { return RemoteOrientation.enabled(sessionDefaults, preferences); }
             public void setAutoRotate(boolean enabled) {
@@ -1876,13 +2131,14 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         controls.setVirtualMouseVisible(virtualMousePreference.visible());
         controls.attachGamePad(session,video,sessionDefaults);
-        physicalMouseConnected = hasConnectedPhysicalMouse();
-        controls.setExternalMouseActive(physicalMouseConnected);
+        workstationActive = false;
+        workstationAutoSwitchedMode = false;
+        updateExternalPeripherals(false);
         renderRemoteUpdateUi();
         video.videoBottomChanged = controls::videoBottomChanged;
         video.onThreeFingerTap = () -> { if (controls != null) controls.toggleShortcutBarOrKeyboard(); };
         video.externalMouseChanged = active -> {
-            if (controls != null) controls.setExternalMouseActive(active || physicalMouseConnected);
+            if (controls != null) controls.setExternalPeripherals(active || physicalMouseConnected, physicalKeyboardConnected);
         };
         controls.attachMouseBar(videoParent, videoParent.getChildCount(), new VirtualMouseBar(ui, video.mouseInput));
         privacyChanged();
@@ -2172,7 +2428,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if(progressDialog!=null){progressDialog.dismiss();progressDialog=null;}
         if(session!=null){session.close();session=null;}
         if(!foreground)stopSignaling();
-        pendingPassword="";remoteClipboard="";hostPlatform="";displays=new JSONArray();ready=false;video=null;controls=null;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        pendingPassword="";remoteClipboard="";hostPlatform="";displays=new JSONArray();ready=false;video=null;controls=null;workstationActive=false;workstationAutoSwitchedMode=false;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (!preserveReconnect && wasBorrowed && homeRemoteUpdate != null) {
             homeRemoteUpdate.onSessionEnded(reason);
         }
@@ -4760,7 +5016,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             controls.setCutoutFullScreen(isCutoutFullScreen());
             controls.setOrientationMode(RemoteOrientation.mode(sessionDefaults, preferences));
             controls.setDisplayList(buildDisplayLabels(), selectedDisplay);
-            controls.setExternalMouseActive(hasConnectedPhysicalMouse());
+            controls.setExternalPeripherals(hasConnectedPhysicalMouse(), hasConnectedPhysicalKeyboard());
             controls.videoSettings(videoSettings);
             controls.displayResolutions(displayResolutions,selectedDisplay);
             controls.displayDpi(displayDpi,selectedDisplay);
@@ -4825,11 +5081,12 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if(android.os.Build.VERSION.SDK_INT>=35&&state!=null)
             setPictureInPictureUi(state.isTransitioningToPip()||isInPictureInPictureMode());
     }
-    @Override protected void onResume(){super.onResume();resumed=true;verifySignaling();privacyChanged();if(!isInPictureInPictureMode())enteredPictureInPicture=false;setPictureInPictureUi(isInPictureInPictureMode());updatePictureInPicture();if(ready)prepareBackgroundSession(!canUsePictureInPicture());if(portForwardView!=null&&session!=null&&ready)session.refreshPortForwardStatuses();if(backgroundSession!=null)requestBackgroundNotifications();if(remoteUpdateReconnect.isActive()){scheduleRemoteUpdateReconnectTick();renderRemoteUpdateUi();}}
+    @Override protected void onResume(){super.onResume();resumed=true;verifySignaling();syncLanDiscovery();privacyChanged();if(!isInPictureInPictureMode())enteredPictureInPicture=false;setPictureInPictureUi(isInPictureInPictureMode());updatePictureInPicture();if(ready)prepareBackgroundSession(!canUsePictureInPicture());if(portForwardView!=null&&session!=null&&ready)session.refreshPortForwardStatuses();if(backgroundSession!=null)requestBackgroundNotifications();if(remoteUpdateReconnect.isActive()){scheduleRemoteUpdateReconnectTick();renderRemoteUpdateUi();}}
     // onStart marks a new visit; focus/resume callbacks must not reopen a refused notice.
-    @Override protected void onPause(){resumed=false;updateClipboardFocus();dismissWindowsUnlock();if(session!=null)session.setUnlockForeground(false);syncKeyboardCapture();releaseKeys();resetPhysicalGamepad(true);if(controls!=null)controls.cancelMouseInput();if(video!=null)video.releaseMouse();super.onPause();}
+    @Override protected void onPause(){resumed=false;if(lanDiscovery!=null)lanDiscovery.stop();updateClipboardFocus();dismissWindowsUnlock();if(session!=null)session.setUnlockForeground(false);syncKeyboardCapture();releaseKeys();resetPhysicalGamepad(true);if(controls!=null)controls.cancelMouseInput();if(video!=null)video.releaseMouse();super.onPause();}
     @Override protected void onStart(){super.onStart();foreground=true;restoreBackgroundSession();appUpdates.setEnabled(hasNetworkConsent());if(!skipThemeConsent&&!hasNetworkConsent())consent(this::renderSignaling);skipThemeConsent=false;ensureSignaling();showConnectionMessage();}
     @Override protected void onStop(){
+        if (lanDiscovery != null) lanDiscovery.stop();
         mainHandler.removeCallbacks(autoMatchRotationDebounce);
         if (sessionAutoReconnectActive) {
             userInitiatedDisconnect = true;
@@ -4868,6 +5125,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (physicalGamepad != null) {
             physicalGamepad.stop();
             physicalGamepad = null;
+        }
+        if (lanDiscovery != null) {
+            lanDiscovery.stop();
+            lanDiscovery = null;
         }
         getSystemService(InputManager.class).unregisterInputDeviceListener(inputDevices);
         CrossDeskApplication.removeNetworkListener(networkListener);dismissPrivacyUnlockDialog();mainHandler.removeCallbacks(documentTimeout);mainHandler.removeCallbacks(remoteUpdateReconnectTick);mainHandler.removeCallbacks(autoMatchRotationDebounce);mainHandler.removeCallbacks(sessionReconnectRunnable);sessionAutoReconnectActive=false;remoteUpdateReconnect.cancel();scrubActiveSessionSecret();documentSession=null;documentToSave=null;appUpdates.setEnabled(false);pageHost.finish();resetRemoteVersionCheck();cancelVideoSettingsTimeout();cancelDisplayResolutionTimeout();cancelDisplayDpiTimeout();cancelAutoMatchResolutionTimeout();previews.removeListener(previewChanged);if(privacyDialog!=null)privacyDialog.dismiss();if(previewDialog!=null)previewDialog.dismiss();announcementInbox.close();if(disconnectDialog!=null)disconnectDialog.dismiss();if(displayDialog!=null){displayDialog.dismiss();displayDialog=null;}if(controls!=null)controls.dismissDialogs();if(passwordDialog!=null)passwordDialog.dismiss();if(progressDialog!=null)progressDialog.dismiss();

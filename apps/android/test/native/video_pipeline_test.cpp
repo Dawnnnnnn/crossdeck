@@ -46,6 +46,79 @@ int main() {
   source.size = 5; assert(!VideoPicture::RetainOrCopy(source, 4));
   source.width = 3; assert(!VideoPicture::RetainOrCopy(source, 4));
 
+  // Verify HDR10 (10-bit BT.2020 + PQ ST.2084) & SDR dynamic DataSpace selection.
+  {
+    struct CodecOwner { int references = 1; } codec_owner;
+    MiniRtcNativeVideoFrame hdr_surface{};
+    hdr_surface.struct_size = sizeof(hdr_surface);
+    hdr_surface.type = MiniRtcNativeVideoFrameAndroidMediaCodec;
+    hdr_surface.width = 1920; hdr_surface.height = 1080;
+    hdr_surface.owner = &codec_owner;
+    hdr_surface.retain = [](void* p) { ++static_cast<CodecOwner*>(p)->references; };
+    hdr_surface.release = [](void* p) { --static_cast<CodecOwner*>(p)->references; };
+    hdr_surface.payload.android_media_codec.render = [](void*, void*) { return 0; };
+    MiniRtcVideoColorSpace hdr_cs{};
+    hdr_cs.matrix = MiniRtcColorMatrixBt2020;
+    hdr_cs.range = MiniRtcColorRangeLimited;
+    hdr_cs.transfer = MiniRtcColorTransferPqSt2084;
+    hdr_cs.bit_depth = MiniRtcVideoBitDepth10;
+    hdr_cs.hdr_metadata = {1000, 400, 1000, 50, true};
+    MiniRtcNativeVideoFrameSetColorSpace(&hdr_surface, hdr_cs);
+
+    MiniRtcVideoFrame hdr_frame{};
+    hdr_frame.width = 1920; hdr_frame.height = 1080;
+    hdr_frame.native_frame = &hdr_surface;
+    auto hdr_pic = VideoPicture::RetainOrCopy(hdr_frame, 7);
+    assert(hdr_pic && hdr_pic->IsSurface() && hdr_pic->IsHdr10());
+    assert(hdr_pic->ResolveWindowColorTarget(true, false) == WindowColorTarget::kBt2020Pq);
+    assert(hdr_pic->ResolveWindowColorTarget(false, false) == WindowColorTarget::kBt2020Pq);
+    assert(hdr_pic->ResolveWindowColorTarget(false, true) == WindowColorTarget::kBt2020Pq);
+
+    // Returning to SDR BT.709 limited / full restores BT709 / SRGB respectively.
+    MiniRtcVideoColorSpace sdr709{};
+    sdr709.matrix = MiniRtcColorMatrixBt709;
+    sdr709.range = MiniRtcColorRangeLimited;
+    sdr709.transfer = MiniRtcColorTransferSdr;
+    sdr709.bit_depth = MiniRtcVideoBitDepth8;
+    MiniRtcNativeVideoFrameSetColorSpace(&hdr_surface, sdr709);
+    auto sdr_pic = VideoPicture::RetainOrCopy(hdr_frame, 8);
+    assert(sdr_pic && !sdr_pic->IsHdr10());
+    assert(sdr_pic->ResolveWindowColorTarget(true, false) == WindowColorTarget::kBt709);
+    assert(sdr_pic->ResolveWindowColorTarget(false, false) == WindowColorTarget::kBt709);
+    assert(sdr_pic->ResolveWindowColorTarget(false, true) == WindowColorTarget::kSrgb);
+
+    sdr709.range = MiniRtcColorRangeFull;
+    MiniRtcNativeVideoFrameSetColorSpace(&hdr_surface, sdr709);
+    auto full_pic = VideoPicture::RetainOrCopy(hdr_frame, 9);
+    assert(full_pic && !full_pic->IsHdr10());
+    assert(full_pic->ResolveWindowColorTarget(true, false) == WindowColorTarget::kSrgb);
+    assert(full_pic->ResolveWindowColorTarget(false, true) == WindowColorTarget::kSrgb);
+
+    // Software CPU NV12 BT.709 frame must not be locked to BT.601_625.
+    MiniRtcNativeVideoFrame sw_bt709 = native;
+    sw_bt709.color_matrix = MiniRtcColorMatrixBt709;
+    sw_bt709.color_range = MiniRtcColorRangeLimited;
+    sw_bt709.color_transfer = MiniRtcColorTransferSdr;
+    sw_bt709.bit_depth = MiniRtcVideoBitDepth8;
+    MiniRtcVideoFrame sw_frame{};
+    sw_frame.width = sw_frame.height = 2;
+    sw_frame.native_frame = &sw_bt709;
+    auto sw_pic = VideoPicture::RetainOrCopy(sw_frame, 10);
+    assert(sw_pic && !sw_pic->IsSurface() && !sw_pic->IsHdr10());
+    assert(sw_pic->ResolveWindowColorTarget(false, false) == WindowColorTarget::kBt709);
+    assert(sw_pic->ResolveWindowColorTarget(false, true) == WindowColorTarget::kSrgb);
+
+    // Legacy untagged BT.601 CPU NV12 keeps BT.601_625 for YV12 and SRGB for RGBA.
+    auto legacy_pic = VideoPicture::RetainOrCopy(source, 11);
+    assert(!legacy_pic);
+    source.width = 2; source.size = 6;
+    legacy_pic = VideoPicture::RetainOrCopy(source, 11);
+    assert(legacy_pic && !legacy_pic->IsHdr10());
+    assert(legacy_pic->ResolveWindowColorTarget(false, false) == WindowColorTarget::kBt601_625);
+    assert(legacy_pic->ResolveWindowColorTarget(false, true) == WindowColorTarget::kSrgb);
+  }
+  assert(owner.references == 1);
+
   std::promise<void> started, release, finished;
   auto released = release.get_future();
   std::vector<int> rendered;

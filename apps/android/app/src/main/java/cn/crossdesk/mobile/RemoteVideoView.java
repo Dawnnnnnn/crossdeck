@@ -1,10 +1,13 @@
 package cn.crossdesk.mobile;
 
+import android.annotation.TargetApi;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.view.HapticFeedbackConstants;
 import android.view.PointerIcon;
@@ -51,9 +54,17 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         default boolean isViewOnly() { return false; }
     }
     static final String POINTER_SENSITIVITY_KEY = "pointerSensitivity";
+    static final String TOUCH_LOUPE_KEY = "touchPrecisionLoupe";
+    static final String POINTER_FINGER_OFFSET_KEY = "touchPointerOffset";
     static final float DEFAULT_POINTER_SENSITIVITY = 1.35f;
     static final float MIN_POINTER_SENSITIVITY = 0.5f;
     static final float MAX_POINTER_SENSITIVITY = 3.0f;
+    private static final float POINTER_FINGER_OFFSET_DP = 16f;
+    private static final float LOUPE_RADIUS_DP = 46f;
+    private static final float LOUPE_ABOVE_FINGER_DP = 48f;
+    private static final float LOUPE_ZOOM = 2.2f;
+    private static final int LOUPE_BITMAP_SIZE = 160;
+    private static final long LOUPE_COPY_INTERVAL_MS = 50L;
     private static final long HELD_DRAG_DELAY_MS = 320L;
     private static final long DOUBLE_TAP_DRAG_WINDOW_MS = 280L;
     private static final long THREE_FINGER_TAP_MAX_MS = 300L;
@@ -68,6 +79,16 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
     private Mode mouseBarMode = Mode.MANUAL;
     private boolean invertWheel;
     private float pointerSensitivity = DEFAULT_POINTER_SENSITIVITY;
+    private boolean touchLoupeEnabled;
+    private boolean pointerFingerOffsetEnabled;
+    private boolean loupeVisible;
+    private boolean loupeDragging;
+    private float loupeFingerX, loupeFingerY;
+    private float loupeTargetNormX, loupeTargetNormY;
+    private float loupeSampleOffsetX, loupeSampleOffsetY;
+    private Bitmap loupeBitmap, loupeScratchBitmap;
+    private boolean loupeHasSample, loupeCopyInFlight, loupeDestroyed;
+    private long lastLoupeCopyMs;
     private long lastRelativeMoveTimeMs = -1;
     private long lastRelTapTime = -1;
     private float lastRelTapX, lastRelTapY;
@@ -385,7 +406,9 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         if(pictureInPicture==value)return;
         releaseMouse();pictureInPicture=value;
         updateGestureExclusion();
-        refreshCursorVisibility();fit();
+        refreshCursorVisibility();
+        applySurfaceFrameRate(video.getHolder().getSurface());
+        fit();
     }
     Rect pictureInPictureBounds() {
         Rect bounds=new Rect();video.getGlobalVisibleRect(bounds);return bounds;
@@ -419,6 +442,7 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         cancelContacts();
         if (multiFinger) { viewport.finishGesture(); applyViewport(); }
         dragging = mouseStrokeActive = multiFinger = viewportPanActive = false;
+        hideLoupe();
         scroll.reset();
         suppressPointerGesture = true;
     }
@@ -642,6 +666,126 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         pointerSensitivity = Math.max(MIN_POINTER_SENSITIVITY, Math.min(MAX_POINTER_SENSITIVITY, value));
     }
     float pointerSensitivity() { return pointerSensitivity; }
+    void setTouchLoupeEnabled(boolean enabled) {
+        touchLoupeEnabled = enabled;
+        if (!enabled) hideLoupe();
+    }
+    boolean touchLoupeEnabled() { return touchLoupeEnabled; }
+    void setPointerFingerOffsetEnabled(boolean enabled) {
+        pointerFingerOffsetEnabled = enabled;
+    }
+    boolean pointerFingerOffsetEnabled() { return pointerFingerOffsetEnabled; }
+    private float adjustedTouchY(MotionEvent e, float rawY) {
+        if (!pointerFingerOffsetEnabled || relativeTouch() || gameMode || nativeTouch
+                || e == null || isMouse(e) || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) {
+            return rawY;
+        }
+        float offsetPx = POINTER_FINGER_OFFSET_DP * getResources().getDisplayMetrics().density;
+        return Math.max(viewport.top(), rawY - offsetPx);
+    }
+    private boolean canShowLoupe() {
+        return touchLoupeEnabled && !relativeTouch() && !gameMode && !nativeTouch
+                && !pictureInPicture && !session.isViewOnly()
+                && !multiFinger && !singleFingerPanActive
+                && hardwarePointerDevice == NO_MOUSE && penPointer < 0
+                && viewport.width() > 0 && viewport.height() > 0;
+    }
+    private void updateLoupe(float fingerX, float fingerY, float normX, float normY, boolean dragState) {
+        if (!canShowLoupe()) {
+            hideLoupe();
+            return;
+        }
+        loupeVisible = true;
+        loupeDragging = dragState;
+        loupeFingerX = fingerX;
+        loupeFingerY = fingerY;
+        loupeTargetNormX = Math.max(0f, Math.min(1f, normX));
+        loupeTargetNormY = Math.max(0f, Math.min(1f, normY));
+        requestLoupeSampleIfDue();
+        cursor.invalidate();
+    }
+    private void hideLoupe() {
+        if (!loupeVisible) return;
+        loupeVisible = false;
+        loupeDragging = false;
+        cursor.invalidate();
+    }
+    private void releaseLoupeBitmaps() {
+        loupeDestroyed = true;
+        loupeVisible = false;
+        loupeHasSample = false;
+        if (loupeBitmap != null) {
+            loupeBitmap.recycle();
+            loupeBitmap = null;
+        }
+        if (!loupeCopyInFlight && loupeScratchBitmap != null) {
+            loupeScratchBitmap.recycle();
+            loupeScratchBitmap = null;
+        }
+    }
+    private void requestLoupeSampleIfDue() {
+        if (!loupeVisible || loupeCopyInFlight || loupeDestroyed || !isAttachedToWindow()) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastLoupeCopyMs < LOUPE_COPY_INTERVAL_MS) return;
+        Surface surface = video.getHolder().getSurface();
+        if (surface == null || !surface.isValid() || frameWidth < 2 || frameHeight < 2
+                || viewport.width() <= 0 || viewport.height() <= 0) {
+            loupeHasSample = false;
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        float loupeDiameterPx = 2f * LOUPE_RADIUS_DP * density;
+        float desiredSpanViewPx = loupeDiameterPx / LOUPE_ZOOM;
+        int cropW = Math.max(24, Math.min(frameWidth, Math.round(desiredSpanViewPx * frameWidth / viewport.width())));
+        int cropH = Math.max(24, Math.min(frameHeight, Math.round(desiredSpanViewPx * frameHeight / viewport.height())));
+        float centerPxX = loupeTargetNormX * frameWidth;
+        float centerPxY = loupeTargetNormY * frameHeight;
+        int left = Math.round(centerPxX - cropW / 2f);
+        int top = Math.round(centerPxY - cropH / 2f);
+        left = Math.max(0, Math.min(frameWidth - cropW, left));
+        top = Math.max(0, Math.min(frameHeight - cropH, top));
+        int right = Math.min(frameWidth, left + cropW);
+        int bottom = Math.min(frameHeight, top + cropH);
+        if (right - left < 2 || bottom - top < 2) {
+            loupeHasSample = false;
+            return;
+        }
+        final float sampleOffsetX = (centerPxX - (left + right) * 0.5f) / (float) (right - left);
+        final float sampleOffsetY = (centerPxY - (top + bottom) * 0.5f) / (float) (bottom - top);
+        try {
+            if (loupeScratchBitmap == null || loupeScratchBitmap.isRecycled()) {
+                loupeScratchBitmap = Bitmap.createBitmap(
+                        LOUPE_BITMAP_SIZE, LOUPE_BITMAP_SIZE, Bitmap.Config.ARGB_8888);
+            }
+            final Bitmap target = loupeScratchBitmap;
+            loupeCopyInFlight = true;
+            lastLoupeCopyMs = now;
+            PixelCopy.request(surface, new Rect(left, top, right, bottom), target, result -> {
+                loupeCopyInFlight = false;
+                if (loupeDestroyed) {
+                    if (loupeScratchBitmap != null && !loupeScratchBitmap.isRecycled()) {
+                        loupeScratchBitmap.recycle();
+                    }
+                    loupeScratchBitmap = null;
+                    return;
+                }
+                if (result == PixelCopy.SUCCESS && loupeVisible) {
+                    Bitmap previous = loupeBitmap;
+                    loupeBitmap = target;
+                    loupeScratchBitmap = previous;
+                    loupeSampleOffsetX = sampleOffsetX;
+                    loupeSampleOffsetY = sampleOffsetY;
+                    loupeHasSample = true;
+                } else {
+                    loupeHasSample = false;
+                }
+                cursor.invalidate();
+            }, gestureHandler);
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException | OutOfMemoryError ignored) {
+            loupeCopyInFlight = false;
+            loupeHasSample = false;
+        }
+    }
     private void stopScrollFling() {
         removeCallbacks(scrollFlingTick);
         scroll.stopFling();
@@ -777,14 +921,15 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
                 return true;
             }
         }else{
+            float effectivePy = adjustedTouchY(e, py);
             if ((action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE) &&
                     (px != lastX || py != lastY) && !pointerPinned() &&
-                    viewport.panForAbsolutePointer(px, py, 18 * getResources().getDisplayMetrics().density) &&
+                    viewport.panForAbsolutePointer(px, effectivePy, 18 * getResources().getDisplayMetrics().density) &&
                     (hardware || virtualMouse == null)) {
                 applyViewport();
             }
             float targetX = viewport.normalizedX(px);
-            float targetY = viewport.normalizedY(py);
+            float targetY = viewport.normalizedY(effectivePy);
             // Measure finger drift on the phone, then reuse the exact remote click coordinates.
             if (tap && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER && lastTapTime >= 0 &&
                     e.getEventTime() >= lastTapTime && e.getEventTime() - lastTapTime <= 300 &&
@@ -1374,6 +1519,7 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         gestureHandler.removeCallbacks(holdFinger);
         if (fingerDown != null) fingerDown.recycle();
         fingerDown = null;
+        hideLoupe();
     }
 
     private void beginHeldDrag() {
@@ -1388,6 +1534,8 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         lastRelTapTime = -1;
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         triggerDragVisualAtCursor();
+        boolean bar = virtualMouse != null && !Float.isNaN(virtualX);
+        updateLoupe(fingerDownX, fingerDownY, bar ? virtualX : x, bar ? virtualY : y, true);
     }
 
     private void triggerDragVisualAtCursor() {
@@ -1475,6 +1623,7 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
             }
         }
         if (singleFingerPanActive) {
+            hideLoupe();
             float dx = px - lastX, dy = py - lastY;
             if (dx != 0 || dy != 0) {
                 viewport.panBy(dx, dy);
@@ -1485,7 +1634,10 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
             return;
         }
         if ((dragging || fingerMoved || mouseInput.hasVirtualButton()) && (px != lastX || py != lastY)) {
-            point(event, false, action, px, py);
+            if (point(event, false, action, px, py) && !relativeTouch() && !isMouse(event)) {
+                boolean bar = virtualMouse != null && !Float.isNaN(virtualX);
+                updateLoupe(px, py, bar ? virtualX : x, bar ? virtualY : y, dragging);
+            }
         }
     }
 
@@ -1753,25 +1905,60 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
     }
     @Override public boolean performClick() { super.performClick(); return true; }
     void setStreamFrameRate(int fps) {
-        int preferred = fps > 60 ? fps : 0;
+        int preferred = (fps >= 24 && fps <= 240) ? fps : 0;
         if (preferred == preferredFrameRate) return;
         preferredFrameRate = preferred;
         applySurfaceFrameRate(video.getHolder().getSurface());
     }
     private void applySurfaceFrameRate(Surface surface) {
-        if (Build.VERSION.SDK_INT >= 30 && surface != null && surface.isValid())
-            surface.setFrameRate(preferredFrameRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        if (Build.VERSION.SDK_INT < 30 || surface == null || !surface.isValid()) return;
+        int effectiveFps = pictureInPicture ? 0 : preferredFrameRate;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                Api31FrameRate.apply(surface, effectiveFps);
+            } else {
+                Api30FrameRate.apply(surface, effectiveFps);
+            }
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+            // Surface may be transitioning during rotation or teardown.
+        }
+    }
+    @TargetApi(30)
+    private static final class Api30FrameRate {
+        private Api30FrameRate() {}
+        static void apply(Surface surface, int fps) {
+            if (fps > 0) {
+                surface.setFrameRate((float) fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+            } else {
+                surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            }
+        }
+    }
+    @TargetApi(31)
+    private static final class Api31FrameRate {
+        private Api31FrameRate() {}
+        static void apply(Surface surface, int fps) {
+            if (fps > 0) {
+                surface.setFrameRate((float) fps,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.CHANGE_FRAME_RATE_ALWAYS);
+            } else {
+                surface.setFrameRate(0f,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            }
+        }
     }
     void attachSurfaceIfValid() {
         Surface surface = video.getHolder().getSurface();
         if (surface != null && surface.isValid()) {
-            if (preferredFrameRate != 0) applySurfaceFrameRate(surface);
+            applySurfaceFrameRate(surface);
             session.surface(surface);
         }
     }
     @Override public void surfaceCreated(SurfaceHolder holder) {
         Surface surface = holder.getSurface();
-        if (preferredFrameRate != 0) applySurfaceFrameRate(surface);
+        applySurfaceFrameRate(surface);
         session.surface(surface);
     }
     @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height) { }
@@ -1780,6 +1967,7 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         super.onWindowFocusChanged(hasWindowFocus);
         if (!hasWindowFocus) {
             stopScrollFling();
+            hideLoupe();
             if (gameMouseRequested) releaseMouse();
             mouseInput.releaseHoverMiddleButtons();
             hardwarePointerPositioned = false;
@@ -1787,7 +1975,8 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
             synthesizedWheelInside = false;
         }
     }
-    @Override protected void onDetachedFromWindow() { releaseMouse(); super.onDetachedFromWindow(); }
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); loupeDestroyed = false; }
+    @Override protected void onDetachedFromWindow() { releaseMouse(); releaseLoupeBitmaps(); super.onDetachedFromWindow(); }
     private final class Cursor extends View {
         private final Drawable glyph;
         private final int glyphSize;
@@ -1798,6 +1987,11 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
         private int hostDisplay = -1;
         private float hostX, hostY;
         private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint loupeBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint loupeBitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint loupeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path loupeClipPath = new Path();
+        private final RectF loupeDstRect = new RectF();
         private long rippleStartMs = -1;
         private float rippleX, rippleY;
         private boolean rippleDragPulse;
@@ -1887,6 +2081,100 @@ final class RemoteVideoView extends FrameLayout implements SurfaceHolder.Callbac
             float px = pointerPinned() ? fixedTipX : viewport.left() + (bar ? virtualX : x) * viewport.width();
             float py = pointerPinned() ? fixedTipY : viewport.top() + (bar ? virtualY : y) * viewport.height();
             drawPointer(canvas, px, py);
+            drawLoupeIfActive(canvas, px, py);
+        }
+        private void drawLoupeIfActive(Canvas canvas, float targetPx, float targetPy) {
+            if (!loupeVisible || getWidth() <= 0 || getHeight() <= 0) return;
+            float radius = LOUPE_RADIUS_DP * density;
+            float margin = 8f * density;
+            float aboveOffset = LOUPE_ABOVE_FINGER_DP * density;
+            float cx = Math.max(radius + margin, Math.min(getWidth() - radius - margin, loupeFingerX));
+            float cy = loupeFingerY - aboveOffset - radius;
+            if (cy < radius + margin) {
+                // Near top edge: place loupe beside finger so it never clips off-screen.
+                cy = Math.max(radius + margin, Math.min(getHeight() - radius - margin, loupeFingerY));
+                float sideShift = radius + aboveOffset;
+                if (loupeFingerX - sideShift >= radius + margin) {
+                    cx = loupeFingerX - sideShift;
+                } else {
+                    cx = Math.min(getWidth() - radius - margin, loupeFingerX + sideShift);
+                }
+            }
+
+            // Subtle tether indicator from actual target point toward the loupe edge.
+            loupeStrokePaint.setStyle(Paint.Style.STROKE);
+            loupeStrokePaint.setStrokeWidth(1.25f * density);
+            loupeStrokePaint.setColor(loupeDragging ? 0x994A90FF : 0x88FFFFFF);
+            canvas.drawCircle(targetPx, targetPy, 3.5f * density, loupeStrokePaint);
+
+            // Soft drop shadow halo.
+            loupeBgPaint.setStyle(Paint.Style.FILL);
+            loupeBgPaint.setColor(0x55000000);
+            canvas.drawCircle(cx, cy + 3f * density, radius + 2.5f * density, loupeBgPaint);
+
+            loupeClipPath.reset();
+            loupeClipPath.addCircle(cx, cy, radius, Path.Direction.CW);
+            int saved = canvas.save();
+            canvas.clipPath(loupeClipPath);
+
+            loupeBgPaint.setColor(0xE6161A22);
+            canvas.drawCircle(cx, cy, radius, loupeBgPaint);
+
+            if (loupeHasSample && loupeBitmap != null && !loupeBitmap.isRecycled()) {
+                float diameter = radius * 2f;
+                float shiftX = -loupeSampleOffsetX * diameter;
+                float shiftY = -loupeSampleOffsetY * diameter;
+                loupeDstRect.set(cx - radius + shiftX, cy - radius + shiftY,
+                        cx + radius + shiftX, cy + radius + shiftY);
+                canvas.drawBitmap(loupeBitmap, null, loupeDstRect, loupeBitmapPaint);
+            } else {
+                // Graceful fallback: high-contrast precision reticle grid when PixelCopy is unavailable.
+                loupeStrokePaint.setStyle(Paint.Style.STROKE);
+                loupeStrokePaint.setStrokeWidth(1f * density);
+                loupeStrokePaint.setColor(0x33FFFFFF);
+                float step = radius * 0.45f;
+                canvas.drawLine(cx - radius, cy - step, cx + radius, cy - step, loupeStrokePaint);
+                canvas.drawLine(cx - radius, cy + step, cx + radius, cy + step, loupeStrokePaint);
+                canvas.drawLine(cx - step, cy - radius, cx - step, cy + radius, loupeStrokePaint);
+                canvas.drawLine(cx + step, cy - radius, cx + step, cy + radius, loupeStrokePaint);
+                canvas.drawCircle(cx, cy, radius * 0.55f, loupeStrokePaint);
+            }
+
+            // High-contrast crosshair with open 3.5dp center hole for clear 12px target alignment.
+            float arm = 16f * density;
+            float hole = 3.5f * density;
+            loupeStrokePaint.setStyle(Paint.Style.STROKE);
+            loupeStrokePaint.setStrokeCap(Paint.Cap.ROUND);
+            loupeStrokePaint.setStrokeWidth(2.8f * density);
+            loupeStrokePaint.setColor(0xCC000000);
+            drawCrosshairArms(canvas, cx, cy, hole, arm, loupeStrokePaint);
+            canvas.drawCircle(cx, cy, hole, loupeStrokePaint);
+
+            loupeStrokePaint.setStrokeWidth(1.3f * density);
+            loupeStrokePaint.setColor(loupeDragging ? 0xFF5CA3FF : 0xFFFFFFFF);
+            drawCrosshairArms(canvas, cx, cy, hole, arm, loupeStrokePaint);
+            canvas.drawCircle(cx, cy, hole, loupeStrokePaint);
+
+            loupeBgPaint.setStyle(Paint.Style.FILL);
+            loupeBgPaint.setColor(loupeDragging ? 0xFF4A90FF : 0xFF34C759);
+            canvas.drawCircle(cx, cy, 1.3f * density, loupeBgPaint);
+
+            canvas.restoreToCount(saved);
+
+            // Outer dark ring + crisp bright rim.
+            loupeStrokePaint.setStyle(Paint.Style.STROKE);
+            loupeStrokePaint.setStrokeWidth(3f * density);
+            loupeStrokePaint.setColor(0xCC101318);
+            canvas.drawCircle(cx, cy, radius, loupeStrokePaint);
+            loupeStrokePaint.setStrokeWidth(1.8f * density);
+            loupeStrokePaint.setColor(loupeDragging ? 0xFF4A90FF : 0xF2FFFFFF);
+            canvas.drawCircle(cx, cy, radius - 0.8f * density, loupeStrokePaint);
+        }
+        private void drawCrosshairArms(Canvas canvas, float cx, float cy, float hole, float arm, Paint paint) {
+            canvas.drawLine(cx - arm, cy, cx - hole, cy, paint);
+            canvas.drawLine(cx + hole, cy, cx + arm, cy, paint);
+            canvas.drawLine(cx, cy - arm, cx, cy - hole, paint);
+            canvas.drawLine(cx, cy + hole, cx, cy + arm, paint);
         }
         private void drawRippleIfActive(Canvas canvas) {
             if (rippleStartMs < 0) return;

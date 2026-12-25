@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <filesystem>
+#include <android/api-level.h>
 #include <android/native_window_jni.h>
 #include <android/data_space.h>
 #include <dlfcn.h>
@@ -208,6 +209,7 @@ struct Session {
   uint32_t width = 0, height = 0;
   uint64_t frame_id = 0;
   int software_format = 0;
+  int32_t active_dataspace = -1;
   std::optional<VideoPicture> surface_picture;
   void DetachDecoderSurface() {
     if (surface_picture) surface_picture->RenderSurface(nullptr);
@@ -328,6 +330,8 @@ struct Session {
     window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
     surface_ready = window != nullptr;
     width = height = 0;
+    software_format = 0;
+    active_dataspace = -1;
   }
   ~Session() {
     audio_output.SetEnabled(false);
@@ -620,15 +624,101 @@ void Video(const MiniRtcVideoFrame* frame, const char*, size_t,
 constexpr int kYv12 = 0x32315659;
 using SetWindowDataSpace = int32_t (*)(ANativeWindow*, int32_t);
 
-bool ConfigureSoftwareWindow(ANativeWindow* window, const VideoPicture& picture, int format) {
-  // Android 8 lacks the dataspace setter. Use the RGB path on those devices.
+SetWindowDataSpace ResolveSetWindowDataSpace() {
+  // ANativeWindow_setBuffersDataSpace requires Android 9 (API 28)+.
+  if (android_get_device_api_level() < 28) return nullptr;
   static const auto set_space = reinterpret_cast<SetWindowDataSpace>(
       dlsym(RTLD_DEFAULT, "ANativeWindow_setBuffersDataSpace"));
+  return set_space;
+}
+
+int32_t ToAndroidDataSpace(android_controller::WindowColorTarget target) {
+  using android_controller::WindowColorTarget;
+  switch (target) {
+    case WindowColorTarget::kBt2020Pq:
+      return ADATASPACE_BT2020_PQ;
+    case WindowColorTarget::kBt709:
+      return ADATASPACE_BT709;
+    case WindowColorTarget::kSrgb:
+      return ADATASPACE_SRGB;
+    case WindowColorTarget::kBt601_625:
+      return ADATASPACE_BT601_625;
+    case WindowColorTarget::kUnknown:
+    default:
+      return ADATASPACE_UNKNOWN;
+  }
+}
+
+void ApplySurfaceDataSpace(Session* s, const VideoPicture& picture) {
+  auto set_space = ResolveSetWindowDataSpace();
+  if (!set_space || !s->window) return;
+  const int32_t desired = ToAndroidDataSpace(
+      picture.ResolveWindowColorTarget(/*is_surface=*/true, /*is_rgba=*/false));
+  const bool should_apply =
+      picture.IsHdr10() ||
+      s->active_dataspace == ADATASPACE_BT2020_PQ ||
+      picture.color_space.matrix == MiniRtcColorMatrixBt709 ||
+      picture.color_space.range == MiniRtcColorRangeFull ||
+      s->active_dataspace != -1;
+  if (!should_apply || desired == s->active_dataspace) return;
+  if (set_space(s->window, desired) == 0) {
+    s->active_dataspace = desired;
+    return;
+  }
+  if (desired == ADATASPACE_BT2020_PQ) {
+    const int32_t fallback = ADATASPACE_BT709;
+    if (s->active_dataspace != fallback && set_space(s->window, fallback) == 0) {
+      s->active_dataspace = fallback;
+    }
+  }
+}
+
+bool ApplySoftwareDataSpace(ANativeWindow* window, const VideoPicture& picture,
+                            int format, int32_t* active_dataspace) {
+  auto set_space = ResolveSetWindowDataSpace();
+  if (!set_space) {
+    if (active_dataspace) *active_dataspace = -1;
+    return format != kYv12;
+  }
+  const bool is_rgba = (format == WINDOW_FORMAT_RGBA_8888);
+  const int32_t desired = ToAndroidDataSpace(
+      picture.ResolveWindowColorTarget(/*is_surface=*/false, is_rgba));
+  if (active_dataspace && *active_dataspace == desired) return true;
+  if (set_space(window, desired) == 0) {
+    if (active_dataspace) *active_dataspace = desired;
+    return true;
+  }
+  if (desired == ADATASPACE_BT2020_PQ) {
+    const int32_t sdr_fallback = is_rgba ? ADATASPACE_SRGB : ADATASPACE_BT709;
+    if (set_space(window, sdr_fallback) == 0) {
+      if (active_dataspace) *active_dataspace = sdr_fallback;
+      return true;
+    }
+  }
+  if (format == kYv12 && desired != ADATASPACE_BT601_625) {
+    if (set_space(window, ADATASPACE_BT601_625) == 0) {
+      if (active_dataspace) *active_dataspace = ADATASPACE_BT601_625;
+      return true;
+    }
+    return false;
+  }
+  if (is_rgba && desired != ADATASPACE_UNKNOWN) {
+    if (set_space(window, ADATASPACE_UNKNOWN) == 0) {
+      if (active_dataspace) *active_dataspace = ADATASPACE_UNKNOWN;
+      return true;
+    }
+  }
+  return is_rgba;
+}
+
+bool ConfigureSoftwareWindow(ANativeWindow* window, const VideoPicture& picture,
+                             int format, int32_t* active_dataspace) {
+  // Android 8 lacks the dataspace setter. Use the RGB path on those devices.
+  auto set_space = ResolveSetWindowDataSpace();
   if (format == kYv12 && !set_space) return false;
   if (ANativeWindow_setBuffersGeometry(window, picture.width, picture.height, format) != 0) return false;
-  if (format == kYv12) return set_space(window, ADATASPACE_BT601_625) == 0;
-  if (set_space) set_space(window, ADATASPACE_UNKNOWN);
-  return true;
+  if (active_dataspace) *active_dataspace = -1;
+  return ApplySoftwareDataSpace(window, picture, format, active_dataspace);
 }
 
 bool PostSoftwarePicture(ANativeWindow* window, const VideoPicture& picture, int format) {
@@ -658,6 +748,7 @@ void RenderVideo(Session* s, VideoPicture picture) {
   if (s->stopping || !s->window || picture.generation != s->video_generation) return;
   const bool size_changed = s->width != w || s->height != h;
   if (picture.IsSurface()) {
+    ApplySurfaceDataSpace(s, picture);
     if (picture.RenderSurface(s->window) != 0) return;
     // Keep a consumed token to detach the codec before Surface destruction,
     // monitor switching, or CPU rendering after a software fallback.
@@ -666,13 +757,20 @@ void RenderVideo(Session* s, VideoPicture picture) {
     const bool was_surface = s->surface_picture.has_value();
     s->DetachDecoderSurface();
     if (size_changed || was_surface || !s->software_format) {
-      s->software_format = ConfigureSoftwareWindow(s->window, picture, kYv12) ? kYv12 : 0;
+      s->software_format =
+          ConfigureSoftwareWindow(s->window, picture, kYv12, &s->active_dataspace)
+              ? kYv12
+              : 0;
+    } else {
+      ApplySoftwareDataSpace(s->window, picture, s->software_format,
+                             &s->active_dataspace);
     }
     // Some gralloc implementations accept YV12 geometry but refuse a CPU lock.
     // Retry the same frame in RGBA and remember the working layout.
     if (s->software_format != kYv12 || !PostSoftwarePicture(s->window, picture, kYv12)) {
       if (s->software_format != WINDOW_FORMAT_RGBA_8888 &&
-          !ConfigureSoftwareWindow(s->window, picture, WINDOW_FORMAT_RGBA_8888)) return;
+          !ConfigureSoftwareWindow(s->window, picture, WINDOW_FORMAT_RGBA_8888,
+                                   &s->active_dataspace)) return;
       s->software_format = WINDOW_FORMAT_RGBA_8888;
       if (!PostSoftwarePicture(s->window, picture, s->software_format)) return;
     }
@@ -1259,7 +1357,7 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nControl)(
   auto* s = From(handle); if (!s) return;
   RemoteAction action{};
   if (type == display_id && value >= 0 && value < 8) {
-    { std::lock_guard<std::mutex> lock(s->render_mutex); s->display = value; ++s->video_generation; s->renderer.Clear(); s->DetachDecoderSurface(); s->width = s->height = 0; }
+    { std::lock_guard<std::mutex> lock(s->render_mutex); s->display = value; ++s->video_generation; s->renderer.Clear(); s->DetachDecoderSurface(); s->width = s->height = 0; s->software_format = 0; s->active_dataspace = -1; }
     action.type = display_id; action.d = value;
   } else if (type == audio_capture) {
     action.type = audio_capture; action.a = value != 0;

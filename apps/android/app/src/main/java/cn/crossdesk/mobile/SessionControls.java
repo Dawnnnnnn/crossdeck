@@ -66,6 +66,7 @@ final class SessionControls extends FrameLayout {
         default boolean isGamepadPassthroughEnabled() { return true; }
         default boolean isGamepadRumbleEnabled() { return true; }
         default int connectedGamepadCount() { return 0; }
+        default List<String> connectedGamepadNames() { return Collections.emptyList(); }
         default void displayDpi(int dpiPercent) {}
         default void triggerRemoteUpdate() {}
         default void cancelRemoteUpdateReconnect() {}
@@ -87,6 +88,10 @@ final class SessionControls extends FrameLayout {
         default void setCutoutFullScreen(boolean enabled) {}
         default float pointerSensitivity() { return RemoteVideoView.DEFAULT_POINTER_SENSITIVITY; }
         default void setPointerSensitivity(float value) {}
+        default boolean touchLoupeEnabled() { return false; }
+        default void setTouchLoupeEnabled(boolean enabled) {}
+        default boolean pointerFingerOffsetEnabled() { return false; }
+        default void setPointerFingerOffsetEnabled(boolean enabled) {}
         default boolean clipboardAutoSync() { return false; }
         default void setClipboardAutoSync(boolean enabled) {}
         default int audioVolumePercent() { return 100; }
@@ -119,7 +124,7 @@ final class SessionControls extends FrameLayout {
     private final RemoteKeyboard keyboard;
     private final IntConsumer keyboardInsetChanged;
     private VirtualMouseBar mouseBar;
-    private boolean regularMouseVisible, gameMouseVisible, externalMouseActive, pictureInPicture;
+    private boolean regularMouseVisible, gameMouseVisible, externalMouseActive, externalKeyboardActive, pictureInPicture;
     private boolean hideOrbFullscreen, miniHudEnabled;
     private ScrollView menuScroll;
     private int activeTab = 0; // 0=操控, 1=画面, 2=工具, 3=安全与音频
@@ -142,6 +147,8 @@ final class SessionControls extends FrameLayout {
     private LinearLayout[] tabPanels;
 
     // Tab 0 (操控) persistent refs for in-place diff refresh.
+    private LinearLayout workstationBanner;
+    private TextView workstationBannerText;
     private LinearLayout touchModeCard, pointerModeCard;
     private MobileUi.Icon touchModeIcon, pointerModeIcon;
     private TextView touchModeTitle, pointerModeTitle;
@@ -150,8 +157,8 @@ final class SessionControls extends FrameLayout {
     private SeekBar sensitivitySeek;
     private TextView sensitivityValue;
     private LinearLayout advancedInputBody;
-    private TextView advancedInputChevron;
-    private Switch swNativeTouch, swPinPointer, swFollowPointer, swInvertWheel, swFixedPicture;
+    private TextView advancedInputChevron, loupeHintView, offsetHintView;
+    private Switch swTouchLoupe, swPointerOffset, swNativeTouch, swPinPointer, swFollowPointer, swInvertWheel, swFixedPicture;
     private View btnKeyMapping;
     private LinearLayout controlGamepadHost, advGamepadHost;
 
@@ -203,7 +210,7 @@ final class SessionControls extends FrameLayout {
     private TextView remoteUpdateBadge, remoteUpdateButton, remoteUpdateStatus;
     private ProgressBar remoteUpdateProgress;
     private LinearLayout audioGamepadHost;
-    private TextView gamepadCountView, gamepadStatusView;
+    private TextView gamepadCountView, gamepadNamesView, gamepadStatusView;
     private Switch gamepadPassthroughSwitch, gamepadRumbleSwitch;
 
     // Banners & notices.
@@ -778,6 +785,16 @@ final class SessionControls extends FrameLayout {
         if (externalMouseActive == active) return;
         externalMouseActive = active;
         positionMouse();
+        refreshControlsInPlace();
+    }
+
+    void setExternalPeripherals(boolean mouseConnected, boolean keyboardConnected) {
+        boolean changed = externalMouseActive != mouseConnected || externalKeyboardActive != keyboardConnected;
+        externalMouseActive = mouseConnected;
+        externalKeyboardActive = keyboardConnected;
+        if (!changed) return;
+        positionMouse();
+        refreshControlsInPlace();
     }
 
     void setHostPlatform(String platform) {
@@ -1007,7 +1024,8 @@ final class SessionControls extends FrameLayout {
 
     private void positionMouse() {
         if (mouseBar == null || gameVideo == null) return;
-        boolean visible = gameSession != null && !gameSession.isViewOnly() && !externalMouseActive
+        boolean visible = gameSession != null && !gameSession.isViewOnly()
+                && !externalMouseActive && !externalKeyboardActive
                 && VirtualMousePreference.shown(mouseVisible(), gameActive && gamePad != null && gamePad.isEditing(),
                         pictureInPicture, waiting.getVisibility() != GONE);
         if (!visible) {
@@ -1240,6 +1258,8 @@ final class SessionControls extends FrameLayout {
         tabButtons = null;
         tabPanels = null;
         touchModeCard = pointerModeCard = null;
+        workstationBanner = null;
+        workstationBannerText = null;
         touchModeIcon = pointerModeIcon = null;
         touchModeTitle = pointerModeTitle = null;
         tileKeyboard = tileShortcutBar = tileVirtualMouse = tileGameMode = null;
@@ -1247,8 +1267,8 @@ final class SessionControls extends FrameLayout {
         sensitivitySeek = null;
         sensitivityValue = null;
         advancedInputBody = null;
-        advancedInputChevron = null;
-        swNativeTouch = swPinPointer = swFollowPointer = swInvertWheel = swFixedPicture = null;
+        advancedInputChevron = loupeHintView = offsetHintView = null;
+        swTouchLoupe = swPointerOffset = swNativeTouch = swPinPointer = swFollowPointer = swInvertWheel = swFixedPicture = null;
         btnKeyMapping = null;
         controlGamepadHost = advGamepadHost = audioGamepadHost = null;
         presetButtons = null;
@@ -1283,7 +1303,7 @@ final class SessionControls extends FrameLayout {
         remoteUpdateSection = null;
         remoteUpdateBadge = remoteUpdateButton = remoteUpdateStatus = null;
         remoteUpdateProgress = null;
-        gamepadCountView = gamepadStatusView = null;
+        gamepadCountView = gamepadNamesView = gamepadStatusView = null;
         gamepadPassthroughSwitch = gamepadRumbleSwitch = null;
         fileList = null;
         trafficCells = null;
@@ -1465,6 +1485,20 @@ final class SessionControls extends FrameLayout {
     private LinearLayout buildInputTab() {
         LinearLayout panel = ui.column();
 
+        // Peripheral workstation adaptive status banner (visible when external mouse/keyboard connected).
+        workstationBanner = ui.row();
+        workstationBanner.setBackground(ui.background(ui.accentSurface, 12));
+        workstationBanner.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
+        workstationBanner.addView(ui.icon("keyboard", ui.blue), ui.size(16, 16));
+        workstationBannerText = ui.text("", 12, true);
+        workstationBannerText.setTextColor(ui.blue);
+        workstationBannerText.setPadding(ui.dp(8), 0, 0, 0);
+        workstationBanner.addView(workstationBannerText, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams wsLp = new LinearLayout.LayoutParams(-1, -2);
+        wsLp.bottomMargin = ui.dp(10);
+        workstationBanner.setVisibility(GONE);
+        panel.addView(workstationBanner, wsLp);
+
         // Primary 2-mode toggle: 触控模式 / 指针模式.
         LinearLayout modeRow = ui.row();
         touchModeIcon = ui.icon("touch", ui.ink);
@@ -1565,6 +1599,23 @@ final class SessionControls extends FrameLayout {
             advancedInputBody.setVisibility(advancedInputExpanded ? VISIBLE : GONE);
             refreshGamepadStatus();
         });
+
+        swTouchLoupe = switchRow(advancedInputBody, L10n.tr("精准触控放大镜"), checked -> {
+            actions.setTouchLoupeEnabled(checked);
+            refreshControlsInPlace();
+        });
+        loupeHintView = ui.text(L10n.tr("触控模式下长按或拖点时在指尖上方显示放大准星"), 11, false);
+        loupeHintView.setTextColor(ui.secondary);
+        loupeHintView.setPadding(0, 0, 0, ui.dp(4));
+        advancedInputBody.addView(loupeHintView);
+        swPointerOffset = switchRow(advancedInputBody, L10n.tr("指针防遮挡偏移"), checked -> {
+            actions.setPointerFingerOffsetEnabled(checked);
+            refreshControlsInPlace();
+        });
+        offsetHintView = ui.text(L10n.tr("触控模式下将指针相对指尖上移 16dp，避免手指遮挡小按钮"), 11, false);
+        offsetHintView.setTextColor(ui.secondary);
+        offsetHintView.setPadding(0, 0, 0, ui.dp(4));
+        advancedInputBody.addView(offsetHintView);
 
         swNativeTouch = switchRow(advancedInputBody, L10n.tr("原生触控"), checked -> toggleNativeTouch(checked));
         swPinPointer = switchRow(advancedInputBody, L10n.tr("固定指针"), checked -> {
@@ -2109,6 +2160,18 @@ final class SessionControls extends FrameLayout {
             boolean nativeTouchOn = gameVideo != null && gameVideo.nativeTouchEnabled();
 
             // Tab 0: 操控
+            if (workstationBanner != null && workstationBannerText != null) {
+                boolean hasExt = (externalMouseActive || externalKeyboardActive) && !viewOnly;
+                workstationBanner.setVisibility(hasExt ? VISIBLE : GONE);
+                if (hasExt) {
+                    String wsText = externalMouseActive && externalKeyboardActive
+                            ? L10n.tr("外设工作站模式 · 已接入外接键鼠，虚拟鼠标已自动隐藏")
+                            : externalMouseActive
+                            ? L10n.tr("外设工作站模式 · 已接入外接鼠标，虚拟鼠标已自动隐藏")
+                            : L10n.tr("外设工作站模式 · 已接入外接键盘，虚拟鼠标已自动隐藏");
+                    workstationBannerText.setText(wsText);
+                }
+            }
             if (touchModeCard != null && pointerModeCard != null) {
                 boolean touchSelected = !relative && !nativeTouchOn;
                 boolean pointerSelected = relative && !nativeTouchOn;
@@ -2138,6 +2201,21 @@ final class SessionControls extends FrameLayout {
                 if (sensitivitySeek.getProgress() != prog) sensitivitySeek.setProgress(prog);
                 sensitivityValue.setText(String.format(Locale.ROOT, "%.2fx", sens));
                 sensitivitySeek.setEnabled(!viewOnly);
+            }
+            boolean showTouchPrecision = !gameActive && !viewOnly;
+            if (swTouchLoupe != null) {
+                swTouchLoupe.setVisibility(showTouchPrecision ? VISIBLE : GONE);
+                swTouchLoupe.setChecked(actions.touchLoupeEnabled());
+            }
+            if (loupeHintView != null) {
+                loupeHintView.setVisibility(showTouchPrecision ? VISIBLE : GONE);
+            }
+            if (swPointerOffset != null) {
+                swPointerOffset.setVisibility(showTouchPrecision ? VISIBLE : GONE);
+                swPointerOffset.setChecked(actions.pointerFingerOffsetEnabled());
+            }
+            if (offsetHintView != null) {
+                offsetHintView.setVisibility(showTouchPrecision ? VISIBLE : GONE);
             }
             if (swNativeTouch != null) {
                 boolean showNative = gameSession != null && gameSession.supportsNativeTouch() && !viewOnly;
@@ -2310,7 +2388,7 @@ final class SessionControls extends FrameLayout {
             }
         }
         if (targetHost == null) {
-            gamepadCountView = gamepadStatusView = null;
+            gamepadCountView = gamepadNamesView = gamepadStatusView = null;
             gamepadPassthroughSwitch = gamepadRumbleSwitch = null;
             return;
         }
@@ -2332,7 +2410,17 @@ final class SessionControls extends FrameLayout {
             String countText = count > 0 ? L10n.format("已连接 {0} 个手柄", count)
                     : passthrough ? L10n.tr("未检测到本地手柄") : "";
             gamepadCountView.setText(countText);
+            gamepadCountView.setTextColor(count > 0 ? ui.green : ui.secondary);
             gamepadCountView.setVisibility(countText.isEmpty() ? GONE : VISIBLE);
+        }
+        if (gamepadNamesView != null) {
+            List<String> names = actions.connectedGamepadNames();
+            if (names != null && !names.isEmpty()) {
+                gamepadNamesView.setText(String.join(" · ", names));
+                gamepadNamesView.setVisibility(VISIBLE);
+            } else {
+                gamepadNamesView.setVisibility(GONE);
+            }
         }
         if (gamepadStatusView != null) {
             String hint = "";
@@ -2381,6 +2469,13 @@ final class SessionControls extends FrameLayout {
         gamepadCountView.setTextColor(ui.secondary);
         gpHeader.addView(gamepadCountView);
         gpCard.addView(gpHeader);
+        gamepadNamesView = ui.text("", 11, false);
+        gamepadNamesView.setTextColor(ui.secondary);
+        gamepadNamesView.setSingleLine();
+        gamepadNamesView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        gamepadNamesView.setPadding(0, ui.dp(4), 0, 0);
+        gamepadNamesView.setVisibility(GONE);
+        gpCard.addView(gamepadNamesView);
         ui.gap(gpCard, 4);
         gamepadPassthroughSwitch = switchRow(gpCard, L10n.tr("游戏手柄透传"), checked -> {
             actions.toggleGamepadPassthrough(checked);

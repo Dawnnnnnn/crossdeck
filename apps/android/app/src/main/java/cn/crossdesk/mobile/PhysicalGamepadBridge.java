@@ -17,6 +17,8 @@ import android.os.VibratorManager;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Discovers up to 4 external physical gamepads (USB / Bluetooth), translates Android
@@ -74,6 +76,10 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
                               int leftTrigger, int rightTrigger, boolean reliable);
     }
 
+    interface ConnectionListener {
+        void onGamepadConnectionChanged(int connectedCount, String addedName, String removedName);
+    }
+
     private final Context appContext;
     private final InputManager inputManager;
     private final SharedPreferences preferences;
@@ -83,11 +89,13 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
     private final SlotState[] slots = new SlotState[MAX_SLOTS];
 
     private boolean registered;
+    private boolean initialScanning;
     private boolean passthroughEnabled = true;
     private boolean rumbleEnabled = true;
     private boolean heartbeatScheduled;
     private int phoneFallbackOwnerSlot = -1;
     private volatile Runnable connectedCountListener;
+    private volatile ConnectionListener connectionListener;
     private int lastReportedConnectedCount = -1;
 
     private final Runnable heartbeatTask = new Runnable() {
@@ -173,17 +181,40 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         connectedCountListener = listener;
     }
 
+    void setConnectionListener(ConnectionListener listener) {
+        connectionListener = listener;
+    }
+
+    List<String> connectedGamepadNames() {
+        List<String> names = new ArrayList<>();
+        for (SlotState s : slots) {
+            if (s.deviceId >= 0) {
+                names.add(s.deviceName.isEmpty() ? ("Gamepad " + (s.slot + 1)) : s.deviceName);
+            }
+        }
+        return names;
+    }
+
     static boolean isDriverReady(String driverStatus) {
         return driverStatus == null || driverStatus.isEmpty() || "ready".equals(driverStatus);
     }
 
     private void notifyConnectedCountChanged() {
+        notifyConnectionEvent(null, null);
+    }
+
+    private void notifyConnectionEvent(String addedName, String removedName) {
         int count = connectedGamepadCount();
-        if (count == lastReportedConnectedCount) return;
+        boolean countChanged = count != lastReportedConnectedCount;
         lastReportedConnectedCount = count;
-        Runnable listener = connectedCountListener;
-        if (listener != null) {
-            mainHandler.post(listener);
+        if (!countChanged && addedName == null && removedName == null) return;
+        Runnable legacy = connectedCountListener;
+        ConnectionListener detailed = connectionListener;
+        if (legacy != null || detailed != null) {
+            mainHandler.post(() -> {
+                if (legacy != null) legacy.run();
+                if (detailed != null) detailed.onGamepadConnectionChanged(count, addedName, removedName);
+            });
         }
     }
 
@@ -191,7 +222,12 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         if (registered || inputManager == null) return;
         registered = true;
         inputManager.registerInputDeviceListener(this, mainHandler);
-        scanConnectedDevices();
+        initialScanning = true;
+        try {
+            scanConnectedDevices();
+        } finally {
+            initialScanning = false;
+        }
         notifyConnectedCountChanged();
     }
 
@@ -534,11 +570,12 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         cancelPendingFlush(slot);
         stopSlotRumble(slot.slot);
         boolean wasSent = slot.connectedSent;
+        String removedName = slot.deviceName;
         slot.clearDevice();
         if (wasSent) {
             emitState(slot, false, true);
         }
-        notifyConnectedCountChanged();
+        notifyConnectionEvent(null, initialScanning ? null : removedName);
     }
 
     private void submitSlot(SlotState slot, boolean immediate) {
@@ -629,7 +666,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         for (SlotState s : slots) {
             if (s.deviceId < 0) {
                 s.assignDevice(device);
-                notifyConnectedCountChanged();
+                notifyConnectionEvent(initialScanning ? null : s.deviceName, null);
                 return s;
             }
         }
@@ -897,6 +934,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
     private final class SlotState {
         final int slot;
         int deviceId = -1;
+        String deviceName = "";
         int sequence;
         boolean connectedSent;
 
@@ -949,6 +987,8 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         void assignDevice(InputDevice device) {
             clearInputs();
             deviceId = device.getId();
+            String rawName = device.getName();
+            deviceName = rawName == null ? "" : rawName.trim();
             connectedSent = false;
             refreshCapabilities(device);
         }
@@ -985,6 +1025,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
             claimedDownL2 = false;
             claimedDownR2 = false;
             deviceId = -1;
+            deviceName = "";
             connectedSent = false;
             hasAnalogLTrigger = false;
             hasAnalogRTrigger = false;

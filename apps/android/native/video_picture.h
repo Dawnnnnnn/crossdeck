@@ -15,6 +15,14 @@
 #include <vector>
 
 namespace crossdesk::android_controller {
+enum class WindowColorTarget : int32_t {
+  kUnknown = 0,
+  kSrgb,
+  kBt709,
+  kBt601_625,
+  kBt2020Pq,
+};
+
 struct VideoPicture {
   uint32_t width, height;
   uint64_t captured_us, received_us, generation;
@@ -22,10 +30,33 @@ struct VideoPicture {
   std::shared_ptr<void> native_owner;
   MiniRtcCpuNv12Frame planes{};
   MiniRtcAndroidMediaCodecFrame media_codec{};
+  MiniRtcVideoColorSpace color_space{};
 
   bool IsSurface() const { return media_codec.render && native_owner; }
   int RenderSurface(void* window) const {
     return IsSurface() ? media_codec.render(native_owner.get(), window) : -1;
+  }
+
+  bool IsHdr10() const {
+    return color_space.bit_depth == MiniRtcVideoBitDepth10 &&
+           color_space.matrix == MiniRtcColorMatrixBt2020 &&
+           color_space.transfer == MiniRtcColorTransferPqSt2084;
+  }
+
+  WindowColorTarget ResolveWindowColorTarget(bool is_surface,
+                                             bool is_rgba) const {
+    if (IsHdr10()) return WindowColorTarget::kBt2020Pq;
+    if (is_rgba) return WindowColorTarget::kSrgb;
+    if (is_surface) {
+      return color_space.range == MiniRtcColorRangeFull
+                 ? WindowColorTarget::kSrgb
+                 : WindowColorTarget::kBt709;
+    }
+    if (color_space.matrix == MiniRtcColorMatrixBt709 ||
+        color_space.matrix == MiniRtcColorMatrixBt2020) {
+      return WindowColorTarget::kBt709;
+    }
+    return WindowColorTarget::kBt601_625;
   }
 
   const uint8_t* Y() const { return native_owner ? planes.y_plane : pixels.data(); }
@@ -39,7 +70,8 @@ struct VideoPicture {
     if (!w || !h || w > 8192 || h > 8192 || (w & 1) || (h & 1) ||
         static_cast<uint64_t>(w) * h > 33554432) return std::nullopt;
     VideoPicture result{w, h, frame.captured_timestamp, frame.received_timestamp,
-                        generation, {}, {}, {}, {}};
+                        generation, {}, {}, {}, {},
+                        MiniRtcNativeVideoFrameGetColorSpace(nullptr)};
     const auto* native = frame.native_frame;
     const bool valid_native = native && native->struct_size >= sizeof(*native) &&
         native->width == w && native->height == h && native->owner;
@@ -48,6 +80,7 @@ struct VideoPicture {
       native->retain(native->owner);
       result.native_owner = std::shared_ptr<void>(native->owner, native->release);
       result.media_codec = native->payload.android_media_codec;
+      result.color_space = MiniRtcNativeVideoFrameGetColorSpace(native);
       return result;
     }
     if (valid_native && native->type == MiniRtcNativeVideoFrameCpuNv12 &&
@@ -58,6 +91,7 @@ struct VideoPicture {
         native->retain(native->owner);
         result.native_owner = std::shared_ptr<void>(native->owner, native->release);
         result.planes = planes;
+        result.color_space = MiniRtcNativeVideoFrameGetColorSpace(native);
         return result;
       }
     }
@@ -65,6 +99,9 @@ struct VideoPicture {
     if (frame.data && frame.size >= size) {
       result.pixels.resize(size);
       std::memcpy(result.pixels.data(), frame.data, size);
+      if (valid_native) {
+        result.color_space = MiniRtcNativeVideoFrameGetColorSpace(native);
+      }
     } else if (valid_native && native->copy_to_nv12) {
       result.pixels.resize(size);
       if (native->copy_to_nv12(native->owner, result.pixels.data(), size) != 0)
