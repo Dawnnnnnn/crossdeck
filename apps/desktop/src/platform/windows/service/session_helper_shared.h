@@ -87,9 +87,29 @@ inline std::wstring GetCrossDeskSessionHelperPipeName(DWORD session_id) {
          std::to_wstring(session_id);
 }
 
+inline std::wstring GetCrossDeskSessionHelperPipeName(
+    DWORD session_id, const std::wstring& random_suffix) {
+  std::wstring name = GetCrossDeskSessionHelperPipeName(session_id);
+  if (!random_suffix.empty()) {
+    name.push_back(L'-');
+    name += random_suffix;
+  }
+  return name;
+}
+
 inline std::wstring GetCrossDeskSecureInputHelperPipeName(DWORD session_id) {
   return std::wstring(kCrossDeskSecureInputHelperPipePrefix) +
          std::to_wstring(session_id);
+}
+
+inline std::wstring GetCrossDeskSecureInputHelperPipeName(
+    DWORD session_id, const std::wstring& random_suffix) {
+  std::wstring name = GetCrossDeskSecureInputHelperPipeName(session_id);
+  if (!random_suffix.empty()) {
+    name.push_back(L'-');
+    name += random_suffix;
+  }
+  return name;
 }
 
 inline std::wstring GetCrossDeskSecureDesktopFrameMappingName(

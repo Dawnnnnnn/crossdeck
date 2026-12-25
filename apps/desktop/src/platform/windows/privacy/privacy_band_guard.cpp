@@ -265,7 +265,22 @@ bool PrivacyBandGuard::Reconcile(std::string& error) {
       const bool drifted = !GetWindowRect(hwnd, &actual) ||
                            !SameRect(actual, rect) || !IsWindowVisible(hwnd);
       // Keep topmost Z-order reinforced cleanly without disrupting focus.
-      if (drifted || GetWindow(hwnd, GW_HWNDPREV) != nullptr) {
+      // Skip our own cover windows across multi-monitor setups so sibling cover
+      // windows do not ping-pong SetWindowPos(HWND_TOPMOST) at 10 Hz.
+      bool foreign_window_above = false;
+      for (HWND prev = GetWindow(hwnd, GW_HWNDPREV); prev != nullptr;
+           prev = GetWindow(prev, GW_HWNDPREV)) {
+        if (!IsWindowVisible(prev)) continue;
+        const bool is_own_cover = std::any_of(
+            windows_.begin(), windows_.end(), [&](const auto& w) {
+              return PrivacyU64ToHwnd(w.hwnd) == prev;
+            });
+        if (!is_own_cover) {
+          foreign_window_above = true;
+          break;
+        }
+      }
+      if (drifted || foreign_window_above) {
         if (!SetWindowPos(hwnd, HWND_TOPMOST, rect.left, rect.top,
                           rect.right - rect.left, rect.bottom - rect.top,
                           SWP_NOACTIVATE | SWP_SHOWWINDOW |

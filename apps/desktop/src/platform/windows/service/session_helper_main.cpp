@@ -332,6 +332,7 @@ inline bool IsLastServiceUpdateResultFailure(std::string_view stage,
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -1339,6 +1340,7 @@ std::string HandleVirtualDisplayCommand(const std::string& command,
 }
 
 void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
+                         const std::wstring& configured_pipe_name,
                          HelperState* helper_state,
                          VirtualDisplayJobState* virtual_display_job) {
   IpcSecurityAttributes security_attributes;
@@ -1359,18 +1361,28 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
 
   HANDLE pipe = INVALID_HANDLE_VALUE;
   std::wstring pipe_name =
-      crossdesk::GetCrossDeskSessionHelperPipeName(session_id);
+      !configured_pipe_name.empty()
+          ? configured_pipe_name
+          : crossdesk::GetCrossDeskSessionHelperPipeName(session_id);
   while (stop_event == nullptr ||
          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
     if (pipe == INVALID_HANDLE_VALUE) {
       pipe = CreateNamedPipeW(
-          pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+          pipe_name.c_str(),
+          PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+              FILE_FLAG_FIRST_PIPE_INSTANCE,
           PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
               PIPE_REJECT_REMOTE_CLIENTS,
           1, 4096, 4096, 0, pipe_attributes);
     }
     if (pipe == INVALID_HANDLE_VALUE) {
-      LOG_ERROR("CreateNamedPipeW failed in helper, error={}", GetLastError());
+      const DWORD pipe_err = GetLastError();
+      LOG_ERROR("CreateNamedPipeW failed in helper, error={}", pipe_err);
+      if (pipe_err == ERROR_ACCESS_DENIED) {
+        LOG_ERROR("Session helper pipe already exists (possible squatting); "
+                  "refusing to start");
+        break;
+      }
       if (stop_event != nullptr) {
         WaitForSingleObject(stop_event, 1000);
       }
@@ -1697,7 +1709,10 @@ DWORD FindLogonUiPidInSession(DWORD session_id) {
     if (_wcsicmp(entry.szExeFile, L"LogonUI.exe") != 0) continue;
     DWORD pid_session = 0xFFFFFFFF;
     if (ProcessIdToSessionId(entry.th32ProcessID, &pid_session) &&
-        pid_session == session_id) {
+        pid_session == session_id &&
+        crossdesk::IsVerifiedSystemUiProcess(
+            entry.th32ProcessID, L"LogonUI.exe",
+            /*require_system32_and_system_sid=*/true)) {
       found_pid = entry.th32ProcessID;
       break;
     }
@@ -1714,17 +1729,8 @@ bool IsPidLogonUiInSession(DWORD pid, DWORD session_id,
   if (!ProcessIdToSessionId(pid, &pid_session) || pid_session != session_id) {
     return false;
   }
-  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (process == nullptr) return false;
-  std::wstring path(32768, L'\0');
-  DWORD size = static_cast<DWORD>(path.size());
-  const BOOL queried =
-      QueryFullProcessImageNameW(process, 0, path.data(), &size);
-  CloseHandle(process);
-  if (!queried || size == 0) return false;
-  path.resize(size);
-  const std::wstring filename = std::filesystem::path(path).filename().wstring();
-  return _wcsicmp(filename.c_str(), L"LogonUI.exe") == 0;
+  return crossdesk::IsVerifiedSystemUiProcess(
+      pid, L"LogonUI.exe", /*require_system32_and_system_sid=*/true);
 }
 
 bool SendVkTap(WORD vk) {
@@ -1846,9 +1852,13 @@ struct DynamicUiaSession {
 
   bool Initialize(DWORD connection_timeout_ms = 300,
                   DWORD transaction_timeout_ms = 350) {
-    uia_mod = LoadLibraryW(L"uiautomationcore.dll");
+    // Hardened replacement for legacy LoadLibraryW(L"uiautomationcore.dll")
+    // and LoadLibraryW(L"ole32.dll"): restrict lookup strictly to System32.
+    uia_mod = LoadLibraryExW(L"uiautomationcore.dll", nullptr,
+                             LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (uia_mod == nullptr) return false;
-    ole_mod = LoadLibraryW(L"ole32.dll");
+    ole_mod =
+        LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (ole_mod == nullptr) return false;
 
     const auto co_init =
@@ -2776,7 +2786,10 @@ bool ParseSecureInputCaptureCommand(const std::string& command,
                          &request_out->interactive_stage,
                          &request_out->interactive_desktop);
   }
-  return request_out->width > 0 && request_out->height > 0;
+  constexpr int kMaxSecureCaptureDimension = 16384;
+  return request_out->width > 0 && request_out->height > 0 &&
+         request_out->width <= kMaxSecureCaptureDimension &&
+         request_out->height <= kMaxSecureCaptureDimension;
 }
 
 bool ParseSecureInputCaptureStartCommand(const std::string& command,
@@ -2826,7 +2839,10 @@ bool ParseSecureInputCaptureStartCommand(const std::string& command,
                          &request_out->interactive_stage,
                          &request_out->interactive_desktop);
   }
-  return request_out->width > 0 && request_out->height > 0;
+  constexpr int kMaxSecureCaptureDimension = 16384;
+  return request_out->width > 0 && request_out->height > 0 &&
+         request_out->width <= kMaxSecureCaptureDimension &&
+         request_out->height <= kMaxSecureCaptureDimension;
 }
 
 INPUT BuildAbsoluteMouseMoveInput(int x, int y) {
@@ -3186,24 +3202,45 @@ struct SecureDesktopCaptureResources {
 
 std::vector<uint8_t> CaptureSecureDesktopFrame(
     const SecureCaptureRequest& request) {
+  constexpr int kMaxSecureCaptureDimension = 16384;
+  if (request.width <= 0 || request.height <= 0 ||
+      request.width > kMaxSecureCaptureDimension ||
+      request.height > kMaxSecureCaptureDimension) {
+    return BuildTextResponseBytes(BuildErrorJson("invalid_capture_size"));
+  }
+  const uint64_t y_plane_u64 =
+      static_cast<uint64_t>(request.width) * static_cast<uint64_t>(request.height);
+  const uint64_t nv12_size_u64 = (y_plane_u64 * 3ULL) / 2ULL;
+  const uint64_t total_size_u64 =
+      static_cast<uint64_t>(sizeof(crossdesk::CrossDeskSecureDesktopFrameHeader)) +
+      nv12_size_u64;
+  if (nv12_size_u64 == 0ULL ||
+      total_size_u64 > static_cast<uint64_t>(
+                           crossdesk::kCrossDeskSecureInputPipeBufferBytes) ||
+      total_size_u64 >
+          static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+    return BuildTextResponseBytes(BuildErrorJson("invalid_capture_size"));
+  }
+
   SecureDesktopCaptureResources capture;
   if (!capture.Initialize(request) || !capture.Capture(request)) {
     return BuildTextResponseBytes(
         BuildErrorJson(capture.error, capture.error_code));
   }
 
-  const size_t nv12_size =
-      static_cast<size_t>(request.width) * request.height * 3 / 2;
+  const size_t nv12_size = static_cast<size_t>(nv12_size_u64);
   crossdesk::CrossDeskSecureDesktopFrameHeader header{};
   // Each pipe client handles one command, so an intermediate capture buffer
   // cannot be reused. Convert straight into the response payload.
-  std::vector<uint8_t> response(sizeof(header) + nv12_size);
+  std::vector<uint8_t> response(static_cast<size_t>(total_size_u64));
   uint8_t* payload = response.data() + sizeof(header);
   const int convert_result = capture.frame_nv12
-      ? (std::memcpy(payload, capture.frame_nv12->data(), nv12_size), 0)
+      ? (capture.frame_nv12->size() >= nv12_size
+             ? (std::memcpy(payload, capture.frame_nv12->data(), nv12_size), 0)
+             : -1)
       : libyuv::ARGBToNV12(
       capture.frame_bits, capture.frame_stride, payload, request.width,
-      payload + static_cast<size_t>(request.width) * request.height,
+      payload + static_cast<size_t>(y_plane_u64),
       request.width, request.width, request.height);
 
   if (convert_result != 0) {
@@ -3414,13 +3451,27 @@ std::vector<uint8_t> PrepareSecureDesktopSharedCapture(
     return BuildTextResponseBytes(BuildErrorJson("invalid_capture_state"));
   }
 
-  const size_t payload_size =
-      static_cast<size_t>(request.width) * request.height * 3 / 2;
-  const size_t mapping_size =
-      sizeof(crossdesk::CrossDeskSecureDesktopSharedFrameHeader) + payload_size;
-  if (payload_size == 0 || mapping_size > MAXDWORD) {
+  constexpr int kMaxSecureCaptureDimension = 16384;
+  if (request.width <= 0 || request.height <= 0 ||
+      request.width > kMaxSecureCaptureDimension ||
+      request.height > kMaxSecureCaptureDimension) {
     return BuildTextResponseBytes(BuildErrorJson("invalid_capture_size"));
   }
+  const uint64_t payload_size_u64 =
+      (static_cast<uint64_t>(request.width) *
+       static_cast<uint64_t>(request.height) * 3ULL) /
+      2ULL;
+  const uint64_t mapping_size_u64 =
+      static_cast<uint64_t>(
+          sizeof(crossdesk::CrossDeskSecureDesktopSharedFrameHeader)) +
+      payload_size_u64;
+  if (payload_size_u64 == 0ULL || mapping_size_u64 > static_cast<uint64_t>(MAXDWORD) ||
+      mapping_size_u64 >
+          static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+    return BuildTextResponseBytes(BuildErrorJson("invalid_capture_size"));
+  }
+  const size_t payload_size = static_cast<size_t>(payload_size_u64);
+  const size_t mapping_size = static_cast<size_t>(mapping_size_u64);
 
   IpcSecurityAttributes security_attributes;
   if (!security_attributes.Initialize(crossdesk::kCrossDeskPrivilegedPipeSddl)) {
@@ -3799,7 +3850,8 @@ void HandleSecureInputHelperPipeClient(
   CloseHandle(pipe);
 }
 
-void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
+void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
+                                    const std::wstring& configured_pipe_name) {
   auto capture_state = std::make_shared<SecureSharedCaptureState>();
   capture_state->session_id = session_id;
   auto client_tracker = std::make_shared<ActivePipeClientTracker>();
@@ -3814,24 +3866,37 @@ void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
   SECURITY_ATTRIBUTES* pipe_attributes = security_attributes.get();
 
   std::wstring pipe_name =
-      crossdesk::GetCrossDeskSecureInputHelperPipeName(session_id);
+      !configured_pipe_name.empty()
+          ? configured_pipe_name
+          : crossdesk::GetCrossDeskSecureInputHelperPipeName(session_id);
+  bool first_pipe_instance = true;
   while (stop_event == nullptr ||
          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
+    const DWORD open_mode =
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+        (first_pipe_instance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
     HANDLE pipe = CreateNamedPipeW(
-        pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        pipe_name.c_str(), open_mode,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
             PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES,
         crossdesk::kCrossDeskSecureInputPipeBufferBytes, 4096, 0,
         pipe_attributes);
     if (pipe == INVALID_HANDLE_VALUE) {
+      const DWORD pipe_err = GetLastError();
       LOG_ERROR("CreateNamedPipeW failed in secure input helper, error={}",
-                GetLastError());
+                pipe_err);
+      if (first_pipe_instance && pipe_err == ERROR_ACCESS_DENIED) {
+        LOG_ERROR("Secure input helper pipe already exists (possible "
+                  "squatting); refusing to start");
+        break;
+      }
       if (stop_event != nullptr) {
         WaitForSingleObject(stop_event, 1000);
       }
       continue;
     }
+    first_pipe_instance = false;
 
     OVERLAPPED overlapped{};
     overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -3922,6 +3987,7 @@ void PrintUsage() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
   const DWORD shutdown_error = crossdesk::ConfigureWindowsShutdownOrder(
       crossdesk::WindowsShutdownRole::helper);
   EnablePerMonitorDpiAwareness();
@@ -3932,15 +3998,40 @@ int main(int argc, char* argv[]) {
              shutdown_error);
   }
 
+  auto parse_inherited_handle = [](const char* text, HANDLE* out) -> bool {
+    if (text == nullptr || *text == '\0' || out == nullptr) return false;
+    uint64_t val = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+      if (*p < '0' || *p > '9') return false;
+      const uint64_t digit = static_cast<uint64_t>(*p - '0');
+      if (val > ((std::numeric_limits<uint64_t>::max)() - digit) / 10u) {
+        return false;
+      }
+      val = val * 10u + digit;
+    }
+    if (val == 0u ||
+        val > static_cast<uint64_t>(
+                  (std::numeric_limits<uintptr_t>::max)())) {
+      return false;
+    }
+    *out = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(val));
+    return true;
+  };
+
   bool run_helper = false;
   bool run_secure_input_helper = false;
   bool run_privacy_uiaccess_overlay = false;
   DWORD expected_session_id = 0xFFFFFFFF;
+  std::wstring configured_pipe_name;
   std::wstring stop_event_name;
   std::wstring service_lifetime_name;
   std::wstring shared_name;
   std::wstring ready_event_name;
   std::wstring update_event_name;
+  HANDLE inherited_shared_mapping = nullptr;
+  HANDLE inherited_stop_event = nullptr;
+  HANDLE inherited_ready_event = nullptr;
+  HANDLE inherited_update_event = nullptr;
   for (int index = 1; index < argc; ++index) {
     std::string argument = argv[index];
     if (argument == "--session-helper") {
@@ -3964,6 +4055,10 @@ int main(int argc, char* argv[]) {
       }
       continue;
     }
+    if (argument == "--pipe-name" && index + 1 < argc) {
+      configured_pipe_name = Utf8ToWide(argv[++index]);
+      continue;
+    }
     if (argument == "--stop-event" && index + 1 < argc) {
       stop_event_name = Utf8ToWide(argv[++index]);
       continue;
@@ -3984,6 +4079,34 @@ int main(int argc, char* argv[]) {
       update_event_name = Utf8ToWide(argv[++index]);
       continue;
     }
+    if (argument == "--shared-handle" && index + 1 < argc) {
+      if (!parse_inherited_handle(argv[++index], &inherited_shared_mapping)) {
+        LOG_ERROR("Invalid --shared-handle argument");
+        return 1;
+      }
+      continue;
+    }
+    if (argument == "--stop-handle" && index + 1 < argc) {
+      if (!parse_inherited_handle(argv[++index], &inherited_stop_event)) {
+        LOG_ERROR("Invalid --stop-handle argument");
+        return 1;
+      }
+      continue;
+    }
+    if (argument == "--ready-handle" && index + 1 < argc) {
+      if (!parse_inherited_handle(argv[++index], &inherited_ready_event)) {
+        LOG_ERROR("Invalid --ready-handle argument");
+        return 1;
+      }
+      continue;
+    }
+    if (argument == "--update-handle" && index + 1 < argc) {
+      if (!parse_inherited_handle(argv[++index], &inherited_update_event)) {
+        LOG_ERROR("Invalid --update-handle argument");
+        return 1;
+      }
+      continue;
+    }
   }
 
   if (!run_helper && !run_secure_input_helper &&
@@ -3997,8 +4120,8 @@ int main(int argc, char* argv[]) {
   if (!service_lifetime_name.empty() && !lifetime.Start(service_lifetime_name))
     return 1;
   ProcessIdToSessionId(GetCurrentProcessId(), &current_session_id);
-  HANDLE stop_event = nullptr;
-  if (!stop_event_name.empty()) {
+  HANDLE stop_event = inherited_stop_event;
+  if (stop_event == nullptr && !stop_event_name.empty()) {
     stop_event = OpenEventW(SYNCHRONIZE, FALSE, stop_event_name.c_str());
     if (stop_event == nullptr) {
       LOG_ERROR("OpenEventW failed for stop event, error={}", GetLastError());
@@ -4017,8 +4140,20 @@ int main(int argc, char* argv[]) {
     overlay_args.stop_event_name = stop_event_name;
     overlay_args.ready_event_name = ready_event_name;
     overlay_args.update_event_name = update_event_name;
+    overlay_args.external_shared_mapping = inherited_shared_mapping;
     overlay_args.external_stop_event = stop_event;
+    overlay_args.external_ready_event = inherited_ready_event;
+    overlay_args.external_update_event = inherited_update_event;
     const int exit_code = crossdesk::RunPrivacyUiAccessOverlay(overlay_args);
+    if (inherited_shared_mapping != nullptr) {
+      CloseHandle(inherited_shared_mapping);
+    }
+    if (inherited_ready_event != nullptr) {
+      CloseHandle(inherited_ready_event);
+    }
+    if (inherited_update_event != nullptr) {
+      CloseHandle(inherited_update_event);
+    }
     if (stop_event != nullptr) {
       CloseHandle(stop_event);
     }
@@ -4035,16 +4170,32 @@ int main(int argc, char* argv[]) {
       LOG_WARN("Secure input helper session mismatch: expected={}, current={}",
                expected_session_id, current_session_id);
     }
+    if (!configured_pipe_name.empty() &&
+        configured_pipe_name.rfind(
+            crossdesk::kCrossDeskSecureInputHelperPipePrefix, 0) != 0) {
+      LOG_ERROR("Invalid secure input helper --pipe-name prefix");
+      if (stop_event != nullptr) CloseHandle(stop_event);
+      return 1;
+    }
 
     LOG_INFO("Secure input helper initial desktop: '{}'",
              WideToUtf8(GetCurrentThreadDesktopNameW()));
-    SecureInputHelperIpcServerLoop(stop_event, current_session_id);
+    SecureInputHelperIpcServerLoop(stop_event, current_session_id,
+                                   configured_pipe_name);
 
     if (stop_event != nullptr) {
       CloseHandle(stop_event);
     }
     LOG_INFO("Secure input helper exiting: session_id={}", current_session_id);
     return 0;
+  }
+
+  if (!configured_pipe_name.empty() &&
+      configured_pipe_name.rfind(crossdesk::kCrossDeskSessionHelperPipePrefix,
+                                 0) != 0) {
+    LOG_ERROR("Invalid session helper --pipe-name prefix");
+    if (stop_event != nullptr) CloseHandle(stop_event);
+    return 1;
   }
 
   LOG_INFO(
@@ -4082,7 +4233,8 @@ int main(int argc, char* argv[]) {
       virtual_display_job.extended_recovery_path, {},
       /*allow_helper_pipe=*/false);
   std::thread ipc_thread(HelperIpcServerLoop, stop_event, current_session_id,
-                         &helper_state, &virtual_display_job);
+                         configured_pipe_name, &helper_state,
+                         &virtual_display_job);
 
   while (true) {
     DWORD wait_result =

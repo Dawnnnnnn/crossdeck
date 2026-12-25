@@ -168,6 +168,8 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
           if (cursor_guard_.Start(cover_error) &&
               ActivateSoftwareOverlay(cover_text, cover_error)) {
             ddcci_active_ = true;
+            ddcci_cover_text_ = cover_text;
+            ddcci_desktop_unavailable_ = false;
             LOG_INFO(
                 "Privacy: display-off Layer 1 active (DDC/CI hardware power-off "
                 "on {} monitor(s) + injection-free {} black anti-peek cover)",
@@ -200,7 +202,10 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
   void UpdateText(const PrivacyScreenText& text) override {
     allow_local_unlock_ = text.allow_local_unlock;
     PrivacyScreenText effective = text;
-    if (ddcci_active_) effective.black_screen = true;
+    if (ddcci_active_) {
+      effective.black_screen = true;
+      ddcci_cover_text_ = effective;
+    }
     if (active_tier_ == PrivacyOverlayTier::uiaccess_zbid2) {
       uiaccess_guard_.UpdateCoverStyle(effective);
     } else if (active_tier_ == PrivacyOverlayTier::local_topmost) {
@@ -209,7 +214,8 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
   }
   void Recover() override {
     ddcci_display_off_.Stop();
-    ddcci_active_ = false;
+    ddcci_active_ = ddcci_display_off_.active();
+    ddcci_desktop_unavailable_ = false;
     display_off_.Stop();
     StopSoftwareOverlay();
     input_guard_.Stop();
@@ -242,7 +248,9 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
     cursor_guard_.Stop(cursor_error);
   }
 
-  bool RecoveryPending() const override { return display_off_.active(); }
+  bool RecoveryPending() const override {
+    return display_off_.active() || ddcci_display_off_.recovery_pending();
+  }
 
   bool IsRecovered() const override {
     return !ddcci_active_ && !ddcci_display_off_.active() &&
@@ -291,10 +299,48 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
       // Keep physical monitors powered off across transient lock/UAC transitions
       // without waking them. On the unlocked Default desktop, continuously
       // enforce the anti-peek black cover and cursor guard in case someone
-      // manually presses a monitor power button.
+      // manually presses a monitor power button. When CrossDeckService tears
+      // down the UIAccess overlay on WTS_SESSION_LOCK (ERROR_CANCELLED), rebuild
+      // the cover and cursor guard seamlessly upon unlock instead of faulting
+      // and waking all physical displays.
       if (IsWindowsPrivacyDesktopAvailable(false)) {
+        const bool uiaccess_session_cancelled =
+            active_tier_ == PrivacyOverlayTier::uiaccess_zbid2 &&
+            uiaccess_guard_.LastSharedError() == ERROR_CANCELLED;
+        if (ddcci_desktop_unavailable_ || uiaccess_session_cancelled) {
+          std::string probe_err;
+          const bool cover_needs_rebuild =
+              uiaccess_session_cancelled ||
+              active_tier_ == PrivacyOverlayTier::none ||
+              !ActiveOverlayHealthy(probe_err) ||
+              !cursor_guard_.Healthy(probe_err);
+          if (cover_needs_rebuild) {
+            LOG_INFO(
+                "Privacy: rebuilding DDC/CI Layer 1 anti-peek cover after "
+                "lock/UAC transition (desktop_returned={}, "
+                "uiaccess_cancelled={})",
+                ddcci_desktop_unavailable_, uiaccess_session_cancelled);
+            StopSoftwareOverlay();
+            std::string stop_cursor_err;
+            cursor_guard_.Stop(stop_cursor_err);
+            std::string rebuild_err;
+            WaitForHostCursor();
+            if (!cursor_guard_.Start(rebuild_err) ||
+                !ActivateSoftwareOverlay(ddcci_cover_text_, rebuild_err)) {
+              last_health_ = {
+                  rebuild_err.empty()
+                      ? "Failed to rebuild privacy anti-peek cover after unlock"
+                      : rebuild_err,
+                  false};
+              return last_health_;
+            }
+            health_error_.clear();
+          }
+          ddcci_desktop_unavailable_ = false;
+        }
         last_health_ = CheckHealth();
       } else {
+        ddcci_desktop_unavailable_ = true;
         last_health_ = {{}, false, true};
       }
       return last_health_;
@@ -664,6 +710,8 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
   bool block_input_ = false;
   WindowsDdcDisplayOff ddcci_display_off_;
   bool ddcci_active_ = false;
+  PrivacyScreenText ddcci_cover_text_{};
+  bool ddcci_desktop_unavailable_ = false;
   WindowsPrivacyDisplayOff display_off_;
   PrivacyCursorGuard cursor_guard_;
   PrivacyUiAccessGuard uiaccess_guard_;

@@ -498,6 +498,25 @@ class AdaptiveDisplayMatcher {
       }
     }
 
+    // Any active virtual display that did not short-circuit via in-place resize
+    // (for example switching to a different display slot or missing a resize
+    // callback) must be released cleanly before provisioning a new virtual
+    // display; otherwise overwriting virtual_ownership_ destroys a reused VDA
+    // lease immediately or leaks a ghost usbmmidd connector.
+    if (mode_ == AdaptiveMatchMode::kVirtualDisplay) {
+      auto restored = RestoreLocked();
+      if (!restored.restored) {
+        result.status = restored.deferred
+                            ? AdaptiveMatchStatus::kBlockedByPrivacy
+                            : AdaptiveMatchStatus::kVirtualProvisionFailed;
+        result.active_mode = mode_;
+        result.virtual_display_label = virtual_display_label_;
+        result.reason = restored.reason.empty() ? "virtual_restore_failed"
+                                                : restored.reason;
+        return result;
+      }
+    }
+
     // If a physical mode switch was active, restore physical first so the
     // physical screen returns to native resolution while virtual takes over.
     if (mode_ == AdaptiveMatchMode::kPhysicalSwitched) {

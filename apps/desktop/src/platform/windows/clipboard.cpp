@@ -128,9 +128,18 @@ std::optional<std::vector<std::string>> Clipboard::GetFiles(uint64_t* sequence) 
   CloseClipboardOnExit close;
   if (sequence && ChangeCount() != *sequence) return std::nullopt;
   const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+  if (!drop) return std::nullopt;
+  const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+  // Over-limit (>128) or empty file lists are not transient clipboard failures:
+  // return an engaged empty vector so callers advance sampled_change_, revoke
+  // stale offers, and fall back cleanly instead of stalling Ctrl+V.
+  if (count == 0 || count > 128) {
+    if (sequence) *sequence = ChangeCount();
+    return std::vector<std::string>{};
+  }
   std::vector<std::string> paths;
-  const UINT count = drop ? DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0) : 0;
-  if (count <= 128) for (UINT i = 0; i < count; ++i) {
+  paths.reserve(count);
+  for (UINT i = 0; i < count; ++i) {
     const UINT size = DragQueryFileW(drop, i, nullptr, 0);
     std::wstring path(size + 1, L'\0');
     if (!size || !DragQueryFileW(drop, i, path.data(), size + 1)) break;
@@ -138,7 +147,7 @@ std::optional<std::vector<std::string>> Clipboard::GetFiles(uint64_t* sequence) 
     const auto utf8 = std::filesystem::path(path).u8string();
     paths.emplace_back(utf8.begin(), utf8.end());
   }
-  if (!count || paths.size() != count) return std::nullopt;
+  if (paths.size() != count) return std::nullopt;
   if (sequence) *sequence = ChangeCount();
   return paths;
 }

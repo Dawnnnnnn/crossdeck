@@ -8,6 +8,8 @@
 #define _SPEAKER_CAPTURE_CONTROLLER_H_
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -20,10 +22,17 @@ namespace crossdesk {
 // can then finish without keeping the GUI or its peer alive.
 class SpeakerCaptureController {
  public:
+  static constexpr size_t kMonoFrameBytes = 480u * sizeof(int16_t);
+  static constexpr size_t kStereoFrameBytes = 480u * 2u * sizeof(int16_t);
+
   using Factory = std::function<std::unique_ptr<SpeakerCapturer>()>;
   struct Options {
     bool mute_local_output = false;
     bool capture_all_outputs = false;
+    // 0 = auto (desktop platforms default to 48 kHz 2ch stereo 1920 B/10 ms;
+    // backends may also tag frames with "audio_mono"/"audio_stereo"),
+    // 1 = force 960 B mono frames, 2 = force 1920 B stereo frames.
+    uint8_t channels = 0u;
   };
   struct RetryPolicy {
     unsigned max_attempts = 3;

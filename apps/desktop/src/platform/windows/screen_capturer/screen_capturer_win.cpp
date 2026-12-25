@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
@@ -33,6 +34,7 @@
 #include "interactive_desktop.h"
 #include "interactive_state.h"
 #include "named_pipe_deadline.h"
+#include "pipe_security.h"
 #include "rd_log.h"
 #include "screen_capturer_dxgi.h"
 #include "screen_capturer_gdi.h"
@@ -350,6 +352,49 @@ bool ParseSecureDesktopFrameResponse(const std::vector<uint8_t>& response,
   return true;
 }
 
+struct CachedSecureInputHelperEndpoint {
+  std::mutex mutex;
+  DWORD session_id = 0xFFFFFFFFu;
+  DWORD pid = 0;
+  std::wstring pipe_name;
+};
+
+CachedSecureInputHelperEndpoint& SharedSecureInputHelperEndpoint() {
+  static CachedSecureInputHelperEndpoint endpoint;
+  return endpoint;
+}
+
+std::wstring Utf8ToWideForPipeName(const std::string& utf8) {
+  if (utf8.empty()) return {};
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.c_str(),
+      static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return {};
+  std::wstring out(static_cast<size_t>(needed), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.c_str(),
+                          static_cast<int>(utf8.size()), out.data(),
+                          needed) != needed) {
+    return {};
+  }
+  return out;
+}
+
+void UpdateCachedSecureInputHelperEndpoint(DWORD session_id, DWORD pid,
+                                           const std::string& pipe_name_utf8) {
+  auto& ep = SharedSecureInputHelperEndpoint();
+  std::lock_guard<std::mutex> lock(ep.mutex);
+  const std::wstring pipe_w = Utf8ToWideForPipeName(pipe_name_utf8);
+  if (!pipe_w.empty() &&
+      pipe_w.rfind(kCrossDeskSecureInputHelperPipePrefix, 0) == 0) {
+    ep.session_id = session_id;
+    ep.pid = pid;
+    ep.pipe_name = pipe_w;
+  } else if (ep.session_id == session_id && pid == 0) {
+    ep.pid = 0;
+    ep.pipe_name.clear();
+  }
+}
+
 SecureDesktopServiceStatus ReadSecureDesktopServiceStatus() {
   SecureDesktopServiceStatus status;
   std::vector<uint8_t> response;
@@ -358,6 +403,11 @@ SecureDesktopServiceStatus ReadSecureDesktopServiceStatus() {
                                   kSecureDesktopStatusPipeTimeoutMs, &response,
                                   &status.error, &error_code)) {
     status.error_code = error_code;
+    return status;
+  }
+  if (!IsJsonNestingWithinLimit(std::string_view(
+          reinterpret_cast<const char*>(response.data()), response.size()))) {
+    status.error = "invalid_service_status_json_depth";
     return status;
   }
   Json json = Json::parse(response.begin(), response.end(), nullptr, false);
@@ -380,6 +430,11 @@ SecureDesktopServiceStatus ReadSecureDesktopServiceStatus() {
     status.error = "service_session_mismatch";
     return status;
   }
+
+  UpdateCachedSecureInputHelperEndpoint(
+      json.value("active_session_id", 0xFFFFFFFFu),
+      json.value("secure_input_helper_pid", 0u),
+      json.value("secure_input_helper_pipe_name", std::string()));
 
   if (ShouldNormalizeUnlockToUserDesktop(
           json.value("interactive_lock_screen_visible", false),
@@ -430,19 +485,37 @@ bool QuerySecureDesktopHelperCommand(DWORD session_id,
     return false;
   }
 
-  const std::wstring pipe_name =
-      GetCrossDeskSecureInputHelperPipeName(session_id);
+  std::wstring pipe_name;
+  DWORD expected_pid = 0;
+  {
+    auto& ep = SharedSecureInputHelperEndpoint();
+    std::lock_guard<std::mutex> lock(ep.mutex);
+    if (ep.session_id == session_id && !ep.pipe_name.empty()) {
+      pipe_name = ep.pipe_name;
+      expected_pid = ep.pid;
+    }
+  }
+  if (pipe_name.empty()) {
+    pipe_name = GetCrossDeskSecureInputHelperPipeName(session_id);
+  }
   std::string error;
   DWORD code = 0;
   // Starting may have to join/release the old GPU producer first. Its reply
   // cannot use the short deadline intended for lightweight control messages.
+  const bool is_capture_frame =
+      command.rfind(kCrossDeskSecureInputCaptureCommandPrefix, 0) == 0;
   const DWORD timeout_ms =
-      (command.rfind(kCrossDeskSecureInputCaptureCommandPrefix, 0) == 0 ||
+      (is_capture_frame ||
        command.rfind(kCrossDeskSecureInputCaptureStartCommandPrefix, 0) == 0)
           ? 1000
           : kSecureDesktopHelperPipeTimeoutMs;
+  const size_t max_bytes =
+      is_capture_frame
+          ? static_cast<size_t>(kCrossDeskSecureInputPipeBufferBytes)
+          : kDefaultNamedPipeMaxResponseBytes;
   const bool ok = QueryNamedPipeWithDeadline(pipe_name, command, timeout_ms,
-                                             response_out, &error, &code);
+                                             response_out, &error, &code,
+                                             max_bytes, expected_pid);
   if (!ok && error_out != nullptr) {
     *error_out = error + ":" + std::to_string(code);
   }
@@ -1596,17 +1669,22 @@ void ScreenCapturerWin::MaybeAdoptVirtualDisplay() {
     // The owner refreshes its display list and input mapping every tick from
     // GetDisplayInfoList(), so the new geometry is picked up without a hint.
   } else {
-    LOG_ERROR("Windows capturer: no backend could start on usbmmidd; will retry");
+    LOG_ERROR("Windows capturer: no backend could start on virtual display; will retry");
     {
       std::lock_guard<std::mutex> lock(alias_mutex_);
       replacement_display_name_.clear();
       replacement_display_slot_ = -1;
     }
-    {
-      std::lock_guard<std::mutex> lock(impl_mutex_);
-      impl_ = std::move(previous);
+    // Never restore the already-Destroy()ed |previous| instance back into impl_;
+    // leave impl_ cleared (or restart a live fallback backend) so subsequent
+    // SwitchTo/Pause/GetDisplayInfoList calls never act on a destroyed backend.
+    previous.reset();
+    if (StartPreferredBackend(current_monitor)) {
+      if (!IsCurrentSessionUserDesktopActive()) {
+        std::lock_guard<std::mutex> lock(impl_mutex_);
+        if (impl_) impl_->Stop();
+      }
     }
-    // Retain the stopped instance for Stop() and the next ordered retry.
   }
   NotifyPrivacyCapture(on_desktop);
 }

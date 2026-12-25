@@ -5,6 +5,7 @@
 #include "d3d11_opengl_video.h"
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -392,6 +393,14 @@ struct D3D11OpenGlVideo::Impl {
         !unlock)
       return false;
     device = source_device;
+    // Enable D3D11 device multithread protection so WGL conversion and
+    // concurrent decoder/D3D11 Flip threads share the device safely.
+    {
+      ComPtr<ID3D11Multithread> mt;
+      if (SUCCEEDED(device.As(&mt)) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+      }
+    }
     // Open fails cleanly when WGL and the decoder use incompatible adapters.
     interop = open(device.Get());
     if (!interop) return false;
@@ -616,13 +625,16 @@ struct D3D11OpenGlVideo::Impl {
     return true;
   }
 
-  bool PublishConvertedToSlot(size_t next_slot, GLuint* out_texture) {
+  void CopyConvertedToSlotLocked(size_t next_slot) {
     // WGL can sample tiles from two frames when D3D11 writes directly into
     // the registered texture. Submit a full GPU copy into the inactive
     // ping-pong slot before transferring ownership to OpenGL.
     immediate->CopyResource(slots[next_slot].shared_output.Get(),
                             converted.Get());
     immediate->Flush();
+  }
+
+  bool BindSlotToGl(size_t next_slot, GLuint* out_texture) {
     if (has_active_slot && active_slot != next_slot &&
         slots[active_slot].locked) {
       if (!unlock(interop, 1, &slots[active_slot].object)) return false;
@@ -651,48 +663,54 @@ struct D3D11OpenGlVideo::Impl {
 
   bool ConvertNv12(ID3D11Texture2D* input, const MiniRtcNativeVideoFrame& frame,
                    GLuint* out_texture) {
-    if (!EnsureVideoProcessor()) return false;
     size_t next_slot = 0;
     if (!PrepareNextSlot(&next_slot)) return false;
 
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
-    desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    ComPtr<ID3D11VideoProcessorInputView> source_view;
-    if (FAILED(video->CreateVideoProcessorInputView(input, enumerator.Get(),
-                                                    &desc, &source_view)))
-      return false;
-    const auto& src = frame.payload.d3d11_decoded_nv12;
-    const bool bt709 = src.bt709 != 0;
-    const bool full_range = src.full_range != 0;
-    if (!stream_state_initialized || last_crop_x != src.crop_x ||
-        last_crop_y != src.crop_y) {
-      const RECT source{LONG(src.crop_x), LONG(src.crop_y),
-                        LONG(src.crop_x + width), LONG(src.crop_y + height)};
-      context->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE,
-                                                 &source);
-      last_crop_x = src.crop_x;
-      last_crop_y = src.crop_y;
-    }
-    if (!stream_state_initialized || last_bt709 != bt709 ||
-        last_full_range != full_range) {
-      D3D11_VIDEO_PROCESSOR_COLOR_SPACE color{};
-      color.YCbCr_Matrix = bt709 ? 1 : 0;
-      color.Nominal_Range = full_range
-                                ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
-                                : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-      context->VideoProcessorSetStreamColorSpace(processor.Get(), 0, &color);
-      last_bt709 = bt709;
-      last_full_range = full_range;
-    }
-    stream_state_initialized = true;
+    {
+      ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+          device.Get());
+      if (!EnsureVideoProcessor()) return false;
 
-    D3D11_VIDEO_PROCESSOR_STREAM stream{};
-    stream.Enable = TRUE;
-    stream.pInputSurface = source_view.Get();
-    if (FAILED(context->VideoProcessorBlt(processor.Get(), view.Get(), 0, 1,
-                                          &stream)))
-      return false;
-    return PublishConvertedToSlot(next_slot, out_texture);
+      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
+      desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+      ComPtr<ID3D11VideoProcessorInputView> source_view;
+      if (FAILED(video->CreateVideoProcessorInputView(input, enumerator.Get(),
+                                                      &desc, &source_view)))
+        return false;
+      const auto& src = frame.payload.d3d11_decoded_nv12;
+      const bool bt709 = src.bt709 != 0;
+      const bool full_range = src.full_range != 0;
+      if (!stream_state_initialized || last_crop_x != src.crop_x ||
+          last_crop_y != src.crop_y) {
+        const RECT source{LONG(src.crop_x), LONG(src.crop_y),
+                          LONG(src.crop_x + width), LONG(src.crop_y + height)};
+        context->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE,
+                                                   &source);
+        last_crop_x = src.crop_x;
+        last_crop_y = src.crop_y;
+      }
+      if (!stream_state_initialized || last_bt709 != bt709 ||
+          last_full_range != full_range) {
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE color{};
+        color.YCbCr_Matrix = bt709 ? 1 : 0;
+        color.Nominal_Range = full_range
+                                  ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+                                  : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        context->VideoProcessorSetStreamColorSpace(processor.Get(), 0, &color);
+        last_bt709 = bt709;
+        last_full_range = full_range;
+      }
+      stream_state_initialized = true;
+
+      D3D11_VIDEO_PROCESSOR_STREAM stream{};
+      stream.Enable = TRUE;
+      stream.pInputSurface = source_view.Get();
+      if (FAILED(context->VideoProcessorBlt(processor.Get(), view.Get(), 0, 1,
+                                            &stream)))
+        return false;
+      CopyConvertedToSlotLocked(next_slot);
+    }
+    return BindSlotToGl(next_slot, out_texture);
   }
 
   bool ConvertP010(ID3D11Texture2D* input, const D3D11_TEXTURE2D_DESC& in_desc,
@@ -702,89 +720,98 @@ struct D3D11OpenGlVideo::Impl {
     size_t next_slot = 0;
     if (!PrepareNextSlot(&next_slot)) return false;
 
-    ScopedKeyedMutex keyed_mutex(input);
-    if (!keyed_mutex.Ok()) return false;
+    {
+      // Lock order: IDXGIKeyedMutex -> SharedD3D11DeviceContextMutex/ID3D11Multithread
+      // matches D3D11FlipVideoRenderer::RenderSingleFrameOnRenderThread.
+      ScopedKeyedMutex keyed_mutex(input);
+      if (!keyed_mutex.Ok()) return false;
 
-    ComPtr<ID3D11ShaderResourceView> transient_y_srv;
-    ComPtr<ID3D11ShaderResourceView> transient_uv_srv;
-    ID3D11ShaderResourceView* srvs[2] = {nullptr, nullptr};
+      ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+          device.Get());
 
-    if ((in_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
-      D3D11_SHADER_RESOURCE_VIEW_DESC y_desc{};
-      y_desc.Format = DXGI_FORMAT_R16_UNORM;
-      y_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      y_desc.Texture2D.MipLevels = 1;
-      D3D11_SHADER_RESOURCE_VIEW_DESC uv_desc{};
-      uv_desc.Format = DXGI_FORMAT_R16G16_UNORM;
-      uv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      uv_desc.Texture2D.MipLevels = 1;
-      if (SUCCEEDED(device->CreateShaderResourceView(input, &y_desc,
-                                                     &transient_y_srv)) &&
-          SUCCEEDED(device->CreateShaderResourceView(input, &uv_desc,
-                                                     &transient_uv_srv))) {
-        srvs[0] = transient_y_srv.Get();
-        srvs[1] = transient_uv_srv.Get();
+      ComPtr<ID3D11ShaderResourceView> transient_y_srv;
+      ComPtr<ID3D11ShaderResourceView> transient_uv_srv;
+      ID3D11ShaderResourceView* srvs[2] = {nullptr, nullptr};
+
+      if ((in_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC y_desc{};
+        y_desc.Format = DXGI_FORMAT_R16_UNORM;
+        y_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        y_desc.Texture2D.MipLevels = 1;
+        D3D11_SHADER_RESOURCE_VIEW_DESC uv_desc{};
+        uv_desc.Format = DXGI_FORMAT_R16G16_UNORM;
+        uv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        uv_desc.Texture2D.MipLevels = 1;
+        if (SUCCEEDED(device->CreateShaderResourceView(input, &y_desc,
+                                                       &transient_y_srv)) &&
+            SUCCEEDED(device->CreateShaderResourceView(input, &uv_desc,
+                                                       &transient_uv_srv))) {
+          srvs[0] = transient_y_srv.Get();
+          srvs[1] = transient_uv_srv.Get();
+        }
       }
+      if (!srvs[0] || !srvs[1]) {
+        // Decoder P010 surfaces sometimes lack D3D11_BIND_SHADER_RESOURCE.
+        // Perform a GPU-only copy into a cached SRV-bindable P010 texture.
+        if (!EnsureP010SrvCopy(in_desc.Width, in_desc.Height)) return false;
+        immediate->CopySubresourceRegion(p010_srv_copy.Get(), 0, 0, 0, 0, input,
+                                         0, nullptr);
+        srvs[0] = p010_copy_y_srv.Get();
+        srvs[1] = p010_copy_uv_srv.Get();
+      }
+
+      const ResolvedP010Color resolved = ResolveP010Color(frame);
+      P010ToneMapConstants cb{};
+      const float inv_w =
+          in_desc.Width > 0 ? 1.0f / static_cast<float>(in_desc.Width) : 1.0f;
+      const float inv_h =
+          in_desc.Height > 0 ? 1.0f / static_cast<float>(in_desc.Height) : 1.0f;
+      cb.uv_crop_x = static_cast<float>(crop_x) * inv_w;
+      cb.uv_crop_y = static_cast<float>(crop_y) * inv_h;
+      cb.uv_crop_w = static_cast<float>(width) * inv_w;
+      cb.uv_crop_h = static_cast<float>(height) * inv_h;
+      cb.tex_width = static_cast<float>(in_desc.Width);
+      cb.tex_height = static_cast<float>(in_desc.Height);
+      cb.content_peak_nits = resolved.content_peak_nits;
+      cb.full_range = resolved.full_range ? 1u : 0u;
+      cb.color_matrix = resolved.matrix;
+      cb.color_transfer = resolved.transfer;
+      immediate->UpdateSubresource(p010_cb.Get(), 0, nullptr, &cb, 0, 0);
+
+      ID3D11RenderTargetView* rtv = p010_rtv.Get();
+      immediate->OMSetRenderTargets(1, &rtv, nullptr);
+      immediate->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+      immediate->OMSetDepthStencilState(nullptr, 0);
+      immediate->RSSetState(nullptr);
+
+      D3D11_VIEWPORT vp{};
+      vp.Width = static_cast<float>(width);
+      vp.Height = static_cast<float>(height);
+      vp.MaxDepth = 1.0f;
+      immediate->RSSetViewports(1, &vp);
+
+      immediate->IASetInputLayout(nullptr);
+      immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+      immediate->VSSetShader(p010_vs.Get(), nullptr, 0);
+      immediate->PSSetShader(p010_ps.Get(), nullptr, 0);
+      ID3D11Buffer* cbs[1] = {p010_cb.Get()};
+      immediate->PSSetConstantBuffers(0, 1, cbs);
+      ID3D11SamplerState* samplers[1] = {p010_sampler.Get()};
+      immediate->PSSetSamplers(0, 1, samplers);
+      immediate->PSSetShaderResources(0, 2, srvs);
+      immediate->Draw(4, 0);
+
+      // Unbind SRVs and RTV so the shared decoder device context never retains
+      // dangling references to transient decoded surfaces.
+      ID3D11ShaderResourceView* null_srvs[2] = {nullptr, nullptr};
+      immediate->PSSetShaderResources(0, 2, null_srvs);
+      ID3D11RenderTargetView* null_rtv = nullptr;
+      immediate->OMSetRenderTargets(1, &null_rtv, nullptr);
+
+      CopyConvertedToSlotLocked(next_slot);
     }
-    if (!srvs[0] || !srvs[1]) {
-      // Decoder P010 surfaces sometimes lack D3D11_BIND_SHADER_RESOURCE.
-      // Perform a GPU-only copy into a cached SRV-bindable P010 texture.
-      if (!EnsureP010SrvCopy(in_desc.Width, in_desc.Height)) return false;
-      immediate->CopySubresourceRegion(p010_srv_copy.Get(), 0, 0, 0, 0, input,
-                                       0, nullptr);
-      srvs[0] = p010_copy_y_srv.Get();
-      srvs[1] = p010_copy_uv_srv.Get();
-    }
 
-    const ResolvedP010Color resolved = ResolveP010Color(frame);
-    P010ToneMapConstants cb{};
-    const float inv_w =
-        in_desc.Width > 0 ? 1.0f / static_cast<float>(in_desc.Width) : 1.0f;
-    const float inv_h =
-        in_desc.Height > 0 ? 1.0f / static_cast<float>(in_desc.Height) : 1.0f;
-    cb.uv_crop_x = static_cast<float>(crop_x) * inv_w;
-    cb.uv_crop_y = static_cast<float>(crop_y) * inv_h;
-    cb.uv_crop_w = static_cast<float>(width) * inv_w;
-    cb.uv_crop_h = static_cast<float>(height) * inv_h;
-    cb.tex_width = static_cast<float>(in_desc.Width);
-    cb.tex_height = static_cast<float>(in_desc.Height);
-    cb.content_peak_nits = resolved.content_peak_nits;
-    cb.full_range = resolved.full_range ? 1u : 0u;
-    cb.color_matrix = resolved.matrix;
-    cb.color_transfer = resolved.transfer;
-    immediate->UpdateSubresource(p010_cb.Get(), 0, nullptr, &cb, 0, 0);
-
-    ID3D11RenderTargetView* rtv = p010_rtv.Get();
-    immediate->OMSetRenderTargets(1, &rtv, nullptr);
-    immediate->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
-    immediate->OMSetDepthStencilState(nullptr, 0);
-    immediate->RSSetState(nullptr);
-
-    D3D11_VIEWPORT vp{};
-    vp.Width = static_cast<float>(width);
-    vp.Height = static_cast<float>(height);
-    vp.MaxDepth = 1.0f;
-    immediate->RSSetViewports(1, &vp);
-
-    immediate->IASetInputLayout(nullptr);
-    immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    immediate->VSSetShader(p010_vs.Get(), nullptr, 0);
-    immediate->PSSetShader(p010_ps.Get(), nullptr, 0);
-    ID3D11Buffer* cbs[1] = {p010_cb.Get()};
-    immediate->PSSetConstantBuffers(0, 1, cbs);
-    ID3D11SamplerState* samplers[1] = {p010_sampler.Get()};
-    immediate->PSSetSamplers(0, 1, samplers);
-    immediate->PSSetShaderResources(0, 2, srvs);
-    immediate->Draw(4, 0);
-
-    // Unbind SRVs and RTV so the shared decoder device context never retains
-    // dangling references to transient decoded surfaces.
-    ID3D11ShaderResourceView* null_srvs[2] = {nullptr, nullptr};
-    immediate->PSSetShaderResources(0, 2, null_srvs);
-    ID3D11RenderTargetView* null_rtv = nullptr;
-    immediate->OMSetRenderTargets(1, &null_rtv, nullptr);
-
-    return PublishConvertedToSlot(next_slot, out_texture);
+    return BindSlotToGl(next_slot, out_texture);
   }
 
   void Reset() {

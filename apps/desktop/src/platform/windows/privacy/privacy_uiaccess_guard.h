@@ -33,6 +33,7 @@ class PrivacyUiAccessGuard {
   bool Stop(std::string& error);
   bool Healthy(std::string& error);
   bool Windows(std::vector<PrivacyBandWindow>& windows, std::string& error);
+  DWORD LastSharedError() const;
   bool stopped() const { return !active_ && !shared_ && !mapping_; }
   DWORD process_id() const { return overlay_pid_; }
 

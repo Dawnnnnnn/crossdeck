@@ -45,6 +45,7 @@ AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
 UmdfService=CrossDeckVda,CrossDeckVda_Install
 UmdfServiceOrder=CrossDeckVda
 UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfImpersonationLevel = Identification
 
 [CrossDeckVda_Install]
 UmdfLibraryVersion=$UMDFVERSION$

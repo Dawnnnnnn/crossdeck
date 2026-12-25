@@ -460,8 +460,11 @@ inline WindowsDpiApplyResult ApplyWindowsDpiForDevice(
 
   WindowsDpiRawScale latest_raw{};
   if (!api.get_dpi_scale(path.adapter_id, path.source_id, latest_raw,
-                         &result.platform_error) ||
-      latest_raw.cur_rel != current_info.current_scale_rel ||
+                         &result.platform_error)) {
+    result.reason = "query_failed";
+    return result;
+  }
+  if (latest_raw.cur_rel != current_info.current_scale_rel ||
       latest_raw.min_rel != current_info.min_scale_rel) {
     result.reason = "concurrent_dpi_change";
     if (latest_raw.min_rel == current_info.min_scale_rel) {

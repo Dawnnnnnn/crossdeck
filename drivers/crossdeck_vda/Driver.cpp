@@ -28,6 +28,13 @@ Environment:
 
 using Microsoft::WRL::ComPtr;
 
+struct FileObjectContext {
+  bool closing;
+  ULONGLONG lastActivityTickMs;
+};
+
+WDF_DECLARE_CONTEXT_TYPE(FileObjectContext);
+
 namespace CrossDeckVda {
 
 namespace {
@@ -43,6 +50,15 @@ struct DepartingMonitor {
   UINT connectorId = 0;
 };
 
+struct PendingMonitorAdd {
+  GUID guid{};
+  WDFFILEOBJECT ownerFileObject = nullptr;
+};
+
+struct ImpersonatePrivilegeCheckContext {
+  bool isPrivileged = false;
+};
+
 constexpr UINT kMaxAdapterSwitchRetries = 3;
 
 std::mutex g_adapterMutex;
@@ -54,7 +70,7 @@ std::wstring g_configuredGpuName;
 std::mutex g_monitorListMutex;
 std::queue<UINT> g_freeConnectorSlots;
 std::list<IndirectMonitorContext*> g_monitorCtxList;
-std::vector<GUID> g_pendingGuids;
+std::vector<PendingMonitorAdd> g_pendingAdds;
 
 // Strict leaf mutex: never held across any WDF or IddCx call so synchronous
 // ParseMonitorDescription[2] callbacks during IddCxMonitorArrival cannot deadlock.
@@ -475,17 +491,62 @@ bool HasActiveMonitors() {
 }
 
 void ErasePendingGuidLocked(const GUID& guid) {
-  g_pendingGuids.erase(
-      std::remove_if(g_pendingGuids.begin(), g_pendingGuids.end(),
-                     [&guid](const GUID& pending) {
-                       return AreGuidsEqual(pending, guid);
+  g_pendingAdds.erase(
+      std::remove_if(g_pendingAdds.begin(), g_pendingAdds.end(),
+                     [&guid](const PendingMonitorAdd& pending) {
+                       return AreGuidsEqual(pending.guid, guid);
                      }),
-      g_pendingGuids.end());
+      g_pendingAdds.end());
 }
 
 bool IsPendingGuidLocked(const GUID& guid) {
-  for (const auto& pending : g_pendingGuids) {
-    if (AreGuidsEqual(pending, guid)) {
+  for (const auto& pending : g_pendingAdds) {
+    if (AreGuidsEqual(pending.guid, guid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+UINT CountMonitorsOwnedByFileObjectLocked(WDFFILEOBJECT fileObject) {
+  if (fileObject == nullptr) {
+    return 0u;
+  }
+  UINT count = 0u;
+  for (const auto* ctx : g_monitorCtxList) {
+    if (ctx != nullptr && ctx->ownerFileObject == fileObject) {
+      ++count;
+    }
+  }
+  for (const auto& pending : g_pendingAdds) {
+    if (pending.ownerFileObject == fileObject) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool HasMonitorsOwnedByOtherFileObjectLocked(WDFFILEOBJECT fileObject) {
+  for (const auto* ctx : g_monitorCtxList) {
+    if (ctx != nullptr && ctx->ownerFileObject != fileObject) {
+      return true;
+    }
+  }
+  for (const auto& pending : g_pendingAdds) {
+    if (pending.ownerFileObject != fileObject) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsHardwareGpuLuid(const LUID& luid) {
+  if (!IsLuidValid(luid)) {
+    return false;
+  }
+  const std::vector<GpuInfo> gpus = EnumerateHardwareGpus();
+  for (const auto& gpu : gpus) {
+    if (AreLuidsEqual(gpu.desc.AdapterLuid, luid)) {
       return true;
     }
   }
@@ -585,6 +646,35 @@ void LoadSettings() {
   ResolveInitialPreferredHardwareGpu();
 }
 
+void DisconnectExpiredOwnerMonitors(DWORD timeoutSeconds) {
+  if (timeoutSeconds == 0u) {
+    return;
+  }
+  const ULONGLONG nowTick = GetTickCount64();
+  const ULONGLONG timeoutMs =
+      static_cast<ULONGLONG>(timeoutSeconds) * 1000ULL;
+  std::vector<DepartingMonitor> departing;
+  {
+    std::lock_guard<std::mutex> lock(g_monitorListMutex);
+    for (auto it = g_monitorCtxList.begin(); it != g_monitorCtxList.end();) {
+      auto* ctx = *it;
+      if (ctx != nullptr && ctx->ownerFileObject != nullptr) {
+        auto* fileCtx = WdfObjectGet_FileObjectContext(ctx->ownerFileObject);
+        if (fileCtx != nullptr && fileCtx->lastActivityTickMs != 0ULL &&
+            nowTick >= fileCtx->lastActivityTickMs &&
+            (nowTick - fileCtx->lastActivityTickMs) >= timeoutMs) {
+          departing.push_back(
+              DepartingMonitor{ctx->GetMonitor(), ctx->connectorId});
+          it = g_monitorCtxList.erase(it);
+          continue;
+        }
+      }
+      ++it;
+    }
+  }
+  DepartMonitorsAndRecycleSlots(departing);
+}
+
 void StartWatchdog() {
   const DWORD timeout = g_watchdogTimeout.load();
   if (timeout == 0u) {
@@ -614,7 +704,8 @@ void StartWatchdog() {
         break;
       }
 
-      if (g_watchdogTimeout.load() == 0u) {
+      const DWORD currentTimeout = g_watchdogTimeout.load();
+      if (currentTimeout == 0u) {
         DisconnectAllMonitors();
         break;
       }
@@ -622,6 +713,8 @@ void StartWatchdog() {
       if (!HasActiveMonitors()) {
         continue;
       }
+
+      DisconnectExpiredOwnerMonitors(currentTimeout);
 
       DWORD prev = g_watchdogCountdown.load();
       while (prev > 0u &&
@@ -799,6 +892,15 @@ IndirectMonitorContext::IndirectMonitorContext(_In_ IDDCX_MONITOR monitor)
 IndirectMonitorContext::~IndirectMonitorContext() {
   m_ProcessingThread.reset();
   m_hCursorEvent.Close();
+  {
+    std::lock_guard<std::mutex> lock(g_monitorListMutex);
+    auto it = std::find(g_monitorCtxList.begin(), g_monitorCtxList.end(), this);
+    if (it != g_monitorCtxList.end()) {
+      g_monitorCtxList.erase(it);
+      g_freeConnectorSlots.push(connectorId);
+    }
+  }
+  UnregisterEdidLookup(connectorId);
   if (pEdidData != nullptr) {
     std::free(pEdidData);
     pEdidData = nullptr;
@@ -884,6 +986,8 @@ EVT_WDF_DRIVER_UNLOAD CrossDeckVdaDriverUnload;
 EVT_WDF_DRIVER_DEVICE_ADD CrossDeckVdaDeviceAdd;
 EVT_WDF_DEVICE_D0_ENTRY CrossDeckVdaDeviceD0Entry;
 EVT_WDF_FILE_CLOSE CrossDeckVdaFileClose;
+EVT_WDF_FILE_CLEANUP CrossDeckVdaFileCleanup;
+EVT_WDF_REQUEST_IMPERSONATE CrossDeckVdaCheckPrivilegedCallerCallback;
 
 EVT_IDD_CX_DEVICE_IO_CONTROL CrossDeckVdaIoDeviceControl;
 EVT_IDD_CX_ADAPTER_INIT_FINISHED CrossDeckVdaAdapterInitFinished;
@@ -917,7 +1021,9 @@ IndirectDeviceContext::IndirectDeviceContext(_In_ WDFDEVICE wdfDevice)
   }
 }
 
-IndirectDeviceContext::~IndirectDeviceContext() = default;
+IndirectDeviceContext::~IndirectDeviceContext() {
+  DisconnectAllMonitors();
+}
 
 bool IndirectDeviceContext::IsAdapterInitialized() const {
   return m_Adapter != nullptr;
@@ -1148,8 +1254,111 @@ VOID CrossDeckVdaDriverUnload(WDFDRIVER Driver) {
 }
 
 _Use_decl_annotations_
-VOID CrossDeckVdaFileClose(WDFFILEOBJECT FileObject) {
+VOID CrossDeckVdaCheckPrivilegedCallerCallback(WDFREQUEST Request,
+                                               PVOID Context) {
+  UNREFERENCED_PARAMETER(Request);
+  auto* checkCtx =
+      static_cast<CrossDeckVda::ImpersonatePrivilegeCheckContext*>(Context);
+  if (checkCtx == nullptr) {
+    return;
+  }
+  checkCtx->isPrivileged = false;
+
+  HANDLE hToken = nullptr;
+  if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &hToken) ||
+      hToken == nullptr) {
+    return;
+  }
+
+  try {
+    BYTE sysSidBuf[SECURITY_MAX_SID_SIZE] = {};
+    DWORD sysSidSize = static_cast<DWORD>(sizeof(sysSidBuf));
+    const bool hasSysSid =
+        CreateWellKnownSid(WinLocalSystemSid, nullptr, sysSidBuf, &sysSidSize) !=
+        FALSE;
+
+    if (hasSysSid) {
+      DWORD needed = 0;
+      GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+      if (needed > 0u) {
+        std::vector<BYTE> userBuf(needed);
+        if (GetTokenInformation(hToken, TokenUser, userBuf.data(), needed,
+                                &needed) != FALSE) {
+          const auto* userInfo =
+              reinterpret_cast<const TOKEN_USER*>(userBuf.data());
+          if (userInfo->User.Sid != nullptr &&
+              EqualSid(userInfo->User.Sid, sysSidBuf) != FALSE) {
+            checkCtx->isPrivileged = true;
+          }
+        }
+      }
+    }
+
+    if (!checkCtx->isPrivileged) {
+      BYTE adminSidBuf[SECURITY_MAX_SID_SIZE] = {};
+      DWORD adminSidSize = static_cast<DWORD>(sizeof(adminSidBuf));
+      if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminSidBuf,
+                             &adminSidSize) != FALSE) {
+        DWORD needed = 0;
+        GetTokenInformation(hToken, TokenGroups, nullptr, 0, &needed);
+        if (needed > 0u) {
+          std::vector<BYTE> grpBuf(needed);
+          if (GetTokenInformation(hToken, TokenGroups, grpBuf.data(), needed,
+                                  &needed) != FALSE) {
+            const auto* groups =
+                reinterpret_cast<const TOKEN_GROUPS*>(grpBuf.data());
+            for (DWORD i = 0; i < groups->GroupCount; ++i) {
+              const SID_AND_ATTRIBUTES& entry = groups->Groups[i];
+              const bool enabled =
+                  (entry.Attributes & SE_GROUP_ENABLED) != 0u &&
+                  (entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0u;
+              if (enabled && entry.Sid != nullptr &&
+                  EqualSid(entry.Sid, adminSidBuf) != FALSE) {
+                checkCtx->isPrivileged = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (...) {
+    checkCtx->isPrivileged = false;
+  }
+
+  CloseHandle(hToken);
+}
+
+static bool IsRequestFromSystemOrAdmin(WDFREQUEST Request) {
+  CrossDeckVda::ImpersonatePrivilegeCheckContext ctx{};
+  const NTSTATUS status = WdfRequestImpersonate(
+      Request, SecurityIdentification,
+      CrossDeckVdaCheckPrivilegedCallerCallback, &ctx);
+  return NT_SUCCESS(status) && ctx.isPrivileged;
+}
+
+static void MarkFileObjectClosingAndDisconnect(WDFFILEOBJECT FileObject) {
+  if (FileObject == nullptr) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
+    auto* fileCtx = WdfObjectGet_FileObjectContext(FileObject);
+    if (fileCtx != nullptr) {
+      fileCtx->closing = true;
+    }
+  }
   CrossDeckVda::DisconnectMonitorsByFileObject(FileObject);
+}
+
+_Use_decl_annotations_
+VOID CrossDeckVdaFileCleanup(WDFFILEOBJECT FileObject) {
+  MarkFileObjectClosingAndDisconnect(FileObject);
+}
+
+_Use_decl_annotations_
+VOID CrossDeckVdaFileClose(WDFFILEOBJECT FileObject) {
+  MarkFileObjectClosingAndDisconnect(FileObject);
 }
 
 _Use_decl_annotations_
@@ -1195,14 +1404,16 @@ NTSTATUS CrossDeckVdaDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT pDeviceInit) {
     return status;
   }
 
+  WDF_OBJECT_ATTRIBUTES fileObjAttr;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&fileObjAttr, FileObjectContext);
+
   WDF_FILEOBJECT_CONFIG fileConfig;
   WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK,
-                             CrossDeckVdaFileClose, WDF_NO_EVENT_CALLBACK);
+                             CrossDeckVdaFileClose, CrossDeckVdaFileCleanup);
   fileConfig.FileObjectClass = static_cast<WDF_FILEOBJECT_CLASS>(
       static_cast<ULONG>(WdfFileObjectWdfCannotUseFsContexts) |
       static_cast<ULONG>(WdfFileObjectCanBeOptional));
-  WdfDeviceInitSetFileObjectConfig(pDeviceInit, &fileConfig,
-                                   WDF_NO_OBJECT_ATTRIBUTES);
+  WdfDeviceInitSetFileObjectConfig(pDeviceInit, &fileConfig, &fileObjAttr);
 
   WDF_OBJECT_ATTRIBUTES attr;
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, IndirectDeviceContextWrapper);
@@ -1579,6 +1790,14 @@ VOID CrossDeckVdaIoDeviceControl(WDFDEVICE Device,
   if (IoControlCode != IOCTL_GET_WATCHDOG) {
     CrossDeckVda::g_watchdogCountdown.store(
         CrossDeckVda::g_watchdogTimeout.load());
+    WDFFILEOBJECT activityFileObject = WdfRequestGetFileObject(Request);
+    if (activityFileObject != nullptr) {
+      std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
+      auto* fileCtx = WdfObjectGet_FileObjectContext(activityFileObject);
+      if (fileCtx != nullptr) {
+        fileCtx->lastActivityTickMs = GetTickCount64();
+      }
+    }
   }
 
   NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
@@ -1624,45 +1843,79 @@ VOID CrossDeckVdaIoDeviceControl(WDFDEVICE Device,
         break;
       }
 
+      WDFFILEOBJECT ownerFileObject = WdfRequestGetFileObject(Request);
       UINT reservedConnectorId = 0;
-      bool alreadyExists = false;
+      bool alreadyExistsOwned = false;
+      bool guidCollision = false;
       bool inProgressDuplicate = false;
+      bool fileClosing = false;
+      bool quotaExceeded = false;
       bool noFreeSlots = false;
 
       {
         std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
-        for (auto* ctx : CrossDeckVda::g_monitorCtxList) {
-          if (CrossDeckVda::AreGuidsEqual(ctx->monitorGuid, params->MonitorGuid)) {
-            output->AdapterLuid = ctx->adapterLuid;
-            output->TargetId = ctx->targetId;
-            bytesReturned = sizeof(CrossDeckVda::VIRTUAL_DISPLAY_ADD_OUT);
-            alreadyExists = true;
-            break;
+        if (ownerFileObject != nullptr) {
+          auto* fileCtx = WdfObjectGet_FileObjectContext(ownerFileObject);
+          if (fileCtx != nullptr && fileCtx->closing) {
+            fileClosing = true;
           }
         }
 
-        if (!alreadyExists) {
+        if (!fileClosing) {
+          for (auto* ctx : CrossDeckVda::g_monitorCtxList) {
+            if (CrossDeckVda::AreGuidsEqual(ctx->monitorGuid,
+                                            params->MonitorGuid)) {
+              if (ownerFileObject != nullptr &&
+                  ctx->ownerFileObject == ownerFileObject) {
+                output->AdapterLuid = ctx->adapterLuid;
+                output->TargetId = ctx->targetId;
+                bytesReturned = sizeof(CrossDeckVda::VIRTUAL_DISPLAY_ADD_OUT);
+                alreadyExistsOwned = true;
+              } else {
+                guidCollision = true;
+              }
+              break;
+            }
+          }
+        }
+
+        if (!fileClosing && !alreadyExistsOwned && !guidCollision) {
           if (CrossDeckVda::IsPendingGuidLocked(params->MonitorGuid)) {
             inProgressDuplicate = true;
+          } else if (ownerFileObject != nullptr &&
+                     CrossDeckVda::CountMonitorsOwnedByFileObjectLocked(
+                         ownerFileObject) >=
+                         CrossDeckVda::kMaxMonitorsPerFileObject) {
+            quotaExceeded = true;
           } else if (CrossDeckVda::g_freeConnectorSlots.empty()) {
             noFreeSlots = true;
           } else {
             reservedConnectorId = CrossDeckVda::g_freeConnectorSlots.front();
             CrossDeckVda::g_freeConnectorSlots.pop();
-            CrossDeckVda::g_pendingGuids.push_back(params->MonitorGuid);
+            CrossDeckVda::g_pendingAdds.push_back(
+                CrossDeckVda::PendingMonitorAdd{params->MonitorGuid,
+                                                ownerFileObject});
           }
         }
       }
 
-      if (alreadyExists) {
+      if (fileClosing) {
+        status = STATUS_CANCELLED;
+        break;
+      }
+      if (alreadyExistsOwned) {
         status = STATUS_SUCCESS;
+        break;
+      }
+      if (guidCollision) {
+        status = STATUS_OBJECT_NAME_COLLISION;
         break;
       }
       if (inProgressDuplicate) {
         status = STATUS_DEVICE_BUSY;
         break;
       }
-      if (noFreeSlots) {
+      if (quotaExceeded || noFreeSlots) {
         status = STATUS_TOO_MANY_NODES;
         break;
       }
@@ -1671,24 +1924,48 @@ VOID CrossDeckVdaIoDeviceControl(WDFDEVICE Device,
           params->MonitorGuid.Data1, params->SerialNumber, params->DeviceName);
       const CrossDeckVda::VirtualMonitorMode preferredMode{
           params->Width, params->Height, refreshMHz};
-      WDFFILEOBJECT ownerFileObject = WdfRequestGetFileObject(Request);
 
       CrossDeckVda::IndirectMonitorContext* pMonitorContext = nullptr;
       status = pDeviceContextWrapper->pContext->CreateMonitor(
           pMonitorContext, edidData, params->MonitorGuid, preferredMode,
           reservedConnectorId, ownerFileObject);
 
+      std::vector<CrossDeckVda::DepartingMonitor> orphanDeparting;
       {
         std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
         CrossDeckVda::ErasePendingGuidLocked(params->MonitorGuid);
+        bool closedDuringCreate = false;
+        if (ownerFileObject != nullptr) {
+          auto* fileCtx = WdfObjectGet_FileObjectContext(ownerFileObject);
+          if (fileCtx != nullptr && fileCtx->closing) {
+            closedDuringCreate = true;
+          }
+        }
+
         if (NT_SUCCESS(status) && pMonitorContext != nullptr) {
-          CrossDeckVda::g_monitorCtxList.push_back(pMonitorContext);
-          output->AdapterLuid = pMonitorContext->adapterLuid;
-          output->TargetId = pMonitorContext->targetId;
-          bytesReturned = sizeof(CrossDeckVda::VIRTUAL_DISPLAY_ADD_OUT);
+          if (closedDuringCreate) {
+            orphanDeparting.push_back(CrossDeckVda::DepartingMonitor{
+                pMonitorContext->GetMonitor(), reservedConnectorId});
+            status = STATUS_CANCELLED;
+          } else {
+            if (ownerFileObject != nullptr) {
+              auto* fileCtx = WdfObjectGet_FileObjectContext(ownerFileObject);
+              if (fileCtx != nullptr) {
+                fileCtx->lastActivityTickMs = GetTickCount64();
+              }
+            }
+            CrossDeckVda::g_monitorCtxList.push_back(pMonitorContext);
+            output->AdapterLuid = pMonitorContext->adapterLuid;
+            output->TargetId = pMonitorContext->targetId;
+            bytesReturned = sizeof(CrossDeckVda::VIRTUAL_DISPLAY_ADD_OUT);
+          }
         } else {
           CrossDeckVda::g_freeConnectorSlots.push(reservedConnectorId);
         }
+      }
+
+      if (!orphanDeparting.empty()) {
+        CrossDeckVda::DepartMonitorsAndRecycleSlots(orphanDeparting);
       }
 
       break;
@@ -1708,15 +1985,48 @@ VOID CrossDeckVdaIoDeviceControl(WDFDEVICE Device,
         break;
       }
 
+      WDFFILEOBJECT requesterFileObject = WdfRequestGetFileObject(Request);
       std::vector<CrossDeckVda::DepartingMonitor> departing;
+      bool found = false;
+      bool needsPrivilegeCheck = false;
+
       {
         std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
         for (auto it = CrossDeckVda::g_monitorCtxList.begin();
              it != CrossDeckVda::g_monitorCtxList.end(); ++it) {
           auto* ctx = *it;
           if (CrossDeckVda::AreGuidsEqual(ctx->monitorGuid, params->MonitorGuid)) {
-            departing.push_back(
-                CrossDeckVda::DepartingMonitor{ctx->GetMonitor(), ctx->connectorId});
+            found = true;
+            if (requesterFileObject != nullptr &&
+                ctx->ownerFileObject == requesterFileObject) {
+              departing.push_back(CrossDeckVda::DepartingMonitor{
+                  ctx->GetMonitor(), ctx->connectorId});
+              CrossDeckVda::g_monitorCtxList.erase(it);
+            } else {
+              needsPrivilegeCheck = true;
+            }
+            break;
+          }
+        }
+      }
+
+      if (!found) {
+        status = STATUS_NOT_FOUND;
+        break;
+      }
+
+      if (needsPrivilegeCheck) {
+        if (!IsRequestFromSystemOrAdmin(Request)) {
+          status = STATUS_ACCESS_DENIED;
+          break;
+        }
+        std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
+        for (auto it = CrossDeckVda::g_monitorCtxList.begin();
+             it != CrossDeckVda::g_monitorCtxList.end(); ++it) {
+          auto* ctx = *it;
+          if (CrossDeckVda::AreGuidsEqual(ctx->monitorGuid, params->MonitorGuid)) {
+            departing.push_back(CrossDeckVda::DepartingMonitor{
+                ctx->GetMonitor(), ctx->connectorId});
             CrossDeckVda::g_monitorCtxList.erase(it);
             break;
           }
@@ -1747,8 +2057,34 @@ VOID CrossDeckVdaIoDeviceControl(WDFDEVICE Device,
         break;
       }
 
-      if (!CrossDeckVda::IsLuidValid(params->AdapterLuid)) {
+      if (!CrossDeckVda::IsHardwareGpuLuid(params->AdapterLuid)) {
         status = STATUS_INVALID_PARAMETER;
+        break;
+      }
+
+      bool alreadyPreferred = false;
+      {
+        std::lock_guard<std::mutex> lock(CrossDeckVda::g_adapterMutex);
+        if (CrossDeckVda::IsLuidValid(CrossDeckVda::g_preferredAdapterLuid) &&
+            CrossDeckVda::AreLuidsEqual(CrossDeckVda::g_preferredAdapterLuid,
+                                        params->AdapterLuid)) {
+          alreadyPreferred = true;
+        }
+      }
+      if (alreadyPreferred) {
+        status = STATUS_SUCCESS;
+        break;
+      }
+
+      WDFFILEOBJECT requesterFileObject = WdfRequestGetFileObject(Request);
+      bool hasOtherOwners = false;
+      {
+        std::lock_guard<std::mutex> lock(CrossDeckVda::g_monitorListMutex);
+        hasOtherOwners = CrossDeckVda::HasMonitorsOwnedByOtherFileObjectLocked(
+            requesterFileObject);
+      }
+      if (hasOtherOwners && !IsRequestFromSystemOrAdmin(Request)) {
+        status = STATUS_ACCESS_DENIED;
         break;
       }
 

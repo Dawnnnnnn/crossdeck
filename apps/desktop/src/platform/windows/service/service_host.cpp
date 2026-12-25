@@ -557,17 +557,40 @@ bool QueryRegistryCredentialProviderEnabled(const wchar_t* clsid,
   return enabled;
 }
 
-std::string QueryNamedPipeMessage(const std::wstring& pipe_name,
-                                  const std::string& command,
-                                  DWORD timeout_ms) {
+std::string QueryNamedPipeMessage(
+    const std::wstring& pipe_name, const std::string& command, DWORD timeout_ms,
+    DWORD expected_server_pid = 0, bool require_local_system_server = false) {
   std::vector<uint8_t> response;
   std::string error;
   DWORD code = ERROR_SUCCESS;
   if (!QueryNamedPipeWithDeadline(pipe_name, command, timeout_ms,
-                                  &response, &error, &code)) {
+                                  &response, &error, &code,
+                                  kDefaultNamedPipeMaxResponseBytes,
+                                  expected_server_pid,
+                                  require_local_system_server)) {
     return BuildErrorJson(error.c_str(), code);
   }
   return std::string(response.begin(), response.end());
+}
+
+std::string SanitizeHelperInteractiveStage(const std::string& raw) {
+  if (raw == "user-desktop" || raw == "desktop" || raw == "lock-screen" ||
+      raw == "credential-ui" || raw == "secure-desktop" || raw == "prelogin" ||
+      raw == "uac" || raw == "consent-ui" || raw == "unknown") {
+    return raw;
+  }
+  return "";
+}
+
+std::string SanitizeHelperDesktopName(const std::string& raw) {
+  if (raw.empty() || raw.size() > 64u) return "";
+  for (unsigned char ch : raw) {
+    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+                    ch == ' ';
+    if (!ok) return "";
+  }
+  return raw;
 }
 
 std::string BuildSecureDesktopKeyboardIpcCommand(int key_code, bool is_down,
@@ -1054,7 +1077,8 @@ bool RestoreSoftwareSasGeneration(DWORD original_value, bool existed_before) {
 
 SasResult SendSasNow() {
   SasResult result;
-  HMODULE sas_module = LoadLibraryW(L"sas.dll");
+  HMODULE sas_module =
+      LoadLibraryExW(L"sas.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (sas_module == nullptr) {
     result.error = "sas_dll_unavailable";
     result.error_code = GetLastError();
@@ -1712,7 +1736,9 @@ void CrossDeskServiceHost::IpcServerLoop() {
     // made high-rate mouse clients observe FILE_NOT_FOUND and sleep on retries.
     if (pipe == INVALID_HANDLE_VALUE) {
       pipe = CreateNamedPipeW(
-          kCrossDeskServicePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+          kCrossDeskServicePipeName,
+          PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+              FILE_FLAG_FIRST_PIPE_INSTANCE,
           PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
               PIPE_REJECT_REMOTE_CLIENTS,
           1, 4096, 4096, 0, pipe_attributes);
@@ -1720,6 +1746,12 @@ void CrossDeskServiceHost::IpcServerLoop() {
     if (pipe == INVALID_HANDLE_VALUE) {
       DWORD error = GetLastError();
       LOG_ERROR("CreateNamedPipeW failed, error={}", error);
+      if (error == ERROR_ACCESS_DENIED) {
+        LOG_ERROR(
+            "CrossDeckService pipe already exists (possible squatting); "
+            "refusing to attach secondary instance");
+        break;
+      }
       WaitForSingleObject(stop_event_, 1000);
       continue;
     }
@@ -2052,6 +2084,7 @@ void CrossDeskServiceHost::ReapSessionHelper() {
     session_helper_process_id_ = 0;
     session_helper_exit_code_ = exit_code;
     session_helper_started_at_tick_ = 0;
+    session_helper_pipe_name_.clear();
   }
 
   if (process_handle != nullptr) {
@@ -2091,6 +2124,7 @@ void CrossDeskServiceHost::ReapSecureInputHelper() {
     secure_input_helper_started_at_tick_ = 0;
     secure_input_helper_interactive_stage_.clear();
     secure_input_helper_interactive_desktop_.clear();
+    secure_input_helper_pipe_name_.clear();
   }
 
   if (process_handle != nullptr) {
@@ -2114,6 +2148,7 @@ void CrossDeskServiceHost::StopSessionHelper() {
     session_helper_running_ = false;
     session_helper_process_id_ = 0;
     session_helper_started_at_tick_ = 0;
+    session_helper_pipe_name_.clear();
     ResetSessionHelperReportedStateLocked(nullptr, 0);
   }
 
@@ -2151,6 +2186,7 @@ void CrossDeskServiceHost::StopSecureInputHelper() {
     secure_input_helper_started_at_tick_ = 0;
     secure_input_helper_interactive_stage_.clear();
     secure_input_helper_interactive_desktop_.clear();
+    secure_input_helper_pipe_name_.clear();
   }
 
   if (stop_event_handle != nullptr) {
@@ -2199,9 +2235,21 @@ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
     return false;
   }
 
+  std::wstring pipe_suffix;
+  if (!privacy_uiaccess_detail::CreateGuidString(&pipe_suffix)) {
+    CloseHandle(stop_event_handle);
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    session_helper_last_error_ = "create_helper_pipe_guid_failed";
+    session_helper_last_error_code_ = GetLastError();
+    return false;
+  }
+  const std::wstring helper_pipe_name =
+      GetCrossDeskSessionHelperPipeName(session_id, pipe_suffix);
+
   std::wstring command_line =
       QuoteWindowsArgument(helper_path) + L" --session-helper --session-id " +
-      std::to_wstring(session_id) + L" --stop-event " +
+      std::to_wstring(session_id) + L" --pipe-name " +
+      QuoteWindowsArgument(helper_pipe_name) + L" --stop-event " +
       QuoteWindowsArgument(stop_event_name) + L" --service-lifetime " +
       QuoteWindowsArgument(lifetime_mutex_name_);
   std::wstring mutable_command_line = command_line;
@@ -2281,6 +2329,7 @@ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
     session_helper_last_error_.clear();
     session_helper_running_ = true;
     session_helper_started_at_tick_ = GetTickCount64();
+    session_helper_pipe_name_ = helper_pipe_name;
   }
 
   LOG_INFO("Session helper started: session_id={}, pid={}", session_id,
@@ -2319,9 +2368,21 @@ bool CrossDeskServiceHost::LaunchSecureInputHelper(
     return false;
   }
 
+  std::wstring pipe_suffix;
+  if (!privacy_uiaccess_detail::CreateGuidString(&pipe_suffix)) {
+    CloseHandle(stop_event_handle);
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    secure_input_helper_last_error_ = "create_secure_input_pipe_guid_failed";
+    secure_input_helper_last_error_code_ = GetLastError();
+    return false;
+  }
+  const std::wstring helper_pipe_name =
+      GetCrossDeskSecureInputHelperPipeName(session_id, pipe_suffix);
+
   std::wstring command_line =
       QuoteWindowsArgument(helper_path) +
       L" --secure-input-helper --session-id " + std::to_wstring(session_id) +
+      L" --pipe-name " + QuoteWindowsArgument(helper_pipe_name) +
       L" --stop-event " + QuoteWindowsArgument(stop_event_name) +
       L" --service-lifetime " + QuoteWindowsArgument(lifetime_mutex_name_);
   std::wstring mutable_command_line = command_line;
@@ -2389,6 +2450,7 @@ bool CrossDeskServiceHost::LaunchSecureInputHelper(
     secure_input_helper_started_at_tick_ = GetTickCount64();
     secure_input_helper_interactive_stage_ = interactive_stage;
     secure_input_helper_interactive_desktop_ = interactive_desktop;
+    secure_input_helper_pipe_name_ = helper_pipe_name;
   }
 
   LOG_INFO(
@@ -2434,11 +2496,15 @@ void CrossDeskServiceHost::EnsureSessionHelper() {
 
 void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
   DWORD target_session_id = 0xFFFFFFFF;
+  DWORD expected_helper_pid = 0;
+  std::wstring helper_pipe_name;
   bool helper_running = false;
   uint64_t generation = 0;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     target_session_id = session_helper_session_id_;
+    expected_helper_pid = session_helper_process_id_;
+    helper_pipe_name = session_helper_pipe_name_;
     helper_running = session_helper_running_;
     generation = session_state_generation_;
   }
@@ -2450,11 +2516,20 @@ void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
     return;
   }
 
+  if (helper_pipe_name.empty()) {
+    helper_pipe_name = GetCrossDeskSessionHelperPipeName(target_session_id);
+  }
   std::string response = QueryNamedPipeMessage(
-      GetCrossDeskSessionHelperPipeName(target_session_id),
-      kCrossDeskSessionHelperStatusCommand, 300);
+      helper_pipe_name, kCrossDeskSessionHelperStatusCommand, 300,
+      expected_helper_pid, /*require_local_system_server=*/false);
+  if (!IsJsonNestingWithinLimit(response)) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (generation != session_state_generation_) return;
+    ResetSessionHelperReportedStateLocked("invalid_helper_status_json_depth", 0);
+    return;
+  }
   Json json = Json::parse(response, nullptr, false);
-  if (json.is_discarded()) {
+  if (json.is_discarded() || !json.is_object()) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (generation != session_state_generation_) return;
     ResetSessionHelperReportedStateLocked("invalid_helper_status_json", 0);
@@ -2506,8 +2581,8 @@ void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
       json.value("input_desktop_available", false);
   session_helper_report_input_desktop_error_code_ =
       json.value("input_desktop_error_code", 0u);
-  session_helper_report_input_desktop_ =
-      json.value("input_desktop", std::string());
+  session_helper_report_input_desktop_ = SanitizeHelperDesktopName(
+      json.value("input_desktop", std::string()));
   session_helper_report_lock_app_visible_ =
       json.value("lock_app_visible", false);
   session_helper_report_logon_ui_visible_ =
@@ -2522,8 +2597,8 @@ void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
       json.value("credential_ui_visible", false);
   session_helper_report_unlock_ui_visible_ =
       json.value("unlock_ui_visible", false);
-  session_helper_report_interactive_stage_ =
-      json.value("interactive_stage", std::string());
+  session_helper_report_interactive_stage_ = SanitizeHelperInteractiveStage(
+      json.value("interactive_stage", std::string()));
   session_helper_report_state_age_ms_ = json.value("state_age_ms", 0ull);
   session_helper_report_uptime_ms_ = json.value("uptime_ms", 0ull);
   UpdateSasSecureDesktopGraceLocked(session_helper_report_interactive_stage_);
@@ -2651,7 +2726,10 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
                   {"host", unattended_process_id_.load() == pid ? host : ""}}.dump();
     }
     if (normalized == "status") {
-      return BuildStatusResponse(client_session_id);
+      const bool include_helper_pipes = VerifyPrivilegedPipeClient(
+          client_pipe, /*allow_client_exe=*/true, /*allow_service_exe=*/true,
+          /*allow_impersonation_fallback_for_user_server=*/false);
+      return BuildStatusResponse(client_session_id, include_helper_pipes);
     }
   }
   if (auto denied = authorize_privileged(
@@ -2865,7 +2943,8 @@ std::string CrossDeskServiceHost::AwaitInteractiveSample(
   return {};
 }
 
-std::string CrossDeskServiceHost::BuildStatusResponse(DWORD client_session_id) {
+std::string CrossDeskServiceHost::BuildStatusResponse(
+    DWORD client_session_id, bool include_helper_pipes) {
   std::unique_lock lock(state_mutex_);
   if (auto error = AwaitInteractiveSample(lock, client_session_id); !error.empty()) return error;
   std::string username_utf8 = EscapeJsonString(session_username_);
@@ -3047,8 +3126,15 @@ std::string CrossDeskServiceHost::BuildStatusResponse(DWORD client_session_id) {
          << ",\"uptime_ms\":"
          << (GetTickCount64() >= started_at_tick_
                  ? (GetTickCount64() - started_at_tick_)
-                 : 0)
-         << "}";
+                 : 0);
+  if (include_helper_pipes) {
+    stream << ",\"session_helper_pipe_name\":\""
+           << EscapeJsonString(WideToUtf8(session_helper_pipe_name_)) << "\""
+           << ",\"secure_input_helper_pipe_name\":\""
+           << EscapeJsonString(WideToUtf8(secure_input_helper_pipe_name_))
+           << "\"";
+  }
+  stream << "}";
   return stream.str();
 }
 
@@ -3125,12 +3211,25 @@ std::string CrossDeskServiceHost::SendSecureDesktopKeyboardInput(
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
 
+  std::wstring pipe_name;
+  DWORD expected_pid = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (secure_input_helper_session_id_ == target.session_id &&
+        !secure_input_helper_pipe_name_.empty()) {
+      pipe_name = secure_input_helper_pipe_name_;
+      expected_pid = secure_input_helper_process_id_;
+    }
+  }
+  if (pipe_name.empty()) {
+    pipe_name = GetCrossDeskSecureInputHelperPipeName(target.session_id);
+  }
   return QueryNamedPipeMessage(
-      GetCrossDeskSecureInputHelperPipeName(target.session_id),
+      pipe_name,
       BuildSecureInputHelperKeyboardCommand(key_code, is_down, scan_code,
                                             extended, target.stage,
                                             target.desktop),
-      1000);
+      1000, expected_pid, /*require_local_system_server=*/!console_mode_);
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
@@ -3139,11 +3238,24 @@ std::string CrossDeskServiceHost::SendSecureDesktopMouseInput(
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
 
+  std::wstring pipe_name;
+  DWORD expected_pid = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (secure_input_helper_session_id_ == target.session_id &&
+        !secure_input_helper_pipe_name_.empty()) {
+      pipe_name = secure_input_helper_pipe_name_;
+      expected_pid = secure_input_helper_process_id_;
+    }
+  }
+  if (pipe_name.empty()) {
+    pipe_name = GetCrossDeskSecureInputHelperPipeName(target.session_id);
+  }
   return QueryNamedPipeMessage(
-      GetCrossDeskSecureInputHelperPipeName(target.session_id),
+      pipe_name,
       BuildSecureInputHelperMouseCommand(x, y, wheel, flag, relative, target.stage,
                                          target.desktop),
-      1000);
+      1000, expected_pid, /*require_local_system_server=*/!console_mode_);
 }
 
 std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
@@ -3151,9 +3263,23 @@ std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
   SecureInputTarget target;
   const auto error = ResolveSecureInputTarget(client_session_id, target);
   if (!error.empty()) return error;
+  std::wstring pipe_name;
+  DWORD expected_pid = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (secure_input_helper_session_id_ == target.session_id &&
+        !secure_input_helper_pipe_name_.empty()) {
+      pipe_name = secure_input_helper_pipe_name_;
+      expected_pid = secure_input_helper_process_id_;
+    }
+  }
+  if (pipe_name.empty()) {
+    pipe_name = GetCrossDeskSecureInputHelperPipeName(target.session_id);
+  }
   return QueryNamedPipeMessage(
-      GetCrossDeskSecureInputHelperPipeName(target.session_id),
-      BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000);
+      pipe_name,
+      BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000,
+      expected_pid, /*require_local_system_server=*/!console_mode_);
 }
 
 void CrossDeskServiceHost::StopPinUnlockWorker() {
@@ -3375,9 +3501,23 @@ std::string CrossDeskServiceHost::HandlePinUnlockStart(
       constexpr DWORD kPinUnlockHelperPipeTimeoutMs = 9000;
       static_assert(kPinUnlockHelperPipeTimeoutMs ==
                     pin_unlock_policy::kServiceHelperPinPipeTimeoutMs);
+      std::wstring pin_pipe_name;
+      DWORD pin_helper_pid = 0;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (secure_input_helper_session_id_ == client_session_id &&
+            !secure_input_helper_pipe_name_.empty()) {
+          pin_pipe_name = secure_input_helper_pipe_name_;
+          pin_helper_pid = secure_input_helper_process_id_;
+        }
+      }
+      if (pin_pipe_name.empty()) {
+        pin_pipe_name =
+            GetCrossDeskSecureInputHelperPipeName(client_session_id);
+      }
       helper_response = QueryNamedPipeMessage(
-          GetCrossDeskSecureInputHelperPipeName(client_session_id),
-          helper_cmd.value, kPinUnlockHelperPipeTimeoutMs);
+          pin_pipe_name, helper_cmd.value, kPinUnlockHelperPipeTimeoutMs,
+          pin_helper_pid, /*require_local_system_server=*/!console_mode_);
       helper_cmd.Zero();
     }
 

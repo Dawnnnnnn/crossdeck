@@ -82,7 +82,8 @@ class CrossDeskServiceHost {
   void RecordSessionEvent(DWORD event_type, DWORD session_id);
   std::string HandleIpcCommand(const std::string& command,
                                DWORD client_session_id, HANDLE client_pipe);
-  std::string BuildStatusResponse(DWORD client_session_id);
+  std::string BuildStatusResponse(DWORD client_session_id,
+                                  bool include_helper_pipes = false);
   std::string SendSecureAttentionSequence(DWORD client_session_id);
   struct SecureInputTarget {
     DWORD session_id = 0xFFFFFFFF;
@@ -210,6 +211,8 @@ class CrossDeskServiceHost {
   std::string secure_input_helper_last_error_;
   std::string secure_input_helper_interactive_stage_;
   std::string secure_input_helper_interactive_desktop_;
+  std::wstring session_helper_pipe_name_;
+  std::wstring secure_input_helper_pipe_name_;
 
   PrivacyUiAccessLauncher privacy_uiaccess_launcher_;
   std::mutex service_update_mutex_;

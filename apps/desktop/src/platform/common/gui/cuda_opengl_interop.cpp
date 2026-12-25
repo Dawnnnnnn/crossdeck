@@ -186,7 +186,10 @@ static CudaBufferRelease ReleaseBuffer(CudaOpenGlVideoBuffer* buffer, bool wait)
     buffer->resource = nullptr;
   }
   if (buffer->stream) {
-    if (!cuda.Check(cuda.stream_destroy(buffer->stream), "cuStreamDestroy")) {
+    const bool destroyed =
+        cuda.Check(cuda.stream_destroy(buffer->stream), "cuStreamDestroy");
+    buffer->stream = nullptr;
+    if (!destroyed) {
       return CudaBufferRelease::failed;
     }
   }

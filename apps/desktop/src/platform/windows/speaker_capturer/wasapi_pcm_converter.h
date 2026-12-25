@@ -139,19 +139,25 @@ inline WasapiFormatDesc ParseWaveFormatEx(const WAVEFORMATEX* fmt) noexcept {
 #endif
 
 // Converts arbitrary WASAPI mix formats (IEEE float32 or PCM 16/24/32-bit, any
-// channel count, any sample rate) to 48 kHz mono S16 PCM. Inputs already at
-// 48 kHz bypass resampling completely; other rates use phase-continuous linear
-// interpolation across arbitrary chunk boundaries.
+// channel count, any sample rate) to 48 kHz mono (1ch) or stereo (2ch) S16 PCM.
+// Defaults to 1ch mono to preserve backward compatibility with existing callers
+// and unit tests; pass output_channels = 2 for 48 kHz stereo output (1ch input
+// is duplicated to both L and R; >2ch surround mixes down cleanly to L/R).
+// Inputs already at 48 kHz bypass resampling completely; other rates use
+// phase-continuous linear interpolation across arbitrary chunk boundaries.
 class WasapiPcmConverter {
  public:
-  bool Configure(const WasapiFormatDesc& format) noexcept {
-    if (!format.IsValid()) {
+  bool Configure(const WasapiFormatDesc& format,
+                 uint16_t output_channels = 1u) noexcept {
+    if (!format.IsValid() || (output_channels != 1u && output_channels != 2u)) {
       configured_ = false;
       format_ = WasapiFormatDesc{};
+      output_channels_ = 1u;
       Reset();
       return false;
     }
     format_ = format;
+    output_channels_ = output_channels;
     step_ = static_cast<double>(format_.sample_rate) /
             static_cast<double>(kWasapiTargetSampleRate);
     configured_ = true;
@@ -161,7 +167,8 @@ class WasapiPcmConverter {
 
   void Reset() noexcept {
     has_prev_ = false;
-    prev_sample_ = 0.0;
+    prev_left_ = 0.0;
+    prev_right_ = 0.0;
     src_pos_ = 0.0;
   }
 
@@ -169,47 +176,74 @@ class WasapiPcmConverter {
   bool IsDirect48k() const noexcept {
     return configured_ && format_.sample_rate == kWasapiTargetSampleRate;
   }
+  uint16_t OutputChannels() const noexcept { return output_channels_; }
   const WasapiFormatDesc& Format() const noexcept { return format_; }
 
   size_t ConvertAndAppend(const uint8_t* data, size_t frames, bool silent,
                           std::vector<int16_t>& out) {
     if (!configured_ || frames == 0u) return 0u;
     const bool treat_silent = silent || (data == nullptr);
+    const size_t out_ch = static_cast<size_t>(output_channels_);
 
     if (format_.sample_rate == kWasapiTargetSampleRate) {
       const size_t before = out.size();
-      out.reserve(before + frames);
+      const size_t total_samples = frames * out_ch;
+      out.reserve(before + total_samples);
       if (treat_silent) {
-        out.insert(out.end(), frames, static_cast<int16_t>(0));
-        return frames;
+        out.insert(out.end(), total_samples, static_cast<int16_t>(0));
+        return total_samples;
       }
       if (format_.sample_format == WasapiSampleFormat::kPcm16 &&
-          format_.channels == 1u && format_.block_align == sizeof(int16_t)) {
-        out.resize(before + frames);
-        std::memcpy(out.data() + before, data, frames * sizeof(int16_t));
-        return frames;
+          format_.channels == output_channels_ &&
+          format_.block_align == static_cast<uint16_t>(out_ch * sizeof(int16_t))) {
+        out.resize(before + total_samples);
+        std::memcpy(out.data() + before, data, total_samples * sizeof(int16_t));
+        return total_samples;
       }
       const size_t stride = static_cast<size_t>(format_.block_align);
-      for (size_t i = 0u; i < frames; ++i) {
-        out.push_back(FloatToS16(DecodeMonoFrame(data + i * stride)));
+      if (output_channels_ == 1u) {
+        for (size_t i = 0u; i < frames; ++i) {
+          out.push_back(FloatToS16(DecodeMonoFrame(data + i * stride)));
+        }
+      } else {
+        for (size_t i = 0u; i < frames; ++i) {
+          double left = 0.0;
+          double right = 0.0;
+          DecodeStereoFrame(data + i * stride, left, right);
+          out.push_back(FloatToS16(left));
+          out.push_back(FloatToS16(right));
+        }
       }
-      return frames;
+      return total_samples;
     }
 
-    mono_buf_.resize(frames);
+    left_buf_.resize(frames);
+    if (output_channels_ == 2u) {
+      right_buf_.resize(frames);
+    }
     if (treat_silent) {
-      std::fill(mono_buf_.begin(), mono_buf_.end(), 0.0);
+      std::fill(left_buf_.begin(), left_buf_.end(), 0.0);
+      if (output_channels_ == 2u) {
+        std::fill(right_buf_.begin(), right_buf_.end(), 0.0);
+      }
     } else {
       const size_t stride = static_cast<size_t>(format_.block_align);
-      for (size_t i = 0u; i < frames; ++i) {
-        mono_buf_[i] = DecodeMonoFrame(data + i * stride);
+      if (output_channels_ == 1u) {
+        for (size_t i = 0u; i < frames; ++i) {
+          left_buf_[i] = DecodeMonoFrame(data + i * stride);
+        }
+      } else {
+        for (size_t i = 0u; i < frames; ++i) {
+          DecodeStereoFrame(data + i * stride, left_buf_[i], right_buf_[i]);
+        }
       }
     }
 
     const size_t before = out.size();
     const size_t est =
-        static_cast<size_t>(std::ceil(static_cast<double>(frames) / step_)) +
-        2u;
+        (static_cast<size_t>(std::ceil(static_cast<double>(frames) / step_)) +
+         2u) *
+        out_ch;
     out.reserve(before + est);
 
     const int64_t n = static_cast<int64_t>(frames);
@@ -217,14 +251,23 @@ class WasapiPcmConverter {
       const int64_t idx = static_cast<int64_t>(std::floor(src_pos_));
       if (idx + 1 >= n) break;
       const double frac = src_pos_ - static_cast<double>(idx);
-      const double s0 = (idx < 0) ? (has_prev_ ? prev_sample_ : 0.0)
-                                  : mono_buf_[static_cast<size_t>(idx)];
-      const double s1 = mono_buf_[static_cast<size_t>(idx + 1)];
-      out.push_back(FloatToS16(s0 + (s1 - s0) * frac));
+      const double l0 = (idx < 0) ? (has_prev_ ? prev_left_ : 0.0)
+                                  : left_buf_[static_cast<size_t>(idx)];
+      const double l1 = left_buf_[static_cast<size_t>(idx + 1)];
+      out.push_back(FloatToS16(l0 + (l1 - l0) * frac));
+      if (output_channels_ == 2u) {
+        const double r0 = (idx < 0) ? (has_prev_ ? prev_right_ : 0.0)
+                                    : right_buf_[static_cast<size_t>(idx)];
+        const double r1 = right_buf_[static_cast<size_t>(idx + 1)];
+        out.push_back(FloatToS16(r0 + (r1 - r0) * frac));
+      }
       src_pos_ += step_;
     }
 
-    prev_sample_ = mono_buf_[frames - 1u];
+    prev_left_ = left_buf_[frames - 1u];
+    if (output_channels_ == 2u) {
+      prev_right_ = right_buf_[frames - 1u];
+    }
     has_prev_ = true;
     src_pos_ -= static_cast<double>(frames);
     if (src_pos_ < -1.0) src_pos_ = -1.0;
@@ -244,65 +287,114 @@ class WasapiPcmConverter {
     return static_cast<int16_t>(std::clamp<long>(rounded, -32768L, 32767L));
   }
 
-  double DecodeMonoFrame(const uint8_t* frame) const noexcept {
-    const uint16_t ch = format_.channels;
-    double sum = 0.0;
+  double DecodeChannelSample(const uint8_t* frame, uint16_t c) const noexcept {
     switch (format_.sample_format) {
       case WasapiSampleFormat::kFloat32: {
-        for (uint16_t c = 0u; c < ch; ++c) {
-          float sample = 0.0f;
-          std::memcpy(&sample, frame + static_cast<size_t>(c) * 4u,
-                      sizeof(sample));
-          if (std::isfinite(sample)) {
-            sum += static_cast<double>(sample);
-          }
-        }
-        break;
+        float sample = 0.0f;
+        std::memcpy(&sample, frame + static_cast<size_t>(c) * 4u,
+                    sizeof(sample));
+        return std::isfinite(sample) ? static_cast<double>(sample) : 0.0;
       }
       case WasapiSampleFormat::kPcm16: {
-        for (uint16_t c = 0u; c < ch; ++c) {
-          int16_t sample = 0;
-          std::memcpy(&sample, frame + static_cast<size_t>(c) * 2u,
-                      sizeof(sample));
-          sum += static_cast<double>(sample) / 32768.0;
-        }
-        break;
+        int16_t sample = 0;
+        std::memcpy(&sample, frame + static_cast<size_t>(c) * 2u,
+                    sizeof(sample));
+        return static_cast<double>(sample) / 32768.0;
       }
       case WasapiSampleFormat::kPcm24: {
-        for (uint16_t c = 0u; c < ch; ++c) {
-          const uint8_t* p = frame + static_cast<size_t>(c) * 3u;
-          const uint32_t u = static_cast<uint32_t>(p[0]) |
-                             (static_cast<uint32_t>(p[1]) << 8u) |
-                             (static_cast<uint32_t>(p[2]) << 16u);
-          const int32_t sample = (u & 0x00800000u) != 0u
-                                     ? static_cast<int32_t>(u | 0xFF000000u)
-                                     : static_cast<int32_t>(u);
-          sum += static_cast<double>(sample) / 8388608.0;
-        }
-        break;
+        const uint8_t* p = frame + static_cast<size_t>(c) * 3u;
+        const uint32_t u = static_cast<uint32_t>(p[0]) |
+                           (static_cast<uint32_t>(p[1]) << 8u) |
+                           (static_cast<uint32_t>(p[2]) << 16u);
+        const int32_t sample = (u & 0x00800000u) != 0u
+                                   ? static_cast<int32_t>(u | 0xFF000000u)
+                                   : static_cast<int32_t>(u);
+        return static_cast<double>(sample) / 8388608.0;
       }
       case WasapiSampleFormat::kPcm32: {
-        for (uint16_t c = 0u; c < ch; ++c) {
-          int32_t sample = 0;
-          std::memcpy(&sample, frame + static_cast<size_t>(c) * 4u,
-                      sizeof(sample));
-          sum += static_cast<double>(sample) / 2147483648.0;
-        }
-        break;
+        int32_t sample = 0;
+        std::memcpy(&sample, frame + static_cast<size_t>(c) * 4u,
+                    sizeof(sample));
+        return static_cast<double>(sample) / 2147483648.0;
       }
       default:
         return 0.0;
     }
+  }
+
+  double DecodeMonoFrame(const uint8_t* frame) const noexcept {
+    const uint16_t ch = format_.channels;
+    double sum = 0.0;
+    for (uint16_t c = 0u; c < ch; ++c) {
+      sum += DecodeChannelSample(frame, c);
+    }
     return std::clamp(sum / static_cast<double>(ch), -1.0, 1.0);
   }
 
+  void DecodeStereoFrame(const uint8_t* frame, double& out_left,
+                         double& out_right) const noexcept {
+    const uint16_t ch = format_.channels;
+    if (ch == 1u) {
+      const double mono = std::clamp(DecodeChannelSample(frame, 0u), -1.0, 1.0);
+      out_left = mono;
+      out_right = mono;
+      return;
+    }
+    if (ch == 2u) {
+      out_left = std::clamp(DecodeChannelSample(frame, 0u), -1.0, 1.0);
+      out_right = std::clamp(DecodeChannelSample(frame, 1u), -1.0, 1.0);
+      return;
+    }
+    // Standard ITU-R BS.775 / Windows multichannel downmix to stereo:
+    // ch0=FL, ch1=FR, ch2=FC (mixed equally to L/R at -3 dB),
+    // ch3=LFE (skipped for >=6ch to prevent clipping), remaining even->L odd->R at -3 dB.
+    constexpr double kInvSqrt2 = 0.70710678118654752440;
+    double left = DecodeChannelSample(frame, 0u);
+    double right = DecodeChannelSample(frame, 1u);
+    double weight = 1.0;
+    if (ch == 3u) {
+      const double center = DecodeChannelSample(frame, 2u) * kInvSqrt2;
+      left += center;
+      right += center;
+      weight += kInvSqrt2;
+    } else if (ch == 4u) {
+      // Quad: FL, FR, BL, BR.
+      left += DecodeChannelSample(frame, 2u) * kInvSqrt2;
+      right += DecodeChannelSample(frame, 3u) * kInvSqrt2;
+      weight += kInvSqrt2;
+    } else {
+      // 5.1 / 7.1+: FL(0), FR(1), FC(2), LFE(3), BL/SL/etc.(4+).
+      const double center = DecodeChannelSample(frame, 2u) * kInvSqrt2;
+      left += center;
+      right += center;
+      weight += kInvSqrt2;
+      for (uint16_t c = 4u; c < ch; ++c) {
+        const double s = DecodeChannelSample(frame, c) * kInvSqrt2;
+        if ((c & 1u) == 0u) {
+          left += s;
+        } else {
+          right += s;
+        }
+      }
+      const uint16_t surround_pairs = static_cast<uint16_t>((ch - 4u + 1u) / 2u);
+      weight += static_cast<double>(surround_pairs) * kInvSqrt2;
+    }
+    // Gentle normalization preserves full stereo separation while avoiding hard clipping.
+    const double scale = (weight > 1.0) ? (1.0 / std::sqrt(weight)) : 1.0;
+    out_left = std::clamp(left * scale, -1.0, 1.0);
+    out_right = std::clamp(right * scale, -1.0, 1.0);
+  }
+
   WasapiFormatDesc format_{};
+  uint16_t output_channels_ = 1u;
   bool configured_ = false;
   double step_ = 1.0;
   bool has_prev_ = false;
-  double prev_sample_ = 0.0;
+  double prev_left_ = 0.0;
+  double prev_right_ = 0.0;
   double src_pos_ = 0.0;
-  std::vector<double> mono_buf_;
+  std::vector<double> left_buf_;
+  std::vector<double> right_buf_;
 };
 
 }  // namespace crossdesk

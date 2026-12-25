@@ -885,6 +885,7 @@ bool DirectScanoutStateMachine::ShouldShowStatsOverlay() const noexcept {
 #include <vector>
 
 #include "platform/common/gui/native_video_frame_ref.h"
+#include "platform/windows/gui/d3d11_opengl_video.h"
 #include "platform/windows/gui/stream_fullscreen.h"
 #include "rd_log.h"
 
@@ -3229,6 +3230,8 @@ class SameDeviceVideoProcessor {
     if (!device || !context || !input || dst_w == 0 || dst_h == 0) {
       return nullptr;
     }
+    ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+        device);
     if (device_.Get() != device || src_w_ != src_w || src_h_ != src_h ||
         dst_w_ != dst_w || dst_h_ != dst_h || !processor_) {
       Reset();
@@ -3420,7 +3423,11 @@ class SameDeviceP010Copy {
       width_ = tex_w;
       height_ = tex_h;
     }
-    context->CopySubresourceRegion(tex_.Get(), 0, 0, 0, 0, input, 0, nullptr);
+    {
+      ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+          device);
+      context->CopySubresourceRegion(tex_.Get(), 0, 0, 0, 0, input, 0, nullptr);
+    }
     *out_y_srv = y_srv_.Get();
     *out_uv_srv = uv_srv_.Get();
     return true;
@@ -4295,6 +4302,8 @@ struct D3D11FlipVideoRenderer::Impl {
     }
     back_buffer_rtv.Reset();
     if (context) {
+      ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+          device.Get());
       context->ClearState();
       context->Flush();
     }
@@ -4304,6 +4313,8 @@ struct D3D11FlipVideoRenderer::Impl {
     }
     swap_chain.Reset();
     if (context) {
+      ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+          device.Get());
       context->Flush();
     }
     swap_chain_width = 0;
@@ -4621,6 +4632,8 @@ struct D3D11FlipVideoRenderer::Impl {
       }
       back_buffer_rtv.Reset();
       if (context) {
+        ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+            device.Get());
         ID3D11RenderTargetView* null_rtv = nullptr;
         context->OMSetRenderTargets(1, &null_rtv, nullptr);
       }
@@ -4940,37 +4953,41 @@ struct D3D11FlipVideoRenderer::Impl {
       slot.height = height;
     }
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(slot.y_tex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
-                            &mapped))) {
-      return false;
-    }
-    auto* dst = static_cast<uint8_t*>(mapped.pData);
-    if (mapped.RowPitch == width && y_stride == width) {
-      std::memcpy(dst, y_src, static_cast<size_t>(width) * height);
-    } else {
-      for (UINT row = 0; row < height; ++row) {
-        std::memcpy(dst + static_cast<size_t>(row) * mapped.RowPitch,
-                    y_src + static_cast<size_t>(row) * y_stride, width);
+    {
+      ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+          device.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      if (FAILED(context->Map(slot.y_tex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
+                              &mapped))) {
+        return false;
       }
-    }
-    context->Unmap(slot.y_tex.Get(), 0);
+      auto* dst = static_cast<uint8_t*>(mapped.pData);
+      if (mapped.RowPitch == width && y_stride == width) {
+        std::memcpy(dst, y_src, static_cast<size_t>(width) * height);
+      } else {
+        for (UINT row = 0; row < height; ++row) {
+          std::memcpy(dst + static_cast<size_t>(row) * mapped.RowPitch,
+                      y_src + static_cast<size_t>(row) * y_stride, width);
+        }
+      }
+      context->Unmap(slot.y_tex.Get(), 0);
 
-    if (FAILED(context->Map(slot.uv_tex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
-                            &mapped))) {
-      return false;
-    }
-    dst = static_cast<uint8_t*>(mapped.pData);
-    const UINT uv_rows = height / 2u;
-    if (mapped.RowPitch == width && uv_stride == width) {
-      std::memcpy(dst, uv_src, static_cast<size_t>(width) * uv_rows);
-    } else {
-      for (UINT row = 0; row < uv_rows; ++row) {
-        std::memcpy(dst + static_cast<size_t>(row) * mapped.RowPitch,
-                    uv_src + static_cast<size_t>(row) * uv_stride, width);
+      if (FAILED(context->Map(slot.uv_tex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0,
+                              &mapped))) {
+        return false;
       }
+      dst = static_cast<uint8_t*>(mapped.pData);
+      const UINT uv_rows = height / 2u;
+      if (mapped.RowPitch == width && uv_stride == width) {
+        std::memcpy(dst, uv_src, static_cast<size_t>(width) * uv_rows);
+      } else {
+        for (UINT row = 0; row < uv_rows; ++row) {
+          std::memcpy(dst + static_cast<size_t>(row) * mapped.RowPitch,
+                      uv_src + static_cast<size_t>(row) * uv_stride, width);
+        }
+      }
+      context->Unmap(slot.uv_tex.Get(), 0);
     }
-    context->Unmap(slot.uv_tex.Get(), 0);
 
     if (!logged_cpu_path) {
       logged_cpu_path = true;
@@ -5564,11 +5581,6 @@ struct D3D11FlipVideoRenderer::Impl {
         tex_w, tex_h, crop_x, crop_y, static_cast<uint32_t>(frame.width),
         static_cast<uint32_t>(frame.height));
 
-    if (!geom.full_cover) {
-      const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-      context->ClearRenderTargetView(back_buffer_rtv.Get(), black);
-    }
-
     const D3D11_VIEWPORT final_vp{
         static_cast<float>(geom.viewport_x),
         static_cast<float>(geom.viewport_y),
@@ -5578,155 +5590,170 @@ struct D3D11FlipVideoRenderer::Impl {
         1.0f};
 
     bool drawn = false;
-    if (geom.filter_mode == FilterMode::Lanczos2Downscale) {
-      int cur_w = frame.width;
-      int cur_h = frame.height;
-      ID3D11ShaderResourceView* cur_y = srv_y;
-      ID3D11ShaderResourceView* cur_uv = srv_uv;
-      InputPixelFormat cur_fmt = pixel_fmt;
-      UvCropRect cur_crop = crop;
-      uint32_t cur_tex_w = tex_w;
-      uint32_t cur_tex_h = tex_h;
-      const uint32_t packed_yuv_flag =
-          (pixel_fmt != InputPixelFormat::BgraRgb) ? 1u : 0u;
-      bool lanczos_ok = true;
+    {
+      // Serialize the entire multi-pass pipeline sequence against concurrent
+      // WGL interop threads sharing the same hardware decoder ID3D11Device.
+      ScopedD3D11DeviceContextLock<ID3D11Device, ID3D11Multithread> ctx_lock(
+          device.Get());
 
-      while (lanczos_ok &&
-             (cur_w != geom.viewport_width || cur_h != geom.viewport_height)) {
-        const int next_w = (std::max)(geom.viewport_width, (cur_w + 3) / 4);
-        const int next_h = (std::max)(geom.viewport_height, (cur_h + 3) / 4);
-        const bool is_final_step =
-            (next_w == geom.viewport_width && next_h == geom.viewport_height);
+      if (!geom.full_cover) {
+        const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        context->ClearRenderTargetView(back_buffer_rtv.Get(), black);
+      }
 
-        if (!EnsureScaleTargetOnRenderThread(0, static_cast<UINT>(next_w),
-                                             static_cast<UINT>(cur_h),
-                                             high_precision_scale)) {
-          lanczos_ok = false;
-          break;
-        }
-        // Horizontal Lanczos-2 pass preserving source color space.
-        VideoConstants cb_h{};
-        cb_h.uv_crop[0] = cur_crop.origin_u;
-        cb_h.uv_crop[1] = cur_crop.origin_v;
-        cb_h.uv_crop[2] = cur_crop.scale_u;
-        cb_h.uv_crop[3] = cur_crop.scale_v;
-        cb_h.texture_size[0] = static_cast<float>(cur_tex_w);
-        cb_h.texture_size[1] = static_cast<float>(cur_tex_h);
-        cb_h.source_size[0] = static_cast<float>(cur_w);
-        cb_h.source_size[1] = static_cast<float>(cur_h);
-        cb_h.target_size[0] = static_cast<float>(next_w);
-        cb_h.target_size[1] = static_cast<float>(cur_h);
-        cb_h.filter_direction[0] = 1.0f;
-        cb_h.filter_direction[1] = 0.0f;
-        cb_h.pixel_format = static_cast<uint32_t>(cur_fmt);
-        cb_h.filter_mode = static_cast<uint32_t>(FilterMode::Lanczos2Downscale);
-        cb_h.full_range = cb_full_range;
-        cb_h.bt709 = cb_bt709;
-        cb_h.output_yuv_passthrough = 1u;
-        cb_h.input_is_packed_yuv =
-            (cur_fmt == InputPixelFormat::BgraRgb && packed_yuv_flag) ? 1u : 0u;
-        cb_h.color_matrix = cb_color_matrix;
-        cb_h.color_transfer = cb_color_transfer;
-        cb_h.is_10bit = cb_is_10bit;
-        cb_h.output_hdr10_pq = cb_output_hdr10_pq;
-        cb_h.content_peak_nits = cb_content_peak;
-        const D3D11_VIEWPORT vp_h{
-            0.0f, 0.0f, static_cast<float>(next_w), static_cast<float>(cur_h),
-            0.0f, 1.0f};
-        if (!DrawPassOnRenderThread(scale_targets[0].rtv.Get(), vp_h, cur_y,
-                                    cur_uv, cb_h)) {
-          lanczos_ok = false;
-          break;
-        }
+      if (geom.filter_mode == FilterMode::Lanczos2Downscale) {
+        int cur_w = frame.width;
+        int cur_h = frame.height;
+        ID3D11ShaderResourceView* cur_y = srv_y;
+        ID3D11ShaderResourceView* cur_uv = srv_uv;
+        InputPixelFormat cur_fmt = pixel_fmt;
+        UvCropRect cur_crop = crop;
+        uint32_t cur_tex_w = tex_w;
+        uint32_t cur_tex_h = tex_h;
+        const uint32_t packed_yuv_flag =
+            (pixel_fmt != InputPixelFormat::BgraRgb) ? 1u : 0u;
+        bool lanczos_ok = true;
 
-        // Vertical Lanczos-2 pass (renders straight to backbuffer on final step).
-        ID3D11RenderTargetView* v_rtv = back_buffer_rtv.Get();
-        D3D11_VIEWPORT vp_v = final_vp;
-        if (!is_final_step) {
-          if (!EnsureScaleTargetOnRenderThread(1, static_cast<UINT>(next_w),
-                                               static_cast<UINT>(next_h),
+        while (lanczos_ok &&
+               (cur_w != geom.viewport_width || cur_h != geom.viewport_height)) {
+          const int next_w = (std::max)(geom.viewport_width, (cur_w + 3) / 4);
+          const int next_h = (std::max)(geom.viewport_height, (cur_h + 3) / 4);
+          const bool is_final_step =
+              (next_w == geom.viewport_width && next_h == geom.viewport_height);
+
+          if (!EnsureScaleTargetOnRenderThread(0, static_cast<UINT>(next_w),
+                                               static_cast<UINT>(cur_h),
                                                high_precision_scale)) {
             lanczos_ok = false;
             break;
           }
-          v_rtv = scale_targets[1].rtv.Get();
-          vp_v = {0.0f, 0.0f, static_cast<float>(next_w),
-                  static_cast<float>(next_h), 0.0f, 1.0f};
-        }
+          // Horizontal Lanczos-2 pass preserving source color space.
+          VideoConstants cb_h{};
+          cb_h.uv_crop[0] = cur_crop.origin_u;
+          cb_h.uv_crop[1] = cur_crop.origin_v;
+          cb_h.uv_crop[2] = cur_crop.scale_u;
+          cb_h.uv_crop[3] = cur_crop.scale_v;
+          cb_h.texture_size[0] = static_cast<float>(cur_tex_w);
+          cb_h.texture_size[1] = static_cast<float>(cur_tex_h);
+          cb_h.source_size[0] = static_cast<float>(cur_w);
+          cb_h.source_size[1] = static_cast<float>(cur_h);
+          cb_h.target_size[0] = static_cast<float>(next_w);
+          cb_h.target_size[1] = static_cast<float>(cur_h);
+          cb_h.filter_direction[0] = 1.0f;
+          cb_h.filter_direction[1] = 0.0f;
+          cb_h.pixel_format = static_cast<uint32_t>(cur_fmt);
+          cb_h.filter_mode = static_cast<uint32_t>(FilterMode::Lanczos2Downscale);
+          cb_h.full_range = cb_full_range;
+          cb_h.bt709 = cb_bt709;
+          cb_h.output_yuv_passthrough = 1u;
+          cb_h.input_is_packed_yuv =
+              (cur_fmt == InputPixelFormat::BgraRgb && packed_yuv_flag) ? 1u : 0u;
+          cb_h.color_matrix = cb_color_matrix;
+          cb_h.color_transfer = cb_color_transfer;
+          cb_h.is_10bit = cb_is_10bit;
+          cb_h.output_hdr10_pq = cb_output_hdr10_pq;
+          cb_h.content_peak_nits = cb_content_peak;
+          const D3D11_VIEWPORT vp_h{
+              0.0f, 0.0f, static_cast<float>(next_w), static_cast<float>(cur_h),
+              0.0f, 1.0f};
+          if (!DrawPassOnRenderThread(scale_targets[0].rtv.Get(), vp_h, cur_y,
+                                      cur_uv, cb_h)) {
+            lanczos_ok = false;
+            break;
+          }
 
-        VideoConstants cb_v{};
-        cb_v.uv_crop[0] = 0.0f;
-        cb_v.uv_crop[1] = 0.0f;
-        cb_v.uv_crop[2] = 1.0f;
-        cb_v.uv_crop[3] = 1.0f;
-        cb_v.texture_size[0] = static_cast<float>(next_w);
-        cb_v.texture_size[1] = static_cast<float>(cur_h);
-        cb_v.source_size[0] = static_cast<float>(next_w);
-        cb_v.source_size[1] = static_cast<float>(cur_h);
-        cb_v.target_size[0] = static_cast<float>(next_w);
-        cb_v.target_size[1] = static_cast<float>(next_h);
-        cb_v.filter_direction[0] = 0.0f;
-        cb_v.filter_direction[1] = 1.0f;
-        cb_v.pixel_format = static_cast<uint32_t>(InputPixelFormat::BgraRgb);
-        cb_v.filter_mode = static_cast<uint32_t>(FilterMode::Lanczos2Downscale);
-        cb_v.full_range = cb_full_range;
-        cb_v.bt709 = cb_bt709;
-        cb_v.output_yuv_passthrough = is_final_step ? 0u : 1u;
-        cb_v.input_is_packed_yuv = packed_yuv_flag;
-        cb_v.color_matrix = cb_color_matrix;
-        cb_v.color_transfer = cb_color_transfer;
-        cb_v.is_10bit = cb_is_10bit;
-        cb_v.output_hdr10_pq = cb_output_hdr10_pq;
-        cb_v.content_peak_nits = cb_content_peak;
-        if (!DrawPassOnRenderThread(v_rtv, vp_v, scale_targets[0].srv.Get(),
-                                    nullptr, cb_v)) {
-          lanczos_ok = false;
-          break;
-        }
+          // Vertical Lanczos-2 pass (renders straight to backbuffer on final step).
+          ID3D11RenderTargetView* v_rtv = back_buffer_rtv.Get();
+          D3D11_VIEWPORT vp_v = final_vp;
+          if (!is_final_step) {
+            if (!EnsureScaleTargetOnRenderThread(1, static_cast<UINT>(next_w),
+                                                 static_cast<UINT>(next_h),
+                                                 high_precision_scale)) {
+              lanczos_ok = false;
+              break;
+            }
+            v_rtv = scale_targets[1].rtv.Get();
+            vp_v = {0.0f, 0.0f, static_cast<float>(next_w),
+                    static_cast<float>(next_h), 0.0f, 1.0f};
+          }
 
-        cur_w = next_w;
-        cur_h = next_h;
-        cur_y = scale_targets[1].srv.Get();
-        cur_uv = nullptr;
-        cur_fmt = InputPixelFormat::BgraRgb;
-        cur_crop = {0.0f, 0.0f, 1.0f, 1.0f};
-        cur_tex_w = static_cast<uint32_t>(next_w);
-        cur_tex_h = static_cast<uint32_t>(next_h);
+          VideoConstants cb_v{};
+          cb_v.uv_crop[0] = 0.0f;
+          cb_v.uv_crop[1] = 0.0f;
+          cb_v.uv_crop[2] = 1.0f;
+          cb_v.uv_crop[3] = 1.0f;
+          cb_v.texture_size[0] = static_cast<float>(next_w);
+          cb_v.texture_size[1] = static_cast<float>(cur_h);
+          cb_v.source_size[0] = static_cast<float>(next_w);
+          cb_v.source_size[1] = static_cast<float>(cur_h);
+          cb_v.target_size[0] = static_cast<float>(next_w);
+          cb_v.target_size[1] = static_cast<float>(next_h);
+          cb_v.filter_direction[0] = 0.0f;
+          cb_v.filter_direction[1] = 1.0f;
+          cb_v.pixel_format = static_cast<uint32_t>(InputPixelFormat::BgraRgb);
+          cb_v.filter_mode = static_cast<uint32_t>(FilterMode::Lanczos2Downscale);
+          cb_v.full_range = cb_full_range;
+          cb_v.bt709 = cb_bt709;
+          cb_v.output_yuv_passthrough = is_final_step ? 0u : 1u;
+          cb_v.input_is_packed_yuv = packed_yuv_flag;
+          cb_v.color_matrix = cb_color_matrix;
+          cb_v.color_transfer = cb_color_transfer;
+          cb_v.is_10bit = cb_is_10bit;
+          cb_v.output_hdr10_pq = cb_output_hdr10_pq;
+          cb_v.content_peak_nits = cb_content_peak;
+          if (!DrawPassOnRenderThread(v_rtv, vp_v, scale_targets[0].srv.Get(),
+                                      nullptr, cb_v)) {
+            lanczos_ok = false;
+            break;
+          }
+
+          cur_w = next_w;
+          cur_h = next_h;
+          cur_y = scale_targets[1].srv.Get();
+          cur_uv = nullptr;
+          cur_fmt = InputPixelFormat::BgraRgb;
+          cur_crop = {0.0f, 0.0f, 1.0f, 1.0f};
+          cur_tex_w = static_cast<uint32_t>(next_w);
+          cur_tex_h = static_cast<uint32_t>(next_h);
+        }
+        drawn = lanczos_ok;
       }
-      drawn = lanczos_ok;
-    }
 
-    if (!drawn) {
-      VideoConstants cb{};
-      cb.uv_crop[0] = crop.origin_u;
-      cb.uv_crop[1] = crop.origin_v;
-      cb.uv_crop[2] = crop.scale_u;
-      cb.uv_crop[3] = crop.scale_v;
-      cb.texture_size[0] = static_cast<float>(tex_w);
-      cb.texture_size[1] = static_cast<float>(tex_h);
-      cb.source_size[0] = static_cast<float>(frame.width);
-      cb.source_size[1] = static_cast<float>(frame.height);
-      cb.target_size[0] = static_cast<float>(geom.viewport_width);
-      cb.target_size[1] = static_cast<float>(geom.viewport_height);
-      cb.filter_direction[0] = 0.0f;
-      cb.filter_direction[1] = 0.0f;
-      cb.pixel_format = static_cast<uint32_t>(pixel_fmt);
-      cb.filter_mode = static_cast<uint32_t>(
-          geom.filter_mode == FilterMode::Lanczos2Downscale
-              ? FilterMode::Linear
-              : geom.filter_mode);
-      cb.full_range = cb_full_range;
-      cb.bt709 = cb_bt709;
-      cb.upscale_sharpness = geom.upscale_sharpness;
-      cb.output_yuv_passthrough = 0u;
-      cb.input_is_packed_yuv = 0u;
-      cb.color_matrix = cb_color_matrix;
-      cb.color_transfer = cb_color_transfer;
-      cb.is_10bit = cb_is_10bit;
-      cb.output_hdr10_pq = cb_output_hdr10_pq;
-      cb.content_peak_nits = cb_content_peak;
-      drawn = DrawPassOnRenderThread(back_buffer_rtv.Get(), final_vp, srv_y,
-                                     srv_uv, cb);
+      if (!drawn) {
+        VideoConstants cb{};
+        cb.uv_crop[0] = crop.origin_u;
+        cb.uv_crop[1] = crop.origin_v;
+        cb.uv_crop[2] = crop.scale_u;
+        cb.uv_crop[3] = crop.scale_v;
+        cb.texture_size[0] = static_cast<float>(tex_w);
+        cb.texture_size[1] = static_cast<float>(tex_h);
+        cb.source_size[0] = static_cast<float>(frame.width);
+        cb.source_size[1] = static_cast<float>(frame.height);
+        cb.target_size[0] = static_cast<float>(geom.viewport_width);
+        cb.target_size[1] = static_cast<float>(geom.viewport_height);
+        cb.filter_direction[0] = 0.0f;
+        cb.filter_direction[1] = 0.0f;
+        cb.pixel_format = static_cast<uint32_t>(pixel_fmt);
+        cb.filter_mode = static_cast<uint32_t>(
+            geom.filter_mode == FilterMode::Lanczos2Downscale
+                ? FilterMode::Linear
+                : geom.filter_mode);
+        cb.full_range = cb_full_range;
+        cb.bt709 = cb_bt709;
+        cb.upscale_sharpness = geom.upscale_sharpness;
+        cb.output_yuv_passthrough = 0u;
+        cb.input_is_packed_yuv = 0u;
+        cb.color_matrix = cb_color_matrix;
+        cb.color_transfer = cb_color_transfer;
+        cb.is_10bit = cb_is_10bit;
+        cb.output_hdr10_pq = cb_output_hdr10_pq;
+        cb.content_peak_nits = cb_content_peak;
+        drawn = DrawPassOnRenderThread(back_buffer_rtv.Get(), final_vp, srv_y,
+                                       srv_uv, cb);
+      }
+
+      ID3D11RenderTargetView* null_rtv = nullptr;
+      context->OMSetRenderTargets(1, &null_rtv, nullptr);
     }
 
     if (!drawn) return;

@@ -82,6 +82,7 @@ std::string ServiceVerificationError(const std::string& expected, bool repair) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
   if (argc <= 1) {
     PrintUsage();
     return 0;

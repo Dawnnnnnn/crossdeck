@@ -20,6 +20,7 @@
 #include <sddl.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <iterator>
@@ -82,7 +83,7 @@ struct ScopedSecurityAttributes {
     }
   }
 
-  bool Initialize(const std::wstring& sddl) {
+  bool Initialize(const std::wstring& sddl, bool inherit = false) {
     if (descriptor != nullptr) {
       LocalFree(descriptor);
       descriptor = nullptr;
@@ -93,7 +94,7 @@ struct ScopedSecurityAttributes {
     }
     attributes.nLength = sizeof(attributes);
     attributes.lpSecurityDescriptor = descriptor;
-    attributes.bInheritHandle = FALSE;
+    attributes.bInheritHandle = inherit ? TRUE : FALSE;
     return true;
   }
 
@@ -111,6 +112,72 @@ struct ScopedEnvironment {
   }
   LPVOID block = nullptr;
 };
+
+inline bool EnsureMinimumUiAccessIntegrityLevel(HANDLE primary_token,
+                                                DWORD* error_out) {
+  if (error_out) *error_out = ERROR_SUCCESS;
+  // Standard UIAccess processes run at Medium+0x10 (0x2010 = S-1-16-8208) or
+  // higher. Elevate tokens currently below 0x2010 so mandatory integrity SACLs
+  // block normal Medium IL (0x2000) same-user processes from tampering with
+  // UIAccess shared state.
+  constexpr DWORD kUiAccessMinRid = SECURITY_MANDATORY_MEDIUM_RID + 0x10u;
+  DWORD needed = 0;
+  GetTokenInformation(primary_token, TokenIntegrityLevel, nullptr, 0, &needed);
+  if (needed > 0u) {
+    std::vector<BYTE> buf(needed);
+    if (GetTokenInformation(primary_token, TokenIntegrityLevel, buf.data(),
+                            needed, &needed)) {
+      const auto* label =
+          reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data());
+      if (label->Label.Sid != nullptr && IsValidSid(label->Label.Sid)) {
+        const UCHAR count = *GetSidSubAuthorityCount(label->Label.Sid);
+        if (count > 0u) {
+          const DWORD current_rid =
+              *GetSidSubAuthority(label->Label.Sid, count - 1u);
+          if (current_rid >= kUiAccessMinRid) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  SID_IDENTIFIER_AUTHORITY ml_auth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+  PSID uiaccess_sid = nullptr;
+  if (!AllocateAndInitializeSid(&ml_auth, 1, kUiAccessMinRid, 0, 0, 0, 0, 0, 0,
+                                0, &uiaccess_sid)) {
+    if (error_out) *error_out = GetLastError();
+    return false;
+  }
+  const DWORD sid_len = GetLengthSid(uiaccess_sid);
+  const DWORD label_size =
+      static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL) + sid_len);
+  std::vector<BYTE> label_buf(label_size, 0);
+  auto* new_label = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(label_buf.data());
+  BYTE* sid_dst = label_buf.data() + sizeof(TOKEN_MANDATORY_LABEL);
+  std::memcpy(sid_dst, uiaccess_sid, sid_len);
+  new_label->Label.Attributes = SE_GROUP_INTEGRITY;
+  new_label->Label.Sid = reinterpret_cast<PSID>(sid_dst);
+  const BOOL ok = SetTokenInformation(primary_token, TokenIntegrityLevel,
+                                      new_label, label_size);
+  const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+  FreeSid(uiaccess_sid);
+  if (!ok) {
+    if (error_out) *error_out = err;
+    return false;
+  }
+  return true;
+}
+
+inline std::wstring FormatInheritedHandleArg(HANDLE h) {
+  return std::to_wstring(
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h)));
+}
+
+inline std::string FormatDuplicatedHandleToken(HANDLE h) {
+  return "handle:" +
+         std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h)));
+}
 
 inline std::wstring QuoteArg(const std::wstring& value) {
   std::wstring out = L"\"";
@@ -573,7 +640,7 @@ class PrivacyUiAccessLauncher {
       return finish_error("caller_pid_unavailable", GetLastError());
     }
     ScopedWinHandle owner_process(
-        OpenProcess(SYNCHRONIZE, FALSE, caller_pid));
+        OpenProcess(SYNCHRONIZE | PROCESS_DUP_HANDLE, FALSE, caller_pid));
     if (owner_process.value == nullptr) {
       return finish_error("caller_process_open_failed", GetLastError());
     }
@@ -635,6 +702,11 @@ class PrivacyUiAccessLauncher {
       return finish_error("set_token_uiaccess_failed", GetLastError());
     }
 
+    DWORD il_error = ERROR_SUCCESS;
+    if (!EnsureMinimumUiAccessIntegrityLevel(primary_token.value, &il_error)) {
+      return finish_error("set_token_integrity_failed", il_error);
+    }
+
     DWORD verified_ui_access = 0;
     DWORD verified_size = sizeof(verified_ui_access);
     if (!GetTokenInformation(primary_token.value, TokenUIAccess,
@@ -644,47 +716,34 @@ class PrivacyUiAccessLauncher {
       return finish_error("verify_token_uiaccess_failed", ERROR_ACCESS_DENIED);
     }
 
-    std::wstring guid;
-    if (!CreateGuidString(&guid)) {
-      return finish_error("create_guid_failed", GetLastError());
-    }
-    const std::wstring shared_name =
-        std::wstring(kPrivacyUiAccessSharedPrefix) + guid;
-    const std::wstring stop_name =
-        std::wstring(kPrivacyUiAccessStopPrefix) + guid;
-    const std::wstring ready_name =
-        std::wstring(kPrivacyUiAccessReadyPrefix) + guid;
-    const std::wstring update_name =
-        std::wstring(kPrivacyUiAccessUpdatePrefix) + guid;
-
-    // Tight per-user DACLs: LocalSystem + elevated Admins + exact target user.
-    // Never grant AU or Everyone access to overlay kernel objects.
+    // Anonymous kernel objects (zero \BaseNamedObjects exposure) protected by a
+    // tight per-user DACL plus a Medium-Plus (0x2010 = S-1-16-8208) mandatory
+    // integrity SACL so ordinary Medium IL (0x2000) same-user processes cannot
+    // read or tamper with the UIAccess privacy overlay state.
     const std::wstring mapping_sddl =
-        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + user_sid + L")";
+        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;" + user_sid +
+        L")S:(ML;;NWNR;;;S-1-16-8208)";
     const std::wstring wait_only_event_sddl =
-        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;" + user_sid + L")";
+        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;" + user_sid +
+        L")S:(ML;;NWNR;;;S-1-16-8208)";
     const std::wstring signal_event_sddl =
-        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;" + user_sid + L")";
+        L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;" + user_sid +
+        L")S:(ML;;NWNR;;;S-1-16-8208)";
 
     ScopedSecurityAttributes mapping_sa;
     ScopedSecurityAttributes wait_event_sa;
     ScopedSecurityAttributes ready_event_sa;
-    if (!mapping_sa.Initialize(mapping_sddl) ||
-        !wait_event_sa.Initialize(wait_only_event_sddl) ||
-        !ready_event_sa.Initialize(signal_event_sddl)) {
+    if (!mapping_sa.Initialize(mapping_sddl, /*inherit=*/false) ||
+        !wait_event_sa.Initialize(wait_only_event_sddl, /*inherit=*/false) ||
+        !ready_event_sa.Initialize(signal_event_sddl, /*inherit=*/false)) {
       return finish_error("build_kernel_object_acl_failed", GetLastError());
     }
 
     ScopedWinHandle mapping(CreateFileMappingW(
         INVALID_HANDLE_VALUE, mapping_sa.get(), PAGE_READWRITE, 0,
-        static_cast<DWORD>(sizeof(PrivacyUiAccessShared)),
-        shared_name.c_str()));
-    const DWORD mapping_err = GetLastError();
-    if (mapping.value == nullptr || mapping_err == ERROR_ALREADY_EXISTS) {
-      return finish_error("create_shared_mapping_failed",
-                          mapping_err == ERROR_ALREADY_EXISTS
-                              ? ERROR_ALREADY_EXISTS
-                              : mapping_err);
+        static_cast<DWORD>(sizeof(PrivacyUiAccessShared)), nullptr));
+    if (mapping.value == nullptr) {
+      return finish_error("create_shared_mapping_failed", GetLastError());
     }
 
     auto* shared = static_cast<PrivacyUiAccessShared*>(
@@ -711,21 +770,16 @@ class PrivacyUiAccessLauncher {
       return finish_error("encode_privacy_hint_failed", ERROR_INVALID_DATA);
     }
 
-    ScopedWinHandle stop_event(CreateEventW(wait_event_sa.get(), TRUE, FALSE,
-                                            stop_name.c_str()));
-    const DWORD stop_err = GetLastError();
-    ScopedWinHandle ready_event(CreateEventW(ready_event_sa.get(), TRUE, FALSE,
-                                             ready_name.c_str()));
-    const DWORD ready_err = GetLastError();
-    ScopedWinHandle update_event(CreateEventW(wait_event_sa.get(), FALSE, FALSE,
-                                              update_name.c_str()));
-    const DWORD update_err = GetLastError();
+    ScopedWinHandle stop_event(
+        CreateEventW(wait_event_sa.get(), TRUE, FALSE, nullptr));
+    ScopedWinHandle ready_event(
+        CreateEventW(ready_event_sa.get(), TRUE, FALSE, nullptr));
+    ScopedWinHandle update_event(
+        CreateEventW(wait_event_sa.get(), FALSE, FALSE, nullptr));
     ScopedWinHandle watch_cancel_event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     ScopedWinHandle session_kill_event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (stop_event.value == nullptr || stop_err == ERROR_ALREADY_EXISTS ||
-        ready_event.value == nullptr || ready_err == ERROR_ALREADY_EXISTS ||
-        update_event.value == nullptr || update_err == ERROR_ALREADY_EXISTS ||
-        watch_cancel_event.value == nullptr ||
+    if (stop_event.value == nullptr || ready_event.value == nullptr ||
+        update_event.value == nullptr || watch_cancel_event.value == nullptr ||
         session_kill_event.value == nullptr) {
       return finish_error("create_overlay_events_failed", GetLastError());
     }
@@ -740,12 +794,33 @@ class PrivacyUiAccessLauncher {
       return finish_error("create_overlay_job_failed", GetLastError());
     }
 
+    // Create least-privilege inheritable duplicates strictly for the UIAccess
+    // overlay child while keeping the service's primary handles non-inheritable.
+    ScopedWinHandle child_mapping;
+    ScopedWinHandle child_stop;
+    ScopedWinHandle child_ready;
+    ScopedWinHandle child_update;
+    const HANDLE self_proc = GetCurrentProcess();
+    if (!DuplicateHandle(self_proc, mapping.value, self_proc,
+                         &child_mapping.value, FILE_MAP_READ | FILE_MAP_WRITE,
+                         TRUE, 0) ||
+        !DuplicateHandle(self_proc, stop_event.value, self_proc,
+                         &child_stop.value, SYNCHRONIZE, TRUE, 0) ||
+        !DuplicateHandle(self_proc, ready_event.value, self_proc,
+                         &child_ready.value,
+                         EVENT_MODIFY_STATE | SYNCHRONIZE, TRUE, 0) ||
+        !DuplicateHandle(self_proc, update_event.value, self_proc,
+                         &child_update.value, SYNCHRONIZE, TRUE, 0)) {
+      return finish_error("duplicate_child_ipc_handles_failed", GetLastError());
+    }
+
     std::wstring command_line =
         QuoteArg(helper_path) + L" --privacy-uiaccess-overlay --session-id " +
-        std::to_wstring(console_session) + L" --shared " +
-        QuoteArg(shared_name) + L" --stop-event " + QuoteArg(stop_name) +
-        L" --ready-event " + QuoteArg(ready_name) + L" --update-event " +
-        QuoteArg(update_name);
+        std::to_wstring(console_session) + L" --shared-handle " +
+        FormatInheritedHandleArg(child_mapping.value) + L" --stop-handle " +
+        FormatInheritedHandleArg(child_stop.value) + L" --ready-handle " +
+        FormatInheritedHandleArg(child_ready.value) + L" --update-handle " +
+        FormatInheritedHandleArg(child_update.value);
     if (!lifetime_mutex_name.empty()) {
       command_line += L" --service-lifetime " + QuoteArg(lifetime_mutex_name);
     }
@@ -753,21 +828,52 @@ class PrivacyUiAccessLauncher {
     ScopedEnvironment env;
     CreateEnvironmentBlock(&env.block, primary_token.value, FALSE);
 
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
+    HANDLE inherited_handles[4] = {child_mapping.value, child_stop.value,
+                                   child_ready.value, child_update.value};
+    SIZE_T attr_bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_bytes);
+    if (attr_bytes == 0) {
+      return finish_error("init_proc_attr_list_size_failed", GetLastError());
+    }
+    std::vector<BYTE> attr_storage(attr_bytes);
+    STARTUPINFOEXW startup_ex{};
+    startup_ex.StartupInfo.cb = sizeof(startup_ex);
     wchar_t desktop[] = L"winsta0\\default";
-    startup.lpDesktop = desktop;
+    startup_ex.StartupInfo.lpDesktop = desktop;
+    startup_ex.lpAttributeList =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+    if (!InitializeProcThreadAttributeList(startup_ex.lpAttributeList, 1, 0,
+                                           &attr_bytes)) {
+      return finish_error("init_proc_attr_list_failed", GetLastError());
+    }
+    struct AttrListGuard {
+      LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
+      ~AttrListGuard() {
+        if (list != nullptr) DeleteProcThreadAttributeList(list);
+      }
+    } attr_guard{startup_ex.lpAttributeList};
+    if (!UpdateProcThreadAttribute(
+            startup_ex.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherited_handles, sizeof(inherited_handles), nullptr, nullptr)) {
+      return finish_error("update_proc_handle_list_failed", GetLastError());
+    }
 
     PROCESS_INFORMATION proc{};
     const std::wstring work_dir =
         std::filesystem::path(helper_path).parent_path().wstring();
     const BOOL created = CreateProcessAsUserW(
         primary_token.value, helper_path.c_str(), command_line.data(), nullptr,
-        nullptr, FALSE,
-        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-        env.block, work_dir.c_str(), &startup, &proc);
+        nullptr, TRUE,
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED |
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+        env.block, work_dir.c_str(), &startup_ex.StartupInfo, &proc);
     const DWORD create_err = created ? ERROR_SUCCESS : GetLastError();
     primary_token.Reset();
+    // Close our temporary inheritable duplicates immediately after launch.
+    child_mapping.Reset();
+    child_stop.Reset();
+    child_ready.Reset();
+    child_update.Reset();
     // Image section is now mapped by the kernel into the child process; drop
     // our pre-launch TOCTOU lock immediately so future updates are never held.
     image_lock.Reset();
@@ -827,6 +933,35 @@ class PrivacyUiAccessLauncher {
       overlay_ready = true;
     }
 
+    // Duplicate anonymous mapping and ready event directly into the verified
+    // privileged caller process so neither object is exposed in \BaseNamedObjects.
+    HANDLE client_mapping = nullptr;
+    HANDLE client_ready = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), mapping.value,
+                         owner_process.value, &client_mapping,
+                         FILE_MAP_READ | FILE_MAP_WRITE, FALSE, 0) ||
+        client_mapping == nullptr) {
+      const DWORD dup_err = GetLastError();
+      SetEvent(stop_event.value);
+      if (WaitForSingleObject(child_process.value, 500) != WAIT_OBJECT_0) {
+        TerminateJobObject(job.value, dup_err);
+      }
+      return finish_error("duplicate_shared_mapping_failed", dup_err);
+    }
+    if (!DuplicateHandle(GetCurrentProcess(), ready_event.value,
+                         owner_process.value, &client_ready, SYNCHRONIZE, FALSE,
+                         0) ||
+        client_ready == nullptr) {
+      const DWORD dup_err = GetLastError();
+      DuplicateHandle(owner_process.value, client_mapping, nullptr, nullptr, 0,
+                      FALSE, DUPLICATE_CLOSE_SOURCE);
+      SetEvent(stop_event.value);
+      if (WaitForSingleObject(child_process.value, 500) != WAIT_OBJECT_0) {
+        TerminateJobObject(job.value, dup_err);
+      }
+      return finish_error("duplicate_ready_event_failed", dup_err);
+    }
+
     // Publish active instance and start supervisor watchdog.
     uint64_t generation = 0;
     HANDLE watch_handles[4]{};
@@ -849,8 +984,8 @@ class PrivacyUiAccessLauncher {
       active_.owner_process = owner_process.Release();
       active_.shared = view_guard.view;
       view_guard.view = nullptr;
-      active_.shared_name = shared_name;
-      active_.ready_event_name = ready_name;
+      active_.shared_name.clear();
+      active_.ready_event_name.clear();
 
       watch_handles[0] = active_.watch_cancel_event;
       watch_handles[1] = active_.session_kill_event;
@@ -873,8 +1008,8 @@ class PrivacyUiAccessLauncher {
     reply.pid = proc.dwProcessId;
     reply.session_id = console_session;
     reply.band = kPrivacyUiAccessBand;
-    reply.shared_name = Utf8FromWide(shared_name);
-    reply.ready_event_name = Utf8FromWide(ready_name);
+    reply.shared_name = FormatDuplicatedHandleToken(client_mapping);
+    reply.ready_event_name = FormatDuplicatedHandleToken(client_ready);
     if (reply_out != nullptr) *reply_out = reply;
 
     CROSSDECK_PRIV_UIA_INFO(

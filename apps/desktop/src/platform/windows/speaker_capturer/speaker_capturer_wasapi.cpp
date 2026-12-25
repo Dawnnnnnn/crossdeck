@@ -44,7 +44,8 @@ struct CoTaskMemDeleter {
 class MmcssProAudioGuard {
  public:
   MmcssProAudioGuard() {
-    avrt_module_ = LoadLibraryW(L"avrt.dll");
+    avrt_module_ =
+        LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!avrt_module_) return;
     using SetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
     using RevertFn = BOOL(WINAPI*)(HANDLE);
@@ -119,17 +120,18 @@ class SpeakerCapturerWasapi::Impl {
    public:
     void Configure(std::string backend, std::string device,
                    uint32_t sample_rate, uint32_t channels,
-                   uint32_t buffer_frames) {
+                   uint32_t buffer_frames, uint32_t output_channels = 2u) {
       backend_ = std::move(backend);
       device_ = device.empty() ? std::string("default") : std::move(device);
       sample_rate_ = sample_rate;
       channels_ = channels;
       buffer_frames_ = buffer_frames;
+      output_channels_ = (output_channels == 0u) ? 1u : output_channels;
       ResetWindow();
     }
 
     void Record(std::chrono::steady_clock::time_point now,
-                size_t output_samples, bool backlog_dropped) {
+                size_t output_frames, bool backlog_dropped) {
       if (window_start_ == std::chrono::steady_clock::time_point{}) {
         window_start_ = now;
       }
@@ -137,11 +139,11 @@ class SpeakerCapturerWasapi::Impl {
           now >= last_cb_) {
         const double gap_ms =
             std::chrono::duration<double, std::milli>(now - last_cb_).count();
-        cb_gap_max_ms_ = std::max(cb_gap_max_ms_, gap_ms);
+        cb_gap_max_ms_ = (std::max)(cb_gap_max_ms_, gap_ms);
       }
       last_cb_ = now;
       ++callbacks_;
-      total_output_samples_ += static_cast<uint64_t>(output_samples);
+      total_output_frames_ += static_cast<uint64_t>(output_frames);
       if (backlog_dropped) {
         ++backlog_drops_;
       }
@@ -156,20 +158,21 @@ class SpeakerCapturerWasapi::Impl {
       }
       if (callbacks_ > 0u) {
         const double chunk_avg_ms =
-            (static_cast<double>(total_output_samples_) / 48.0) /
+            (static_cast<double>(total_output_frames_) / 48.0) /
             static_cast<double>(callbacks_);
         (void)chunk_avg_ms;
         LOG_INFO(
             "Audio capture latency: backend={} device='{}' sr={} ch={} "
-            "buffer_frames={} callbacks={} cb_gap_max_ms={:.1f} "
+            "out_ch={} buffer_frames={} callbacks={} cb_gap_max_ms={:.1f} "
             "chunk_avg_ms={:.1f} backlog_drops={}",
-            backend_, device_, sample_rate_, channels_, buffer_frames_,
-            callbacks_, cb_gap_max_ms_, chunk_avg_ms, backlog_drops_);
+            backend_, device_, sample_rate_, channels_, output_channels_,
+            buffer_frames_, callbacks_, cb_gap_max_ms_, chunk_avg_ms,
+            backlog_drops_);
       }
       window_start_ = now;
       callbacks_ = 0u;
       cb_gap_max_ms_ = 0.0;
-      total_output_samples_ = 0u;
+      total_output_frames_ = 0u;
       backlog_drops_ = 0u;
     }
 
@@ -179,20 +182,21 @@ class SpeakerCapturerWasapi::Impl {
       last_cb_ = {};
       callbacks_ = 0u;
       cb_gap_max_ms_ = 0.0;
-      total_output_samples_ = 0u;
+      total_output_frames_ = 0u;
       backlog_drops_ = 0u;
     }
 
     std::string backend_ = "wasapi";
     std::string device_ = "default";
     uint32_t sample_rate_ = 48000u;
-    uint32_t channels_ = 1u;
+    uint32_t channels_ = 2u;
+    uint32_t output_channels_ = 2u;
     uint32_t buffer_frames_ = 0u;
     std::chrono::steady_clock::time_point window_start_{};
     std::chrono::steady_clock::time_point last_cb_{};
     uint64_t callbacks_ = 0u;
     double cb_gap_max_ms_ = 0.0;
-    uint64_t total_output_samples_ = 0u;
+    uint64_t total_output_frames_ = 0u;
     uint64_t backlog_drops_ = 0u;
   };
 
@@ -289,8 +293,9 @@ class SpeakerCapturerWasapi::Impl {
       std::unique_ptr<WAVEFORMATEX, CoTaskMemDeleter> mix_format(raw_mix);
 
       const WasapiFormatDesc format = ParseWaveFormatEx(mix_format.get());
+      constexpr uint16_t kOutputChannels = 2u;
       WasapiPcmConverter converter;
-      if (!converter.Configure(format)) {
+      if (!converter.Configure(format, kOutputChannels)) {
         LOG_WARN(
             "WASAPI native unsupported mix format (tag=0x{:04X}, sr={}, ch={}, "
             "bits={}, align={})",
@@ -324,24 +329,27 @@ class SpeakerCapturerWasapi::Impl {
       if (FAILED(hr)) return hr;
 
       LOG_INFO(
-          "WASAPI native loopback started (device='{}', sr={}, ch={}, bits={}, "
-          "buffer_frames={}, direct_48k={})",
-          device_name, format.sample_rate, format.channels,
+          "WASAPI native loopback started (device='{}', sr={}, ch={}, out_ch={}, "
+          "bits={}, buffer_frames={}, direct_48k={})",
+          device_name, format.sample_rate, format.channels, kOutputChannels,
           format.bits_per_sample, actual_buffer_frames,
           converter.IsDirect48k());
 
       running = true;
       started.set_value(true);
 
-      constexpr size_t kMaxWakeBacklogSamples = 30u * 48u;  // 30 ms @ 48 kHz.
-      constexpr size_t kRetainWakeSamples = 20u * 48u;      // 20 ms @ 48 kHz.
+      // Stereo frame-aligned limits: 30 ms max wake backlog, retain newest 20 ms.
+      constexpr size_t kMaxWakeBacklogSamples =
+          30u * 48u * static_cast<size_t>(kOutputChannels);
+      constexpr size_t kRetainWakeSamples =
+          20u * 48u * static_cast<size_t>(kOutputChannels);
       const HANDLE events[]{stop, sample_event.Get()};
       std::vector<int16_t> pcm_out;
       pcm_out.reserve(kMaxWakeBacklogSamples * 2u);
 
       CaptureLatencyWindow stats;
       stats.Configure("wasapi_native", device_name, format.sample_rate,
-                      format.channels, actual_buffer_frames);
+                      format.channels, actual_buffer_frames, kOutputChannels);
 
       for (;;) {
         const DWORD wait = WaitForMultipleObjects(2, events, FALSE, 100);
@@ -401,14 +409,18 @@ class SpeakerCapturerWasapi::Impl {
           int16_t* emit_ptr = pcm_out.data();
           size_t emit_samples = pcm_out.size();
           if (emit_samples > kMaxWakeBacklogSamples) {
-            emit_ptr += (emit_samples - kRetainWakeSamples);
-            emit_samples = kRetainWakeSamples;
+            // Keep stereo L/R pair alignment when trimming wake backlog.
+            const size_t drop_samples =
+                ((emit_samples - kRetainWakeSamples) / kOutputChannels) *
+                kOutputChannels;
+            emit_ptr += drop_samples;
+            emit_samples -= drop_samples;
             dropped_backlog = true;
           }
-          stats.Record(now, emit_samples, dropped_backlog);
+          stats.Record(now, emit_samples / kOutputChannels, dropped_backlog);
           if (callback) {
             callback(reinterpret_cast<unsigned char*>(emit_ptr),
-                     emit_samples * sizeof(int16_t), "audio");
+                     emit_samples * sizeof(int16_t), "audio_stereo");
           }
         } else {
           stats.FlushIfDue(now);
@@ -434,6 +446,7 @@ class SpeakerCapturerWasapi::Impl {
   bool using_native = false;
   NativeWasapiLoopback native_loopback;
   CaptureLatencyWindow miniaudio_stats;
+  std::vector<int16_t> miniaudio_stereo_scratch;
   ProcessAudioLoopback process_mix;
   speaker_data_cb callback;
 };
@@ -458,7 +471,7 @@ bool SpeakerCapturerWasapi::StartEndpoint() {
   }
   LOG_WARN("WASAPI native loopback unavailable; falling back to miniaudio");
 
-  const auto init_config = [&](ma_uint32 period_frames) {
+  const auto init_config = [&](ma_uint32 period_frames, ma_uint32 channels) {
     ma_device_config config = ma_device_config_init(ma_device_type_loopback);
     // Reopening inside IMMNotificationClient can block MMDevice notification
     // delivery, including unregistration of the mute monitor during teardown.
@@ -466,13 +479,13 @@ bool SpeakerCapturerWasapi::StartEndpoint() {
     config.wasapi.noHardwareOffloading = MA_TRUE;
     config.wasapi.usage = ma_wasapi_usage_pro_audio;
     config.capture.format = ma_format_s16;
-    config.capture.channels = 1;
+    config.capture.channels = channels;
     config.sampleRate = 48000;
     if (period_frames > 0) {
       // Request 2 x 5 ms (240 frames) periods first to halve 10 ms capture
       // slice alignment jitter, falling back to 2 x 10 ms (480 frames), then
       // default buffering. SpeakerCaptureController::CaptureQueue slices
-      // arbitrary driver callback lengths into 480-sample Opus frames.
+      // arbitrary driver callback lengths into 480-frame Opus stereo frames.
       config.performanceProfile = ma_performance_profile_low_latency;
       config.periodSizeInFrames = period_frames;
       config.periods = 2;
@@ -485,33 +498,66 @@ bool SpeakerCapturerWasapi::StartEndpoint() {
       if (state && state->callback && input && frames > 0) {
         state->miniaudio_stats.Record(std::chrono::steady_clock::now(), frames,
                                       false);
-        state->callback(
-            reinterpret_cast<unsigned char*>(const_cast<void*>(input)),
-            static_cast<size_t>(frames) * sizeof(int16_t), "audio");
+        const ma_uint32 ch = device->capture.channels;
+        if (ch == 2u) {
+          state->callback(
+              reinterpret_cast<unsigned char*>(const_cast<void*>(input)),
+              static_cast<size_t>(frames) * 2u * sizeof(int16_t),
+              "audio_stereo");
+        } else {
+          // Duplicate 1ch endpoint into stereo L/R interleaved S16LE.
+          const auto* mono = static_cast<const int16_t*>(input);
+          state->miniaudio_stereo_scratch.resize(static_cast<size_t>(frames) *
+                                                 2u);
+          for (ma_uint32 i = 0; i < frames; ++i) {
+            const int16_t sample = mono[i];
+            state->miniaudio_stereo_scratch[static_cast<size_t>(i) * 2u] =
+                sample;
+            state->miniaudio_stereo_scratch[static_cast<size_t>(i) * 2u + 1u] =
+                sample;
+          }
+          state->callback(
+              reinterpret_cast<unsigned char*>(
+                  state->miniaudio_stereo_scratch.data()),
+              state->miniaudio_stereo_scratch.size() * sizeof(int16_t),
+              "audio_stereo");
+        }
       }
     };
     return config;
   };
 
   ma_backend backends[] = {ma_backend_wasapi};
+  const ma_uint32 channel_candidates[] = {2u, 1u};
   const ma_uint32 period_candidates[] = {240, 480, 0};
   ma_device_config config{};
   ma_result result = MA_ERROR;
-  for (ma_uint32 candidate_frames : period_candidates) {
-    config = init_config(candidate_frames);
-    result = ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
+  for (ma_uint32 req_channels : channel_candidates) {
+    for (ma_uint32 candidate_frames : period_candidates) {
+      config = init_config(candidate_frames, req_channels);
+      result = ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
+      if (result == MA_SUCCESS) {
+        break;
+      }
+      if (candidate_frames == 240) {
+        LOG_WARN(
+            "WASAPI 5 ms loopback ({}ch) init failed ({}); retrying 10 ms "
+            "low-latency period",
+            req_channels, static_cast<int>(result));
+      } else if (candidate_frames == 480) {
+        LOG_WARN(
+            "WASAPI 10 ms low-latency loopback ({}ch) init failed ({}); "
+            "retrying default buffering",
+            req_channels, static_cast<int>(result));
+      }
+    }
     if (result == MA_SUCCESS) {
       break;
     }
-    if (candidate_frames == 240) {
+    if (req_channels == 2u) {
       LOG_WARN(
-          "WASAPI 5 ms loopback init failed ({}); retrying 10 ms low-latency "
-          "period",
-          static_cast<int>(result));
-    } else if (candidate_frames == 480) {
-      LOG_WARN(
-          "WASAPI 10 ms low-latency loopback init failed ({}); retrying "
-          "default buffering",
+          "WASAPI 2ch stereo loopback init failed ({}); retrying 1ch with "
+          "stereo duplication",
           static_cast<int>(result));
     }
   }
@@ -537,7 +583,7 @@ bool SpeakerCapturerWasapi::StartEndpoint() {
           ? impl_->device.wasapi.actualBufferSizeInFramesCapture
           : impl_->device.capture.internalPeriodSizeInFrames;
   impl_->miniaudio_stats.Configure("miniaudio", device_name, actual_sr,
-                                   actual_ch, actual_buf_frames);
+                                   actual_ch, actual_buf_frames, 2u);
 
   impl_->using_native = false;
   impl_->initialized = true;

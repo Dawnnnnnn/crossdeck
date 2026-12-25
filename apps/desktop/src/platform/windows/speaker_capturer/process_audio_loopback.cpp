@@ -62,12 +62,19 @@ HRESULT CaptureProcessMix(HANDLE stop, const SpeakerCapturer::speaker_data_cb& c
   ComPtr<IAudioClient> client;
   HRESULT hr = OpenProcessMix(&client);
   if (FAILED(hr)) return hr;
-  // The capture controller accepts 48 kHz mono S16 and assembles 10 ms Opus frames.
-  WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 1, 48000, 96000, 2, 16, 0};
+  // Capture 48 kHz 2ch stereo S16LE (1920 B / 10 ms); fall back to 1ch with
+  // stereo L/R duplication only if the endpoint rejects 2ch.
+  WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
   constexpr REFERENCE_TIME kBufferDuration = 20 * 10000;  // 20 ms in 100 ns units.
   hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                           AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                           kBufferDuration, 0, &pcm, nullptr);
+  if (FAILED(hr)) {
+    pcm = WAVEFORMATEX{WAVE_FORMAT_PCM, 1, 48000, 96000, 2, 16, 0};
+    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            kBufferDuration, 0, &pcm, nullptr);
+  }
   if (FAILED(hr)) return hr;
   Event available(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   if (!available.IsValid()) return HRESULT_FROM_WIN32(GetLastError());
@@ -82,6 +89,7 @@ HRESULT CaptureProcessMix(HANDLE stop, const SpeakerCapturer::speaker_data_cb& c
   started.set_value(true);
   const HANDLE events[]{stop, available.Get()};
   std::vector<BYTE> silence;
+  std::vector<int16_t> stereo_scratch;
   DWORD wait;
   while ((wait = WaitForMultipleObjects(2, events, FALSE, INFINITE)) == WAIT_OBJECT_0 + 1) {
     for (;;) {
@@ -90,12 +98,27 @@ HRESULT CaptureProcessMix(HANDLE stop, const SpeakerCapturer::speaker_data_cb& c
       DWORD flags = 0;
       hr = capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
       if (hr == AUDCLNT_S_BUFFER_EMPTY || FAILED(hr)) break;
-      const size_t bytes = frames * sizeof(int16_t);
+      const size_t stereo_bytes = static_cast<size_t>(frames) * 2u * sizeof(int16_t);
       if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-        silence.resize(bytes);
-        data = silence.data();
+        silence.assign(stereo_bytes, 0u);
+        if (callback && stereo_bytes) {
+          callback(silence.data(), stereo_bytes, "audio_stereo");
+        }
+      } else if (callback && data && frames > 0u) {
+        if (pcm.nChannels == 2u) {
+          callback(data, stereo_bytes, "audio_stereo");
+        } else {
+          const auto* mono = reinterpret_cast<const int16_t*>(data);
+          stereo_scratch.resize(static_cast<size_t>(frames) * 2u);
+          for (UINT32 i = 0; i < frames; ++i) {
+            const int16_t sample = mono[i];
+            stereo_scratch[static_cast<size_t>(i) * 2u] = sample;
+            stereo_scratch[static_cast<size_t>(i) * 2u + 1u] = sample;
+          }
+          callback(reinterpret_cast<unsigned char*>(stereo_scratch.data()),
+                   stereo_bytes, "audio_stereo");
+        }
       }
-      if (callback && data && bytes) callback(data, bytes, "audio");
       hr = capture->ReleaseBuffer(frames);
       if (FAILED(hr)) break;
     }

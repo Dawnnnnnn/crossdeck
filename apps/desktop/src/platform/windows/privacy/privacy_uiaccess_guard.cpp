@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "../service/named_pipe_deadline.h"
@@ -43,6 +44,35 @@ std::wstring Utf8ToWideString(const std::string& utf8) {
     return {};
   }
   return out;
+}
+
+bool TryParseDuplicatedHandleToken(const std::string& token,
+                                   HANDLE* handle_out) {
+  if (handle_out) *handle_out = nullptr;
+  constexpr char kPrefix[] = "handle:";
+  constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+  if (token.size() <= kPrefixLen || token.rfind(kPrefix, 0) != 0) {
+    return false;
+  }
+  uint64_t raw = 0;
+  for (size_t i = kPrefixLen; i < token.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(token[i]);
+    if (ch < '0' || ch > '9') return false;
+    const uint64_t digit = static_cast<uint64_t>(ch - '0');
+    if (raw > ((std::numeric_limits<uint64_t>::max)() - digit) / 10u) {
+      return false;
+    }
+    raw = raw * 10u + digit;
+  }
+  if (raw == 0u ||
+      raw > static_cast<uint64_t>(
+                (std::numeric_limits<uintptr_t>::max)())) {
+    return false;
+  }
+  if (handle_out) {
+    *handle_out = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw));
+  }
+  return true;
 }
 
 bool Failed(const char* operation, std::string& error,
@@ -197,26 +227,43 @@ bool PrivacyUiAccessGuard::Start(const PrivacyScreenText& text,
     return false;
   }
 
-  const std::wstring shared_name_w = Utf8ToWideString(reply.shared_name);
-  const std::wstring ready_name_w = Utf8ToWideString(reply.ready_event_name);
-  if (shared_name_w.empty()) {
-    std::string stop_err;
-    Stop(stop_err);
-    error = "Invalid UIAccess shared mapping name";
-    return false;
-  }
+  // Acquire duplicated anonymous handles when provided by the service (eliminates
+  // \BaseNamedObjects exposure); keep named fallback for legacy compatibility.
+  HANDLE dup_ready_handle = nullptr;
+  const bool has_dup_ready =
+      TryParseDuplicatedHandleToken(reply.ready_event_name, &dup_ready_handle);
+  struct ReadyHandleGuard {
+    HANDLE value = nullptr;
+    ~ReadyHandleGuard() {
+      if (value != nullptr && value != INVALID_HANDLE_VALUE) {
+        CloseHandle(value);
+      }
+    }
+  } ready_guard{has_dup_ready ? dup_ready_handle : nullptr};
 
-  // CrossDeck.exe (SY or elevated BA) has GA on the per-session shared mapping.
-  // Mapping READ|WRITE makes InterlockedCompareExchange* tear-free and safe on
-  // both x64 and x86 without access-violation faults on read-only pages.
-  mapping_ = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
-                              shared_name_w.c_str());
-  if (mapping_ == nullptr) {
-    const DWORD err = GetLastError();
-    std::string ignored;
-    QueryServiceOverlayPipe(kPrivacyOverlayStopCommand, 1500, nullptr, &ignored,
-                            nullptr);
-    return Failed("Open UIAccess overlay shared memory", error, err);
+  HANDLE dup_mapping_handle = nullptr;
+  if (TryParseDuplicatedHandleToken(reply.shared_name, &dup_mapping_handle)) {
+    mapping_ = dup_mapping_handle;
+  } else {
+    const std::wstring shared_name_w = Utf8ToWideString(reply.shared_name);
+    if (shared_name_w.empty()) {
+      std::string stop_err;
+      Stop(stop_err);
+      error = "Invalid UIAccess shared mapping name";
+      return false;
+    }
+    // CrossDeck.exe (SY or elevated BA) has GA on the per-session shared mapping.
+    // Mapping READ|WRITE makes InterlockedCompareExchange* tear-free and safe on
+    // both x64 and x86 without access-violation faults on read-only pages.
+    mapping_ = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
+                                shared_name_w.c_str());
+    if (mapping_ == nullptr) {
+      const DWORD err = GetLastError();
+      std::string ignored;
+      QueryServiceOverlayPipe(kPrivacyOverlayStopCommand, 1500, nullptr,
+                              &ignored, nullptr);
+      return Failed("Open UIAccess overlay shared memory", error, err);
+    }
   }
   shared_ = static_cast<PrivacyUiAccessShared*>(
       MapViewOfFile(mapping_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
@@ -241,11 +288,19 @@ bool PrivacyUiAccessGuard::Start(const PrivacyScreenText& text,
                   ERROR_INVALID_DATA);
   }
 
-  if (!reply.ready && !ready_name_w.empty()) {
-    HANDLE ready_event = OpenEventW(SYNCHRONIZE, FALSE, ready_name_w.c_str());
-    if (ready_event != nullptr) {
-      const DWORD wait = WaitForSingleObject(ready_event, 4500);
-      CloseHandle(ready_event);
+  if (!reply.ready) {
+    HANDLE wait_ready = ready_guard.value;
+    HANDLE opened_ready = nullptr;
+    if (wait_ready == nullptr && !reply.ready_event_name.empty()) {
+      const std::wstring ready_name_w = Utf8ToWideString(reply.ready_event_name);
+      if (!ready_name_w.empty()) {
+        opened_ready = OpenEventW(SYNCHRONIZE, FALSE, ready_name_w.c_str());
+        wait_ready = opened_ready;
+      }
+    }
+    if (wait_ready != nullptr) {
+      const DWORD wait = WaitForSingleObject(wait_ready, 4500);
+      if (opened_ready != nullptr) CloseHandle(opened_ready);
       if (wait != WAIT_OBJECT_0) {
         std::string stop_err;
         active_ = true;
@@ -315,6 +370,11 @@ void PrivacyUiAccessGuard::UpdateCoverStyle(const PrivacyScreenText& text) {
   }
   last_sent_text_ = payload;
   has_last_sent_text_ = true;
+}
+
+DWORD PrivacyUiAccessGuard::LastSharedError() const {
+  if (!active_ || shared_ == nullptr) return ERROR_SUCCESS;
+  return static_cast<DWORD>(InterlockedCompareExchange(&shared_->error, 0, 0));
 }
 
 bool PrivacyUiAccessGuard::Healthy(std::string& error) {

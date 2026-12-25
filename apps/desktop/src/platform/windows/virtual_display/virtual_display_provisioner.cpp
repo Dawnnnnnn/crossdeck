@@ -11,6 +11,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "display_resolution_win.h"
 #include "interactive_desktop.h"
 #include "named_pipe_deadline.h"
+#include "pipe_security.h"
 #include "rd_log.h"
 #include "screen_capturer.h"
 #include "session_helper_shared.h"
@@ -62,6 +64,34 @@ struct HelperVirtualDisplayStatus {
 std::wstring OwnSessionHelperPipeName() {
   DWORD session_id = 0xFFFFFFFF;
   if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) return {};
+  std::vector<uint8_t> raw;
+  std::string err;
+  DWORD code = ERROR_SUCCESS;
+  if (QueryNamedPipeWithDeadline(L"\\\\.\\pipe\\CrossDeckService", "status",
+                                 300, &raw, &err, &code) &&
+      IsJsonNestingWithinLimit(std::string_view(
+          reinterpret_cast<const char*>(raw.data()), raw.size()))) {
+    const Json st = Json::parse(raw.begin(), raw.end(), nullptr, false);
+    if (st.is_object() && st.value("ok", false)) {
+      const std::string pipe_utf8 =
+          st.value("session_helper_pipe_name", std::string());
+      if (!pipe_utf8.empty()) {
+        const int needed = MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, pipe_utf8.c_str(),
+            static_cast<int>(pipe_utf8.size()), nullptr, 0);
+        if (needed > 0) {
+          std::wstring pipe_w(static_cast<size_t>(needed), L'\0');
+          if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                  pipe_utf8.c_str(),
+                                  static_cast<int>(pipe_utf8.size()),
+                                  pipe_w.data(), needed) == needed &&
+              pipe_w.rfind(kCrossDeskSessionHelperPipePrefix, 0) == 0) {
+            return pipe_w;
+          }
+        }
+      }
+    }
+  }
   return GetCrossDeskSessionHelperPipeName(session_id);
 }
 
@@ -72,6 +102,12 @@ bool QueryHelper(const std::wstring& pipe, const std::string& command,
   if (!QueryNamedPipeWithDeadline(pipe, command, timeout_ms, &response, error,
                                   &code)) {
     *error += ":" + std::to_string(code);
+    return false;
+  }
+  if (!IsJsonNestingWithinLimit(
+          std::string_view(reinterpret_cast<const char*>(response.data()),
+                           response.size()))) {
+    *error = "invalid_helper_json_depth";
     return false;
   }
   *json = Json::parse(response.begin(), response.end(), nullptr, false);

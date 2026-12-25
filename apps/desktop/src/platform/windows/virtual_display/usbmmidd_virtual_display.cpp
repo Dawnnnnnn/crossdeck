@@ -8,22 +8,28 @@
 
 // clang-format off
 #include <Windows.h>
+#include <bcrypt.h>
 #include <initguid.h>  // defines GUID_DEVCLASS_DISPLAY in this unit
 #include <SetupAPI.h>
 #include <devguid.h>
 // clang-format on
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
 #include "named_pipe_deadline.h"
+#include "pipe_security.h"
 #include "rd_log.h"
 #include "session_helper_shared.h"
 #include "../screen_capturer/display_dpi_win.h"
@@ -105,8 +111,191 @@ std::vector<UsbmmiddAdapter> EnumerateManagedVirtualAdapters() {
   return adapters;
 }
 
-// Runs "<installer> <arguments>" hidden with the package folder as the
-// working directory (the installer resolves usbmmIdd.dll relative to it).
+// Compile-time SHA-256 digests of the bundled usbmmidd_v2 driver package.
+constexpr std::array<uint8_t, 32> kPinnedDeviceInstaller64Sha256 = {
+    0xe9, 0xba, 0xa0, 0x2c, 0xda, 0xe9, 0x21, 0xac, 0xf0, 0xaa, 0xe4,
+    0xd8, 0xe8, 0xc2, 0x9a, 0x4c, 0xdf, 0x40, 0x57, 0xab, 0x61, 0xf9,
+    0xc6, 0x08, 0x62, 0xb7, 0xcc, 0x43, 0x9e, 0x27, 0x53, 0xf7};
+constexpr std::array<uint8_t, 32> kPinnedDeviceInstaller32Sha256 = {
+    0x91, 0x8b, 0xe9, 0x0c, 0xcc, 0xf7, 0x0c, 0xcd, 0x20, 0xd4, 0x2f,
+    0x56, 0x47, 0x10, 0x33, 0x5f, 0x1b, 0x6a, 0x73, 0x22, 0xec, 0xef,
+    0x8e, 0x43, 0x27, 0x37, 0xb6, 0xa4, 0xd2, 0x74, 0x3a, 0x6c};
+constexpr std::array<uint8_t, 32> kPinnedUsbmmiddInfSha256 = {
+    0xa8, 0x75, 0x0c, 0xa1, 0x5a, 0x86, 0x74, 0x2f, 0x30, 0x12, 0x88,
+    0x6c, 0x99, 0x32, 0xbb, 0x97, 0x41, 0x58, 0xcd, 0x2d, 0x97, 0x79,
+    0xcf, 0x89, 0x1c, 0x73, 0x0d, 0x97, 0x6a, 0x47, 0x72, 0x6a};
+constexpr std::array<uint8_t, 32> kPinnedUsbmmiddCatSha256 = {
+    0x47, 0x01, 0x49, 0xc4, 0xcf, 0x99, 0x70, 0xba, 0x59, 0x07, 0x0a,
+    0xa7, 0xc9, 0x40, 0x9c, 0x9f, 0x63, 0xa1, 0x57, 0x27, 0xde, 0x99,
+    0xba, 0xb5, 0x3e, 0x7e, 0x51, 0xf5, 0x53, 0x10, 0x77, 0x9f};
+constexpr std::array<uint8_t, 32> kPinnedUsbmmiddDllX64Sha256 = {
+    0xdc, 0x13, 0x5d, 0x67, 0x51, 0x27, 0x11, 0x39, 0x15, 0xa7, 0xe5,
+    0xaa, 0x9f, 0xe5, 0x7c, 0x84, 0xed, 0xad, 0x6b, 0xe4, 0x1d, 0x08,
+    0x90, 0xb2, 0x65, 0xef, 0x12, 0x4a, 0xb2, 0x6e, 0xa9, 0xe3};
+constexpr std::array<uint8_t, 32> kPinnedUsbmmiddDllWin32Sha256 = {
+    0x07, 0xce, 0xeb, 0xae, 0xcf, 0x20, 0x3f, 0xef, 0x39, 0x11, 0x75,
+    0x76, 0xd8, 0xb4, 0x9d, 0x80, 0x3c, 0x0f, 0xb1, 0xf6, 0xc7, 0xaa,
+    0x51, 0x75, 0xa6, 0xeb, 0xab, 0x11, 0x0d, 0x54, 0xfe, 0xd2};
+
+bool IsNonReparseDirectory(const std::filesystem::path& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) return false;
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) return false;
+  return true;
+}
+
+bool IsNonReparseRegularFile(const std::filesystem::path& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) return false;
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) return false;
+  return true;
+}
+
+std::wstring GetFinalPathForHandle(HANDLE handle) {
+  if (handle == INVALID_HANDLE_VALUE || handle == nullptr) return {};
+  const DWORD required =
+      GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED);
+  if (required == 0u || required > 32768u) return {};
+  std::wstring out(required, L'\0');
+  const DWORD written = GetFinalPathNameByHandleW(handle, out.data(), required,
+                                                  FILE_NAME_NORMALIZED);
+  if (written == 0u || written >= required) return {};
+  out.resize(written);
+  return out;
+}
+
+std::wstring GetFinalPathForDirectory(const std::filesystem::path& dir) {
+  HANDLE h = CreateFileW(
+      dir.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return {};
+  BY_HANDLE_FILE_INFORMATION info{};
+  std::wstring final_path;
+  if (GetFileInformationByHandle(h, &info) &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u) {
+    final_path = GetFinalPathForHandle(h);
+  }
+  CloseHandle(h);
+  return final_path;
+}
+
+bool ComputeHandleSha256(HANDLE file_handle, std::array<uint8_t, 32>* digest) {
+  if (file_handle == INVALID_HANDLE_VALUE || digest == nullptr) return false;
+  HMODULE bcrypt =
+      LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!bcrypt) return false;
+
+  using OpenAlgFn = NTSTATUS(WINAPI*)(BCRYPT_ALG_HANDLE*, LPCWSTR, LPCWSTR,
+                                      ULONG);
+  using CloseAlgFn = NTSTATUS(WINAPI*)(BCRYPT_ALG_HANDLE, ULONG);
+  using CreateHashFn = NTSTATUS(WINAPI*)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE*,
+                                         PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+  using HashDataFn = NTSTATUS(WINAPI*)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+  using FinishHashFn = NTSTATUS(WINAPI*)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG,
+                                         ULONG);
+  using DestroyHashFn = NTSTATUS(WINAPI*)(BCRYPT_HASH_HANDLE);
+
+  const auto open_alg = reinterpret_cast<OpenAlgFn>(
+      GetProcAddress(bcrypt, "BCryptOpenAlgorithmProvider"));
+  const auto close_alg = reinterpret_cast<CloseAlgFn>(
+      GetProcAddress(bcrypt, "BCryptCloseAlgorithmProvider"));
+  const auto create_hash =
+      reinterpret_cast<CreateHashFn>(GetProcAddress(bcrypt, "BCryptCreateHash"));
+  const auto hash_data =
+      reinterpret_cast<HashDataFn>(GetProcAddress(bcrypt, "BCryptHashData"));
+  const auto finish_hash =
+      reinterpret_cast<FinishHashFn>(GetProcAddress(bcrypt, "BCryptFinishHash"));
+  const auto destroy_hash = reinterpret_cast<DestroyHashFn>(
+      GetProcAddress(bcrypt, "BCryptDestroyHash"));
+  if (!open_alg || !close_alg || !create_hash || !hash_data || !finish_hash ||
+      !destroy_hash) {
+    FreeLibrary(bcrypt);
+    return false;
+  }
+
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  bool ok = false;
+  if (open_alg(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0 &&
+      create_hash(alg, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
+    LARGE_INTEGER zero{};
+    if (SetFilePointerEx(file_handle, zero, nullptr, FILE_BEGIN)) {
+      std::array<uint8_t, 16384> buffer{};
+      DWORD read_bytes = 0;
+      bool io_ok = true;
+      while (ReadFile(file_handle, buffer.data(),
+                      static_cast<DWORD>(buffer.size()), &read_bytes,
+                      nullptr)) {
+        if (read_bytes == 0u) break;
+        if (hash_data(hash, buffer.data(), read_bytes, 0) < 0) {
+          io_ok = false;
+          break;
+        }
+      }
+      if (io_ok && read_bytes == 0u) {
+        ok = finish_hash(hash, digest->data(),
+                         static_cast<ULONG>(digest->size()), 0) >= 0;
+      }
+    }
+  }
+  if (hash) destroy_hash(hash);
+  if (alg) close_alg(alg, 0);
+  FreeLibrary(bcrypt);
+  return ok;
+}
+
+// Opens a bundled usbmmidd package file pinned with FILE_SHARE_READ only (so it
+// cannot be modified or replaced while verified/executed), verifies it is not a
+// reparse point, confirms its resolved path resides inside |expected_dir_final|,
+// and validates its SHA-256 digest against the compile-time pinned hash.
+HANDLE OpenAndVerifyPinnedUsbmmiddFile(
+    const std::filesystem::path& file_path,
+    const std::wstring& expected_dir_final,
+    const std::array<uint8_t, 32>& expected_sha256) {
+  if (expected_dir_final.empty()) return INVALID_HANDLE_VALUE;
+  HANDLE h = CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                         nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool meta_ok =
+      GetFileInformationByHandle(h, &info) &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u;
+  if (!meta_ok) {
+    CloseHandle(h);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  const std::wstring file_final = GetFinalPathForHandle(h);
+  std::wstring prefix = expected_dir_final;
+  if (!prefix.empty() && prefix.back() != L'\\') prefix.push_back(L'\\');
+  if (file_final.size() <= prefix.size() ||
+      _wcsnicmp(file_final.c_str(), prefix.c_str(), prefix.size()) != 0) {
+    CloseHandle(h);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  std::array<uint8_t, 32> actual{};
+  if (!ComputeHandleSha256(h, &actual) || actual != expected_sha256) {
+    CloseHandle(h);
+    return INVALID_HANDLE_VALUE;
+  }
+  return h;
+}
+
+// Runs "<installer> <arguments>" hidden with the verified bundled package
+// directory as the working directory. Rejects reparse points, rejects alternate
+// untrusted directories, verifies compile-time SHA-256 digests, and holds
+// FILE_SHARE_READ pinning handles until CreateProcessW(CREATE_SUSPENDED) maps
+// the verified image.
 bool RunUsbmmiddInstaller(const UsbmmiddPackage& package,
                           const std::wstring& arguments, DWORD timeout_ms,
                           std::string* error, bool* restart_required = nullptr) {
@@ -114,6 +303,92 @@ bool RunUsbmmiddInstaller(const UsbmmiddPackage& package,
     SetError(error, "usbmmidd_package_missing");
     return false;
   }
+
+  const std::filesystem::path exe_dir = CurrentExecutableDirectory();
+  if (exe_dir.empty() || !IsNonReparseDirectory(exe_dir)) {
+    SetError(error, "usbmmidd_untrusted_directory");
+    return false;
+  }
+  const std::filesystem::path expected_dir = exe_dir / L"usbmmidd_v2";
+  if (!IsNonReparseDirectory(expected_dir) ||
+      !IsNonReparseDirectory(package.directory)) {
+    SetError(error, "usbmmidd_reparse_point_rejected");
+    return false;
+  }
+  const std::wstring expected_dir_final = GetFinalPathForDirectory(expected_dir);
+  const std::wstring package_dir_final =
+      GetFinalPathForDirectory(package.directory);
+  if (expected_dir_final.empty() || package_dir_final.empty() ||
+      _wcsicmp(expected_dir_final.c_str(), package_dir_final.c_str()) != 0) {
+    SetError(error, "usbmmidd_untrusted_directory");
+    return false;
+  }
+
+  const std::wstring installer_filename = package.installer.filename().wstring();
+  const std::array<uint8_t, 32>* expected_installer_hash = nullptr;
+  const std::filesystem::path* arch_dll_rel = nullptr;
+  const std::array<uint8_t, 32>* expected_dll_hash = nullptr;
+  const std::filesystem::path x64_dll_rel = L"x64\\usbmmIdd.dll";
+  const std::filesystem::path win32_dll_rel = L"Win32\\usbmmIdd.dll";
+  if (_wcsicmp(installer_filename.c_str(), L"deviceinstaller64.exe") == 0) {
+    expected_installer_hash = &kPinnedDeviceInstaller64Sha256;
+    arch_dll_rel = &x64_dll_rel;
+    expected_dll_hash = &kPinnedUsbmmiddDllX64Sha256;
+  } else if (_wcsicmp(installer_filename.c_str(), L"deviceinstaller.exe") == 0) {
+    expected_installer_hash = &kPinnedDeviceInstaller32Sha256;
+    arch_dll_rel = &win32_dll_rel;
+    expected_dll_hash = &kPinnedUsbmmiddDllWin32Sha256;
+  } else {
+    SetError(error, "usbmmidd_untrusted_installer");
+    return false;
+  }
+
+  std::vector<HANDLE> pinned_handles;
+  auto close_pinned = [&]() {
+    for (HANDLE h : pinned_handles) {
+      if (h != INVALID_HANDLE_VALUE && h != nullptr) CloseHandle(h);
+    }
+    pinned_handles.clear();
+  };
+
+  HANDLE installer_pin = OpenAndVerifyPinnedUsbmmiddFile(
+      package.installer, expected_dir_final, *expected_installer_hash);
+  if (installer_pin == INVALID_HANDLE_VALUE) {
+    LOG_ERROR("usbmmidd: installer integrity/SHA-256 verification failed");
+    SetError(error, "usbmmidd_installer_integrity_failed");
+    return false;
+  }
+  pinned_handles.push_back(installer_pin);
+
+  // Driver installation also reads usbmmidd.inf, usbmmidd.cat and usbmmIdd.dll.
+  if (arguments.rfind(L"install", 0) == 0) {
+    const std::filesystem::path inf_path = package.directory / kUsbmmiddInfName;
+    const std::filesystem::path cat_path = package.directory / L"usbmmidd.cat";
+    const std::filesystem::path dll_path = package.directory / *arch_dll_rel;
+    const std::filesystem::path dll_dir = dll_path.parent_path();
+    if (!IsNonReparseDirectory(dll_dir)) {
+      close_pinned();
+      SetError(error, "usbmmidd_reparse_point_rejected");
+      return false;
+    }
+    HANDLE inf_pin = OpenAndVerifyPinnedUsbmmiddFile(
+        inf_path, expected_dir_final, kPinnedUsbmmiddInfSha256);
+    HANDLE cat_pin = OpenAndVerifyPinnedUsbmmiddFile(
+        cat_path, expected_dir_final, kPinnedUsbmmiddCatSha256);
+    HANDLE dll_pin = OpenAndVerifyPinnedUsbmmiddFile(
+        dll_path, expected_dir_final, *expected_dll_hash);
+    if (inf_pin != INVALID_HANDLE_VALUE) pinned_handles.push_back(inf_pin);
+    if (cat_pin != INVALID_HANDLE_VALUE) pinned_handles.push_back(cat_pin);
+    if (dll_pin != INVALID_HANDLE_VALUE) pinned_handles.push_back(dll_pin);
+    if (inf_pin == INVALID_HANDLE_VALUE || cat_pin == INVALID_HANDLE_VALUE ||
+        dll_pin == INVALID_HANDLE_VALUE) {
+      close_pinned();
+      LOG_ERROR("usbmmidd: driver package integrity/SHA-256 verification failed");
+      SetError(error, "usbmmidd_package_integrity_failed");
+      return false;
+    }
+  }
+
   std::wstring command_line =
       L"\"" + package.installer.wstring() + L"\" " + arguments;
   STARTUPINFOW startup{};
@@ -121,25 +396,29 @@ bool RunUsbmmiddInstaller(const UsbmmiddPackage& package,
   PROCESS_INFORMATION process{};
   const std::wstring working_directory = package.directory.wstring();
   if (!CreateProcessW(package.installer.c_str(), command_line.data(), nullptr,
-                      nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                      working_directory.c_str(), &startup, &process)) {
+                      nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                      nullptr, working_directory.c_str(), &startup, &process)) {
     const DWORD code = GetLastError();
+    close_pinned();
     // 740 (ERROR_ELEVATION_REQUIRED) is the non-elevated GUI fallback path.
     SetError(error, "usbmmidd_installer_launch_failed:" + std::to_string(code));
     return false;
   }
+  ResumeThread(process.hThread);
   CloseHandle(process.hThread);
   const DWORD wait = WaitForSingleObject(process.hProcess, timeout_ms);
   DWORD exit_code = 0;
   if (wait != WAIT_OBJECT_0) {
     TerminateProcess(process.hProcess, 1);
     CloseHandle(process.hProcess);
+    close_pinned();
     SetError(error, wait == WAIT_TIMEOUT ? "usbmmidd_installer_timeout"
                                          : "usbmmidd_installer_wait_failed");
     return false;
   }
   GetExitCodeProcess(process.hProcess, &exit_code);
   CloseHandle(process.hProcess);
+  close_pinned();
   if (restart_required && exit_code == 1) {
     *restart_required = true;  // DevCon installed the driver and needs a reboot.
     return true;
@@ -516,23 +795,25 @@ VirtualDisplayMode ResolveVirtualDisplayMode(bool remember_attached) {
 UsbmmiddPackage LocateUsbmmiddPackage() {
   UsbmmiddPackage package;
   const std::filesystem::path base = CurrentExecutableDirectory();
-  if (base.empty()) return package;
+  if (base.empty() || !IsNonReparseDirectory(base)) return package;
   // A 32-bit CrossDesk process can run on a 64-bit Windows installation.
   SYSTEM_INFO system{};
   GetNativeSystemInfo(&system);
-  const auto installer_name = system.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL
-                                  ? L"deviceinstaller.exe" : L"deviceinstaller64.exe";
-  std::error_code ignored;
-  for (const wchar_t* relative : kUsbmmiddPackageDirectories) {
-    const std::filesystem::path directory = base / relative;
-    const std::filesystem::path installer = directory / installer_name;
-    if (!std::filesystem::is_regular_file(installer, ignored)) continue;
-    package.directory = directory;
-    package.installer = installer;
-    const std::filesystem::path inf = directory / kUsbmmiddInfName;
-    if (std::filesystem::is_regular_file(inf, ignored)) package.inf = inf;
-    break;
-  }
+  const auto installer_name =
+      system.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL
+          ? L"deviceinstaller.exe"
+          : L"deviceinstaller64.exe";
+  // Only accept the canonical bundled usbmmidd_v2 directory next to our own
+  // executable (never blindly search alternate writable directories) and reject
+  // symlinks / junctions / reparse points.
+  const std::filesystem::path directory = base / kUsbmmiddPackageDirectories[0];
+  if (!IsNonReparseDirectory(directory)) return package;
+  const std::filesystem::path installer = directory / installer_name;
+  if (!IsNonReparseRegularFile(installer)) return package;
+  package.directory = directory;
+  package.installer = installer;
+  const std::filesystem::path inf = directory / kUsbmmiddInfName;
+  if (IsNonReparseRegularFile(inf)) package.inf = inf;
   return package;
 }
 
@@ -1420,6 +1701,35 @@ bool HasLocalProvisioningPrivileges() {
 std::wstring CurrentSessionHelperPipeName() {
   DWORD session_id = 0xFFFFFFFF;
   if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) return {};
+  std::vector<uint8_t> raw;
+  std::string err;
+  DWORD code = ERROR_SUCCESS;
+  if (QueryNamedPipeWithDeadline(L"\\\\.\\pipe\\CrossDeckService", "status",
+                                 300, &raw, &err, &code) &&
+      IsJsonNestingWithinLimit(std::string_view(
+          reinterpret_cast<const char*>(raw.data()), raw.size()))) {
+    const auto st =
+        nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
+    if (st.is_object() && st.value("ok", false)) {
+      const std::string pipe_utf8 =
+          st.value("session_helper_pipe_name", std::string());
+      if (!pipe_utf8.empty()) {
+        const int needed = MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, pipe_utf8.c_str(),
+            static_cast<int>(pipe_utf8.size()), nullptr, 0);
+        if (needed > 0) {
+          std::wstring pipe_w(static_cast<size_t>(needed), L'\0');
+          if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                  pipe_utf8.c_str(),
+                                  static_cast<int>(pipe_utf8.size()),
+                                  pipe_w.data(), needed) == needed &&
+              pipe_w.rfind(kCrossDeskSessionHelperPipePrefix, 0) == 0) {
+            return pipe_w;
+          }
+        }
+      }
+    }
+  }
   return GetCrossDeskSessionHelperPipeName(session_id);
 }
 
@@ -1450,6 +1760,12 @@ bool QuerySessionHelperPipe(const std::wstring& pipe,
                                   &code)) {
     if (error_code_out) *error_code_out = code;
     SetError(error, pipe_error + ":" + std::to_string(code));
+    return false;
+  }
+  if (!IsJsonNestingWithinLimit(
+          std::string_view(reinterpret_cast<const char*>(raw.data()),
+                           raw.size()))) {
+    SetError(error, "invalid_helper_json_depth");
     return false;
   }
   auto parsed = nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
@@ -2248,6 +2564,11 @@ bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
       handle->backend_kind == VirtualDisplayBackendKind::kCrossDeckVda &&
       handle->vda_lease != nullptr && handle->vda_lease->Active();
 
+  // Keep TemporaryMonitorMode alive across EnsureExtendedDisplayTopologyAndPlace
+  // (and any usbmmidd replug) so the custom resolution entry is not deleted from
+  // the registry before the driver enumerates modes.
+  TemporaryMonitorMode custom_mode;
+
   if (is_vda) {
     // Hot-switch in place without replug whenever the driver mode table already
     // exposes the requested size (all standard + initial preferred modes at
@@ -2284,15 +2605,31 @@ bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
           return false;
         });
       } else {
-        LOG_WARN("CrossDeckVda: custom mode lease refresh failed ({}), "
-                 "continuing with current mode table",
-                 vda_err);
+        // Acquire() released the previous monitor lease before trying to add
+        // the new custom mode; never leave handle->active == true pointing at
+        // a departed display.
+        LOG_ERROR("CrossDeckVda: custom mode lease refresh failed ({}); "
+                  "marking extended display inactive",
+                  vda_err);
+        handle->active = false;
+        handle->device_name.clear();
+        handle->target = {};
+        handle->monitor = nullptr;
+        handle->bounds = {0, 0, 0, 0};
+        handle->applied_width = 0;
+        handle->applied_height = 0;
+        handle->applied_refresh_rate = 0;
+        handle->applied_dpi_percent = 0;
+        SetError(error, vda_err.empty() ? "vda_custom_mode_reacquire_failed"
+                                        : vda_err);
+        return false;
       }
     }
   } else {
     // Register a temporary mode entry when switching at runtime to a custom
-    // resolution not currently exposed by the usbmmidd mode table.
-    TemporaryMonitorMode custom_mode;
+    // resolution not currently exposed by the usbmmidd mode table. Because
+    // usbmmidd reads Parameters\Monitors only at connector plug time, replug
+    // the directly owned connector while |custom_mode| holds the entry.
     if (!handle->device_name.empty()) {
       const auto supported_modes = EnumerateModes(handle->device_name);
       const VirtualDisplayMode wanted{norm_w, norm_h};
@@ -2303,6 +2640,31 @@ bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
           LOG_WARN("usbmmidd: extended layout custom mode {}x{} table "
                    "registration returned error={}, continuing with driver table",
                    norm_w, norm_h, mode_reg);
+        } else if (!handle->via_helper && handle->plugged_count > 0) {
+          std::string replug_err;
+          ReleaseUsbmmiddDisplays(handle->plugged_count, &replug_err,
+                                  &handle->local_plug);
+          handle->plugged_count = 0;
+          handle->local_plug = {};
+          handle->device_name.clear();
+          handle->target = {};
+          int new_plugged = 0;
+          ExtendedDisplayTargetInfo new_target{};
+          if (!ProvisionExtendedUsbmmiddMonitorRaw(
+                  wanted, &new_plugged, &handle->local_plug, &new_target,
+                  &replug_err, false)) {
+            LOG_ERROR("usbmmidd: custom mode {}x{} replug failed ({}); "
+                      "marking extended display inactive",
+                      norm_w, norm_h, replug_err);
+            handle->active = false;
+            handle->monitor = nullptr;
+            handle->bounds = {0, 0, 0, 0};
+            SetError(error, replug_err.empty() ? "usbmmidd_custom_replug_failed"
+                                               : replug_err);
+            return false;
+          }
+          handle->plugged_count = new_plugged > 0 ? new_plugged : 1;
+          handle->target = new_target;
         }
       }
     }

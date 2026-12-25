@@ -850,8 +850,9 @@ inline CrossDeckVdaInstallResult InstallCrossDeckVdaDriver(
     return result;
   }
 
-  // Step 5: Reuse a single Root\CrossDeck\VDA devnode (removing duplicate
-  // orphans) or register one fresh with double-NUL SPDRP_HARDWAREID.
+  // Step 5: Reuse a single PRESENT Root\CrossDeck\VDA devnode (removing all
+  // non-present phantom/ghost devnodes and duplicate present nodes) or register
+  // one fresh with double-NUL SPDRP_HARDWAREID.
   bool created_devnode = false;
   {
     GUID class_guid = kCrossDeckVdaClassGuid;
@@ -865,10 +866,24 @@ inline CrossDeckVdaInstallResult InstallCrossDeckVdaDriver(
                                                                &dev)) {
           continue;
         }
-        if (kept == 0) {
+        ULONG dev_status = 0u;
+        ULONG dev_problem = 0u;
+        const bool is_present =
+            apis.cm_get_devnode_status != nullptr &&
+            apis.cm_get_devnode_status(&dev_status, &dev_problem, dev.DevInst,
+                                       0) == installer_detail::kCrSuccess;
+        if (is_present && kept == 0) {
           ++kept;
         } else {
-          SetupDiCallClassInstaller(DIF_REMOVE, existing_set, &dev);
+          BOOL ignored_reboot = FALSE;
+          bool removed = false;
+          if (apis.di_uninstall_device != nullptr) {
+            removed = apis.di_uninstall_device(nullptr, existing_set, &dev, 0,
+                                               &ignored_reboot) != FALSE;
+          }
+          if (!removed) {
+            SetupDiCallClassInstaller(DIF_REMOVE, existing_set, &dev);
+          }
         }
       }
       SetupDiDestroyDeviceInfoList(existing_set);
@@ -1086,6 +1101,7 @@ inline CrossDeckVdaUninstallResult UninstallCrossDeckVdaDriver() {
           : std::filesystem::path{};
 
   bool inf_reboot = false;
+  bool infs_removed = true;
   for (const auto& oem_name : oem_infs) {
     bool removed_inf = false;
     if (apis.di_uninstall_driver != nullptr && !inf_dir.empty()) {
@@ -1098,9 +1114,17 @@ inline CrossDeckVdaUninstallResult UninstallCrossDeckVdaDriver() {
       }
     }
     if (!removed_inf) {
-      if (!SetupUninstallOEMInfW(oem_name.c_str(), SUOI_FORCEDELETE, nullptr)) {
-        LOG_WARN("CrossDeckVda: SetupUninstallOEMInfW failed for '{}', err={}",
-                 installer_detail::NarrowWide(oem_name), GetLastError());
+      if (SetupUninstallOEMInfW(oem_name.c_str(), SUOI_FORCEDELETE, nullptr)) {
+        removed_inf = true;
+      } else {
+        const DWORD inf_err = GetLastError();
+        if (inf_err == ERROR_FILE_NOT_FOUND || inf_err == ERROR_PATH_NOT_FOUND) {
+          removed_inf = true;
+        } else {
+          infs_removed = false;
+          LOG_WARN("CrossDeckVda: SetupUninstallOEMInfW failed for '{}', err={}",
+                   installer_detail::NarrowWide(oem_name), inf_err);
+        }
       }
     }
   }
@@ -1135,7 +1159,7 @@ inline CrossDeckVdaUninstallResult UninstallCrossDeckVdaDriver() {
   }
 
   result.reboot_required = devnode_reboot || inf_reboot;
-  result.ok = devnodes_removed && certs_removed;
+  result.ok = devnodes_removed && infs_removed && certs_removed;
   if (result.ok && !result.reboot_required) {
     installer_detail::DeleteRegValue64(kCrossDeckVdaInstalledValue);
     installer_detail::DeleteRegValue64(kCrossDeckVdaOemInfValue);

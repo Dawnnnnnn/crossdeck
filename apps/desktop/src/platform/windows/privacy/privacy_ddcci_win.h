@@ -192,15 +192,22 @@ class DdcPowerStateMachine {
   template <typename SetVcpFn>
   bool PowerOnAll(SetVcpFn&& set_vcp) {
     if (!active_ && powered_off_.empty()) return true;
-    bool all_ok = true;
+    std::vector<DdcPoweredOffMonitor<HandleT>> remaining;
     for (auto it = powered_off_.rbegin(); it != powered_off_.rend(); ++it) {
       if (!set_vcp(it->handle, kDdcVcpPowerMode, kDdcPowerOn)) {
-        all_ok = false;
+        remaining.push_back(*it);
       }
     }
-    powered_off_.clear();
-    active_ = false;
-    return all_ok;
+    if (remaining.empty()) {
+      powered_off_.clear();
+      active_ = false;
+      return true;
+    }
+    // Preserve unrecovered monitors in original order for subsequent retries.
+    std::reverse(remaining.begin(), remaining.end());
+    powered_off_ = std::move(remaining);
+    active_ = true;
+    return false;
   }
 
   bool active() const { return active_; }
@@ -259,10 +266,12 @@ class Dxva2Api {
 
   bool Load(std::string* error_out = nullptr) {
     if (module_ != nullptr) return true;
-    module_ = LoadLibraryW(L"dxva2.dll");
+    // Hardened replacement for legacy LoadLibraryW(L"dxva2.dll"): restrict DLL
+    // lookup strictly to System32 to prevent working-directory hijacking.
+    module_ = LoadLibraryExW(L"dxva2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (module_ == nullptr) {
       if (error_out) {
-        *error_out = "LoadLibraryW(dxva2.dll) failed (Windows error " +
+        *error_out = "LoadLibraryExW(dxva2.dll) failed (Windows error " +
                      std::to_string(GetLastError()) + ")";
       }
       return false;
@@ -518,7 +527,7 @@ class WindowsDdcDisplayOff {
   WindowsDdcDisplayOff() = default;
   WindowsDdcDisplayOff(const WindowsDdcDisplayOff&) = delete;
   WindowsDdcDisplayOff& operator=(const WindowsDdcDisplayOff&) = delete;
-  ~WindowsDdcDisplayOff() { Stop(); }
+  ~WindowsDdcDisplayOff() { Stop(/*force_final=*/true); }
 
   bool Start(std::string& reason_out) {
     using namespace privacy_ddcci_detail;
@@ -653,6 +662,22 @@ class WindowsDdcDisplayOff {
       return false;
     }
 
+    // Start and verify the out-of-process crash-recovery watchdog BEFORE
+    // powering off any physical monitor so a hard crash can never strand the
+    // displays dark.
+    if (!StartRecoveryWatchdog()) {
+      reason_out = "DDC/CI crash-recovery watchdog failed to start";
+      CROSSDECK_DDCCI_WARN(
+          "Privacy DDC/CI: aborting hardware power-off because crash-recovery "
+          "watchdog could not start; falling back to virtual display isolation");
+      release_opened();
+      api_.Unload();
+      return false;
+    }
+
+    RegisterDdcAtExitGuard();
+    GlobalDdcNeedsRestoreFlag().store(true, std::memory_order_release);
+
     std::string power_error;
     const bool powered_off = state_machine_.PowerOffAll(
         targets,
@@ -662,6 +687,8 @@ class WindowsDdcDisplayOff {
         },
         &power_error);
     if (!powered_off) {
+      GlobalDdcNeedsRestoreFlag().store(false, std::memory_order_release);
+      StopRecoveryWatchdog();
       reason_out = power_error;
       CROSSDECK_DDCCI_WARN(
           "Privacy DDC/CI: power-off failed ({}); falling back to virtual "
@@ -671,9 +698,6 @@ class WindowsDdcDisplayOff {
       api_.Unload();
       return false;
     }
-
-    RegisterDdcAtExitGuard();
-    GlobalDdcNeedsRestoreFlag().store(true, std::memory_order_release);
 
     for (auto& group : opened_groups) {
       owned_handles_.insert(owned_handles_.end(), group.handles.begin(),
@@ -688,9 +712,12 @@ class WindowsDdcDisplayOff {
       // another thread during a rapid off->on toggle (ERROR_ALREADY_EXISTS).
       SetEvent(hw_state_event_);
     }
-    StartRecoveryWatchdog();
 
     active_ = true;
+    recovery_pending_ = false;
+    recovery_started_tick_ = 0;
+    last_recovery_attempt_tick_ = 0;
+    recovery_attempts_ = 0;
     reason_out = eligibility.reason;
     CROSSDECK_DDCCI_INFO(
         "Privacy DDC/CI: hardware power-off succeeded on {} physical monitor(s) "
@@ -700,32 +727,79 @@ class WindowsDdcDisplayOff {
     return true;
   }
 
-  void Stop() {
+  void Stop(bool force_final = false) {
     using namespace privacy_ddcci_detail;
-    const bool was_active = active_ || !owned_handles_.empty() ||
-                            state_machine_.active();
-    if (was_active) {
-      bool restored_all = state_machine_.PowerOnAll(
-          [this](HANDLE handle, uint8_t vcp_code, uint32_t value) {
-            (void)vcp_code;
-            return SetVcpPowerWithRetry(api_, handle,
-                                        static_cast<DWORD>(value), 2);
-          });
-      if (!restored_all) {
-        CROSSDECK_DDCCI_WARN(
-            "Privacy DDC/CI: saved handle power-on failed; re-enumerating "
-            "active monitors to force VCP 0xD6 = 0x01");
-        restored_all = PowerOnAllActiveExternalMonitors();
+    const bool was_active = active_ || recovery_pending_ ||
+                            !owned_handles_.empty() || state_machine_.active();
+    if (!was_active) {
+      return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (recovery_pending_ && !force_final && last_recovery_attempt_tick_ != 0) {
+      const ULONGLONG backoff_ms =
+          (recovery_attempts_ <= 2u) ? 400u : 1000u;
+      if (now >= last_recovery_attempt_tick_ &&
+          (now - last_recovery_attempt_tick_) < backoff_ms) {
+        return;
       }
-      if (!restored_all) {
-        CROSSDECK_DDCCI_WARN(
-            "Privacy DDC/CI: could not verify VCP 0xD6 = 0x01 on every monitor");
-      } else {
-        CROSSDECK_DDCCI_INFO(
-            "Privacy DDC/CI: restored hardware power (VCP 0xD6 = 0x01) on {} "
-            "monitor handle(s)",
-            owned_handles_.size());
-      }
+    }
+    if (recovery_started_tick_ == 0) {
+      recovery_started_tick_ = now;
+    }
+    last_recovery_attempt_tick_ = now;
+    ++recovery_attempts_;
+
+    // Wake DP/HDMI AUX channels before issuing VCP 0xD6 = 0x01; deep-sleep
+    // monitors frequently drop I2C/AUX links until software display wake runs.
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER,
+                        static_cast<LPARAM>(-1),
+                        SMTO_ABORTIFHUNG | SMTO_NORMAL, 200u, nullptr);
+    Sleep(80u);
+
+    bool restored_all = state_machine_.PowerOnAll(
+        [this](HANDLE handle, uint8_t vcp_code, uint32_t value) {
+          (void)vcp_code;
+          return SetVcpPowerWithRetry(api_, handle, static_cast<DWORD>(value),
+                                      3);
+        });
+    if (!restored_all) {
+      CROSSDECK_DDCCI_WARN(
+          "Privacy DDC/CI: saved handle power-on failed (attempt {}); "
+          "re-enumerating active monitors to force VCP 0xD6 = 0x01",
+          recovery_attempts_);
+      restored_all = PowerOnAllActiveExternalMonitors();
+    }
+
+    constexpr ULONGLONG kMaxRecoveryRetryWindowMs = 12000u;
+    const bool retry_budget_exhausted =
+        force_final ||
+        (now >= recovery_started_tick_ &&
+         (now - recovery_started_tick_) >= kMaxRecoveryRetryWindowMs);
+
+    if (!restored_all && !retry_budget_exhausted) {
+      // Keep handles, global restore flag, and external watchdog alive so
+      // PrivacyController observes IsRecovered() == false and retries with
+      // backoff instead of abandoning monitors powered off.
+      recovery_pending_ = true;
+      active_ = true;
+      CROSSDECK_DDCCI_WARN(
+          "Privacy DDC/CI: could not verify VCP 0xD6 = 0x01 on every monitor "
+          "(attempt {}); keeping handles and watchdog alive for backoff retry",
+          recovery_attempts_);
+      return;
+    }
+
+    if (!restored_all) {
+      CROSSDECK_DDCCI_ERR(
+          "Privacy DDC/CI: monitor power-on verification remained incomplete "
+          "after {} attempt(s); releasing handles",
+          recovery_attempts_);
+    } else {
+      CROSSDECK_DDCCI_INFO(
+          "Privacy DDC/CI: restored hardware power (VCP 0xD6 = 0x01) on {} "
+          "monitor handle(s) (attempts={})",
+          owned_handles_.size(), recovery_attempts_);
     }
 
     if (!owned_handles_.empty() && api_.loaded()) {
@@ -744,13 +818,18 @@ class WindowsDdcDisplayOff {
     StopRecoveryWatchdog();
     api_.Unload();
     active_ = false;
+    recovery_pending_ = false;
+    recovery_started_tick_ = 0;
+    last_recovery_attempt_tick_ = 0;
+    recovery_attempts_ = 0;
   }
 
   bool active() const { return active_; }
+  bool recovery_pending() const { return recovery_pending_; }
   size_t monitor_count() const { return owned_handles_.size(); }
 
  private:
-  void StartRecoveryWatchdog() {
+  bool StartRecoveryWatchdog() {
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     HANDLE stop_event = CreateEventW(&security, TRUE, FALSE, nullptr);
     HANDLE parent_handle = nullptr;
@@ -760,7 +839,7 @@ class WindowsDdcDisplayOff {
                          0)) {
       if (stop_event) CloseHandle(stop_event);
       if (parent_handle) CloseHandle(parent_handle);
-      return;
+      return false;
     }
 
     std::vector<wchar_t> exe_path(32768);
@@ -769,7 +848,7 @@ class WindowsDdcDisplayOff {
     if (!length || length >= static_cast<DWORD>(exe_path.size())) {
       CloseHandle(stop_event);
       CloseHandle(parent_handle);
-      return;
+      return false;
     }
 
     HANDLE inherited[2] = {parent_handle, stop_event};
@@ -778,7 +857,7 @@ class WindowsDdcDisplayOff {
     if (attr_bytes == 0) {
       CloseHandle(stop_event);
       CloseHandle(parent_handle);
-      return;
+      return false;
     }
     std::vector<BYTE> attr_storage(attr_bytes);
     STARTUPINFOEXW startup{};
@@ -789,7 +868,7 @@ class WindowsDdcDisplayOff {
                                            &attr_bytes)) {
       CloseHandle(stop_event);
       CloseHandle(parent_handle);
-      return;
+      return false;
     }
 
     std::wstring command =
@@ -811,14 +890,27 @@ class WindowsDdcDisplayOff {
     if (!ok) {
       CROSSDECK_DDCCI_WARN(
           "Privacy DDC/CI: crash-recovery watchdog launch failed (Windows "
-          "error {}); relying on in-process cleanup",
+          "error {})",
           GetLastError());
       CloseHandle(stop_event);
-      return;
+      return false;
     }
     CloseHandle(child.hThread);
+    // Confirm the watchdog process did not fail immediately during startup.
+    if (WaitForSingleObject(child.hProcess, 50u) != WAIT_TIMEOUT) {
+      DWORD exit_code = 0;
+      GetExitCodeProcess(child.hProcess, &exit_code);
+      CROSSDECK_DDCCI_WARN(
+          "Privacy DDC/CI: crash-recovery watchdog exited prematurely "
+          "(exit_code={})",
+          exit_code);
+      CloseHandle(child.hProcess);
+      CloseHandle(stop_event);
+      return false;
+    }
     watchdog_process_ = child.hProcess;
     watchdog_stop_ = stop_event;
+    return true;
   }
 
   void StopRecoveryWatchdog() {
@@ -843,6 +935,10 @@ class WindowsDdcDisplayOff {
   HANDLE watchdog_process_ = nullptr;
   HANDLE watchdog_stop_ = nullptr;
   bool active_ = false;
+  bool recovery_pending_ = false;
+  ULONGLONG recovery_started_tick_ = 0;
+  ULONGLONG last_recovery_attempt_tick_ = 0;
+  uint32_t recovery_attempts_ = 0;
 };
 
 #endif  // _WIN32 && !CROSSDESK_PRIVACY_DDCCI_POLICY_ONLY

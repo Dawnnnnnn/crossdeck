@@ -99,6 +99,7 @@ inline constexpr uint32_t kMaxRefreshMHz = 240000u;
 inline constexpr uint32_t kDefaultWatchdogTimeoutSec = 8u;
 inline constexpr uint32_t kDefaultMaxVirtualMonitors = 10u;
 inline constexpr uint32_t kMaxAllowedVirtualMonitors = 16u;
+inline constexpr uint32_t kMaxMonitorsPerFileObject = 4u;
 
 typedef struct _VIRTUAL_DISPLAY_ADD_PARAMS {
   uint32_t Width;

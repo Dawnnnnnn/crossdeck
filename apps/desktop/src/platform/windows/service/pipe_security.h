@@ -168,6 +168,33 @@ inline bool IsTokenSystemOrElevatedAdmin(HANDLE token) {
   return IsTokenLocalSystem(token) || IsTokenElevatedAdministrator(token);
 }
 
+inline bool QueryTokenUserSidBuffer(HANDLE token, std::vector<BYTE>* out) {
+  if (out == nullptr) return false;
+  out->clear();
+  DWORD size = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+  if (size == 0) return false;
+  out->resize(size);
+  if (!GetTokenInformation(token, TokenUser, out->data(), size, &size)) {
+    out->clear();
+    return false;
+  }
+  const auto* user = reinterpret_cast<const TOKEN_USER*>(out->data());
+  return user->User.Sid != nullptr && IsValidSid(user->User.Sid) != FALSE;
+}
+
+inline bool TokensHaveEqualUserSid(HANDLE token_a, HANDLE token_b) {
+  std::vector<BYTE> buf_a;
+  std::vector<BYTE> buf_b;
+  if (!QueryTokenUserSidBuffer(token_a, &buf_a) ||
+      !QueryTokenUserSidBuffer(token_b, &buf_b)) {
+    return false;
+  }
+  const auto* user_a = reinterpret_cast<const TOKEN_USER*>(buf_a.data());
+  const auto* user_b = reinterpret_cast<const TOKEN_USER*>(buf_b.data());
+  return EqualSid(user_a->User.Sid, user_b->User.Sid) != FALSE;
+}
+
 inline bool IsSameInstallationExecutable(HANDLE client_process,
                                          bool allow_client_exe,
                                          bool allow_service_exe) {
@@ -208,12 +235,11 @@ inline bool IsSameInstallationExecutable(HANDLE client_process,
 
 }  // namespace pipe_security_detail
 
-// Verifies that the named pipe client belongs to LocalSystem or an elevated
-// Administrator token AND executes from a trusted sibling binary in this
-// installation directory. When allow_impersonation_fallback_for_user_server is
-// true (for the user-token session helper receiving status polls from SYSTEM),
-// an OpenProcess ERROR_ACCESS_DENIED falls back to reading the identification
-// thread token after ReadFile to confirm the peer is SY or elevated BA.
+// Verifies that the named pipe client's kernel-captured NPFS security context
+// (via unconditional ImpersonateNamedPipeClient + OpenThreadToken + RevertToSelf)
+// satisfies LocalSystem or elevated Administrator, eliminating PID-reuse bypass
+// windows, AND that the live peer process matches the captured token SID and
+// executes from a trusted sibling binary in this installation directory.
 inline bool VerifyPrivilegedPipeClient(
     HANDLE pipe, bool allow_client_exe = true, bool allow_service_exe = true,
     bool allow_impersonation_fallback_for_user_server = false,
@@ -221,6 +247,7 @@ inline bool VerifyPrivilegedPipeClient(
   using pipe_security_detail::IsSameInstallationExecutable;
   using pipe_security_detail::IsTokenSystemOrElevatedAdmin;
   using pipe_security_detail::ScopedHandle;
+  using pipe_security_detail::TokensHaveEqualUserSid;
 
   if (reason_out != nullptr) {
     reason_out->clear();
@@ -242,6 +269,26 @@ inline bool VerifyPrivilegedPipeClient(
     return fail("invalid_pipe_handle", ERROR_INVALID_HANDLE);
   }
 
+  // Always validate the kernel-captured pipe client token first so a stale PID
+  // reused by a privileged process can never authorize an unprivileged handle.
+  if (!ImpersonateNamedPipeClient(pipe)) {
+    return fail("client_impersonation_failed", GetLastError());
+  }
+  ScopedHandle pipe_token;
+  const BOOL opened_pipe_token = OpenThreadToken(
+      GetCurrentThread(), TOKEN_QUERY, TRUE, &pipe_token.value);
+  const DWORD pipe_token_error =
+      opened_pipe_token ? ERROR_SUCCESS : GetLastError();
+  if (!RevertToSelf()) {
+    std::terminate();
+  }
+  if (!opened_pipe_token || pipe_token.value == nullptr) {
+    return fail("client_thread_token_unavailable", pipe_token_error);
+  }
+  if (!IsTokenSystemOrElevatedAdmin(pipe_token.value)) {
+    return fail("client_not_elevated", ERROR_ACCESS_DENIED);
+  }
+
   ULONG client_pid = 0;
   if (!GetNamedPipeClientProcessId(pipe, &client_pid) || client_pid == 0) {
     return fail("client_pid_unavailable", GetLastError());
@@ -253,22 +300,7 @@ inline bool VerifyPrivilegedPipeClient(
     const DWORD open_error = GetLastError();
     if (allow_impersonation_fallback_for_user_server &&
         open_error == ERROR_ACCESS_DENIED) {
-      if (!ImpersonateNamedPipeClient(pipe)) {
-        return fail("client_impersonation_failed", GetLastError());
-      }
-      ScopedHandle thread_token;
-      const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE,
-                                          &thread_token.value);
-      const DWORD token_error = opened ? ERROR_SUCCESS : GetLastError();
-      if (!RevertToSelf()) {
-        std::terminate();
-      }
-      if (!opened || thread_token.value == nullptr) {
-        return fail("client_thread_token_unavailable", token_error);
-      }
-      if (!IsTokenSystemOrElevatedAdmin(thread_token.value)) {
-        return fail("client_not_elevated", ERROR_ACCESS_DENIED);
-      }
+      // Pipe token has already been verified as SY or elevated BA above.
       return true;
     }
     return fail("client_process_open_failed", open_error);
@@ -282,6 +314,10 @@ inline bool VerifyPrivilegedPipeClient(
 
   if (!IsTokenSystemOrElevatedAdmin(token.value)) {
     return fail("client_not_elevated", ERROR_ACCESS_DENIED);
+  }
+
+  if (!TokensHaveEqualUserSid(pipe_token.value, token.value)) {
+    return fail("client_token_sid_mismatch", ERROR_ACCESS_DENIED);
   }
 
   if (!IsSameInstallationExecutable(process.value, allow_client_exe,

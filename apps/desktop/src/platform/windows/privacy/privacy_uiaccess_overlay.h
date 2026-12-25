@@ -37,8 +37,12 @@ struct PrivacyUiAccessOverlayArgs {
   std::wstring stop_event_name;
   std::wstring ready_event_name;
   std::wstring update_event_name;
-  // Optional handle already opened by session_helper_main.cpp (--stop-event).
+  // Optional anonymous handles inherited from CrossDeckService (preferred) or
+  // already opened by session_helper_main.cpp (--stop-event).
+  HANDLE external_shared_mapping = nullptr;
   HANDLE external_stop_event = nullptr;
+  HANDLE external_ready_event = nullptr;
+  HANDLE external_update_event = nullptr;
 };
 
 namespace privacy_uiaccess_overlay_detail {
@@ -698,9 +702,15 @@ class UiAccessOverlayController {
 inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
   using namespace privacy_uiaccess_overlay_detail;
 
-  if (args.shared_name.empty() || args.ready_event_name.empty() ||
-      args.update_event_name.empty() ||
-      (args.external_stop_event == nullptr && args.stop_event_name.empty())) {
+  const bool has_shared =
+      args.external_shared_mapping != nullptr || !args.shared_name.empty();
+  const bool has_stop =
+      args.external_stop_event != nullptr || !args.stop_event_name.empty();
+  const bool has_ready =
+      args.external_ready_event != nullptr || !args.ready_event_name.empty();
+  const bool has_update =
+      args.external_update_event != nullptr || !args.update_event_name.empty();
+  if (!has_shared || !has_stop || !has_ready || !has_update) {
     CROSSDECK_UIA_OVL_ERR("Privacy UIAccess overlay missing required arguments");
     return static_cast<int>(ERROR_INVALID_PARAMETER);
   }
@@ -712,14 +722,30 @@ inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
         OpenEventW(SYNCHRONIZE, FALSE, args.stop_event_name.c_str());
     stop_event = owned_stop_event.value;
   }
-  ScopedHandle ready_event(OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE,
-                                      args.ready_event_name.c_str()));
-  ScopedHandle update_event(
-      OpenEventW(SYNCHRONIZE, FALSE, args.update_event_name.c_str()));
-  ScopedHandle mapping(OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
-                                        args.shared_name.c_str()));
-  if (stop_event == nullptr || ready_event.value == nullptr ||
-      update_event.value == nullptr || mapping.value == nullptr) {
+  ScopedHandle owned_ready_event;
+  HANDLE ready_event_h = args.external_ready_event;
+  if (ready_event_h == nullptr) {
+    owned_ready_event.value =
+        OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE,
+                   args.ready_event_name.c_str());
+    ready_event_h = owned_ready_event.value;
+  }
+  ScopedHandle owned_update_event;
+  HANDLE update_event_h = args.external_update_event;
+  if (update_event_h == nullptr) {
+    owned_update_event.value =
+        OpenEventW(SYNCHRONIZE, FALSE, args.update_event_name.c_str());
+    update_event_h = owned_update_event.value;
+  }
+  ScopedHandle owned_mapping;
+  HANDLE mapping_h = args.external_shared_mapping;
+  if (mapping_h == nullptr) {
+    owned_mapping.value = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
+                                           args.shared_name.c_str());
+    mapping_h = owned_mapping.value;
+  }
+  if (stop_event == nullptr || ready_event_h == nullptr ||
+      update_event_h == nullptr || mapping_h == nullptr) {
     const DWORD err = GetLastError();
     CROSSDECK_UIA_OVL_ERR(
         "Privacy UIAccess overlay failed to open IPC objects, error={}", err);
@@ -727,11 +753,11 @@ inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
   }
 
   auto* shared = static_cast<PrivacyUiAccessShared*>(
-      MapViewOfFile(mapping.value, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+      MapViewOfFile(mapping_h, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
                     sizeof(PrivacyUiAccessShared)));
   if (shared == nullptr) {
     const DWORD err = GetLastError();
-    SetEvent(ready_event.value);
+    SetEvent(ready_event_h);
     return static_cast<int>(err ? err : ERROR_INVALID_HANDLE);
   }
   struct ViewGuard {
@@ -754,7 +780,7 @@ inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
     wcsncpy_s(shared->operation, L"Validate UIAccess overlay shared header",
               _TRUNCATE);
     InterlockedExchange(&shared->error, ERROR_INVALID_DATA);
-    SetEvent(ready_event.value);
+    SetEvent(ready_event_h);
     return static_cast<int>(ERROR_INVALID_DATA);
   }
 
@@ -768,7 +794,7 @@ inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
     InterlockedExchange(
         &shared->error,
         static_cast<LONG>(token_err ? token_err : ERROR_ACCESS_DENIED));
-    SetEvent(ready_event.value);
+    SetEvent(ready_event_h);
     CROSSDECK_UIA_OVL_ERR(
         "Privacy UIAccess overlay refused to start without TokenUIAccess=1 "
         "(ui_access={}, error={})",
@@ -793,7 +819,7 @@ inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
         InterlockedExchange(&shared->error, ERROR_SUCCESS);
         InterlockedExchange(&shared->active, 1);
       }
-      SetEvent(ready_event.value);
+      SetEvent(ready_event_h);
 
       if (initialized) {
         CROSSDECK_UIA_OVL_INFO(
@@ -806,7 +832,7 @@ inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
 
       ULONGLONG last_reconcile = GetTickCount64();
       ULONGLONG last_sweep = last_reconcile;
-      HANDLE watched[] = {stop_event, update_event.value};
+      HANDLE watched[] = {stop_event, update_event_h};
       while (initialized) {
         const DWORD wait = MsgWaitForMultipleObjectsEx(
             2, watched, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -842,7 +868,7 @@ inline int RunPrivacyUiAccessOverlay(const PrivacyUiAccessOverlayArgs& args) {
     } catch (...) {
       controller.Fail(L"UIAccess privacy overlay exception",
                       ERROR_UNHANDLED_EXCEPTION);
-      SetEvent(ready_event.value);
+      SetEvent(ready_event_h);
     }
 
     exit_code = static_cast<DWORD>(InterlockedCompareExchange(&shared->error, 0, 0));

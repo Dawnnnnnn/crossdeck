@@ -849,6 +849,7 @@ class VigemGamepadDriver {
   }
 
   VigemOpenStatus Probe() {
+    JoinRetiredThreads();
     if (!backend_) {
       return VigemOpenStatus::kDriverMissing;
     }
@@ -859,6 +860,7 @@ class VigemGamepadDriver {
   }
 
   VigemOpenStatus Connect() {
+    JoinRetiredThreads();
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (!backend_) {
       return VigemOpenStatus::kDriverMissing;
@@ -890,6 +892,7 @@ class VigemGamepadDriver {
 
   void Disconnect() {
     UnplugAll();
+    JoinRetiredThreads();
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (backend_) {
       backend_->CancelAllNotifications();
@@ -908,94 +911,115 @@ class VigemGamepadDriver {
       return false;
     }
 
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!backend_) {
-      return false;
-    }
-    if (!connected_ || !backend_->IsOpen()) {
-      if (ConnectLocked() != VigemOpenStatus::kOk) {
+    JoinRetiredThreads();
+    bool saw_disconnected = false;
+    {
+      std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      if (!backend_) {
         return false;
       }
-    }
-
-    auto& state = slots_[slot];
-    if (state.plugged) {
-      return true;
-    }
-
-    uint32_t assigned_serial = 0;
-    const uint32_t preferred_serial = static_cast<uint32_t>(slot) + 1u;
-
-    auto try_plug_serial = [this](uint32_t candidate) -> bool {
-      if (candidate == 0 || IsSerialInUseLocked(candidate)) {
-        return false;
-      }
-      const VigemPluginTarget req =
-          MakePluginTarget(candidate, VigemTargetType::kXbox360Wired, 0u, 0u);
-      uint32_t returned = 0;
-      const VigemIoResult rc = backend_->SyncIoctl(
-          kIoctlVigemPluginTarget, &req, req.size, nullptr, 0, &returned,
-          options_.control_timeout_ms);
-      if (rc != VigemIoResult::kOk) {
-        return false;
+      if (!connected_ || !backend_->IsOpen()) {
+        if (ConnectLocked() != VigemOpenStatus::kOk) {
+          return false;
+        }
       }
 
-      const VigemWaitDeviceReady wait_req = MakeWaitDeviceReady(candidate);
-      uint32_t wait_returned = 0;
-      const VigemIoResult wait_rc = backend_->SyncIoctl(
-          kIoctlVigemWaitDeviceReady, &wait_req, wait_req.size, nullptr, 0,
-          &wait_returned, options_.control_timeout_ms);
-      // Pre-v1.17 drivers do not implement WAIT_DEVICE_READY and return
-      // ERROR_INVALID_PARAMETER, which indicates the PDO is already active.
-      if (wait_rc == VigemIoResult::kOk ||
-          wait_rc == VigemIoResult::kInvalidParameter) {
+      auto& state = slots_[slot];
+      if (state.plugged) {
         return true;
       }
 
-      const VigemUnplugTarget cleanup = MakeUnplugTarget(candidate);
-      uint32_t cleanup_returned = 0;
-      backend_->SyncIoctl(kIoctlVigemUnplugTarget, &cleanup, cleanup.size,
-                          nullptr, 0, &cleanup_returned,
-                          options_.control_timeout_ms);
-      return false;
-    };
+      uint32_t assigned_serial = 0;
+      const uint32_t preferred_serial = static_cast<uint32_t>(slot) + 1u;
 
-    if (try_plug_serial(preferred_serial)) {
-      assigned_serial = preferred_serial;
-    } else {
-      for (uint32_t candidate = 1u; candidate <= kMaxSerialProbe; ++candidate) {
-        if (candidate == preferred_serial) {
-          continue;
+      auto try_plug_serial = [this, &saw_disconnected](uint32_t candidate) -> bool {
+        if (candidate == 0 || IsSerialInUseLocked(candidate)) {
+          return false;
         }
-        if (try_plug_serial(candidate)) {
-          assigned_serial = candidate;
-          break;
+        const VigemPluginTarget req =
+            MakePluginTarget(candidate, VigemTargetType::kXbox360Wired, 0u, 0u);
+        uint32_t returned = 0;
+        const VigemIoResult rc = backend_->SyncIoctl(
+            kIoctlVigemPluginTarget, &req, req.size, nullptr, 0, &returned,
+            options_.control_timeout_ms);
+        if (rc == VigemIoResult::kDisconnected) {
+          saw_disconnected = true;
+          return false;
+        }
+        if (rc != VigemIoResult::kOk) {
+          return false;
+        }
+
+        const VigemWaitDeviceReady wait_req = MakeWaitDeviceReady(candidate);
+        uint32_t wait_returned = 0;
+        const VigemIoResult wait_rc = backend_->SyncIoctl(
+            kIoctlVigemWaitDeviceReady, &wait_req, wait_req.size, nullptr, 0,
+            &wait_returned, options_.control_timeout_ms);
+        if (wait_rc == VigemIoResult::kDisconnected) {
+          saw_disconnected = true;
+          return false;
+        }
+        // Pre-v1.17 drivers do not implement WAIT_DEVICE_READY and return
+        // ERROR_INVALID_PARAMETER, which indicates the PDO is already active.
+        if (wait_rc == VigemIoResult::kOk ||
+            wait_rc == VigemIoResult::kInvalidParameter) {
+          return true;
+        }
+
+        const VigemUnplugTarget cleanup = MakeUnplugTarget(candidate);
+        uint32_t cleanup_returned = 0;
+        backend_->SyncIoctl(kIoctlVigemUnplugTarget, &cleanup, cleanup.size,
+                            nullptr, 0, &cleanup_returned,
+                            options_.control_timeout_ms);
+        return false;
+      };
+
+      if (try_plug_serial(preferred_serial)) {
+        assigned_serial = preferred_serial;
+      } else if (!saw_disconnected) {
+        for (uint32_t candidate = 1u; candidate <= kMaxSerialProbe; ++candidate) {
+          if (candidate == preferred_serial) {
+            continue;
+          }
+          if (try_plug_serial(candidate)) {
+            assigned_serial = candidate;
+            break;
+          }
+          if (saw_disconnected) {
+            break;
+          }
+        }
+      }
+
+      if (assigned_serial != 0) {
+        // Push a clean neutral state immediately after plug-in.
+        const XusbSubmitReport neutral =
+            MakeSubmitReport(assigned_serial, MakeNeutralXusbReport());
+        uint32_t neutral_returned = 0;
+        const VigemIoResult neutral_rc = backend_->SyncIoctl(
+            kIoctlXusbSubmitReport, &neutral, neutral.size, nullptr, 0,
+            &neutral_returned, options_.report_timeout_ms);
+        if (neutral_rc == VigemIoResult::kDisconnected) {
+          saw_disconnected = true;
+        } else {
+          state.plugged = true;
+          state.serial_no = assigned_serial;
+          state.stop_notification.store(false, std::memory_order_release);
+          backend_->ResetSlotCancel(slot);
+          if (options_.start_notification_threads) {
+            state.notification_thread = std::thread(
+                &VigemGamepadDriver::NotificationLoop, this, slot,
+                assigned_serial);
+          }
+          return true;
         }
       }
     }
 
-    if (assigned_serial == 0) {
-      return false;
+    if (saw_disconnected) {
+      ResetDisconnectedBus();
     }
-
-    state.plugged = true;
-    state.serial_no = assigned_serial;
-    state.stop_notification.store(false, std::memory_order_release);
-
-    // Push a clean neutral state immediately after plug-in.
-    const XusbSubmitReport neutral =
-        MakeSubmitReport(assigned_serial, MakeNeutralXusbReport());
-    uint32_t neutral_returned = 0;
-    backend_->SyncIoctl(kIoctlXusbSubmitReport, &neutral, neutral.size, nullptr,
-                        0, &neutral_returned, options_.report_timeout_ms);
-
-    backend_->ResetSlotCancel(slot);
-    if (options_.start_notification_threads) {
-      state.notification_thread = std::thread(
-          &VigemGamepadDriver::NotificationLoop, this, slot, assigned_serial);
-    }
-
-    return true;
+    return false;
   }
 
   bool Unplug(uint8_t slot) {
@@ -1032,17 +1056,26 @@ class VigemGamepadDriver {
       thread_to_join.join();
     }
 
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!backend_ || !backend_->IsOpen()) {
+    bool saw_disconnected = false;
+    VigemIoResult rc = VigemIoResult::kOk;
+    {
+      std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      if (!backend_ || !backend_->IsOpen()) {
+        return true;
+      }
+
+      const VigemUnplugTarget unplug = MakeUnplugTarget(serial_to_unplug);
+      uint32_t returned = 0;
+      rc = backend_->SyncIoctl(
+          kIoctlVigemUnplugTarget, &unplug, unplug.size, nullptr, 0, &returned,
+          options_.control_timeout_ms);
+      saw_disconnected = (rc == VigemIoResult::kDisconnected);
+    }
+    if (saw_disconnected) {
+      ResetDisconnectedBus();
       return true;
     }
-
-    const VigemUnplugTarget unplug = MakeUnplugTarget(serial_to_unplug);
-    uint32_t returned = 0;
-    const VigemIoResult rc = backend_->SyncIoctl(
-        kIoctlVigemUnplugTarget, &unplug, unplug.size, nullptr, 0, &returned,
-        options_.control_timeout_ms);
-    return rc == VigemIoResult::kOk || rc == VigemIoResult::kDisconnected;
+    return rc == VigemIoResult::kOk;
   }
 
   void UnplugAll() {
@@ -1056,21 +1089,32 @@ class VigemGamepadDriver {
       return false;
     }
 
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!connected_ || !backend_ || !backend_->IsOpen()) {
-      return false;
-    }
-    const auto& state = slots_[slot];
-    if (!state.plugged || state.serial_no == 0) {
-      return false;
+    bool saw_disconnected = false;
+    {
+      std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      if (!connected_ || !backend_ || !backend_->IsOpen()) {
+        return false;
+      }
+      const auto& state = slots_[slot];
+      if (!state.plugged || state.serial_no == 0) {
+        return false;
+      }
+
+      const XusbSubmitReport req = MakeSubmitReport(state.serial_no, report);
+      uint32_t returned = 0;
+      const VigemIoResult rc = backend_->SyncIoctl(
+          kIoctlXusbSubmitReport, &req, req.size, nullptr, 0, &returned,
+          options_.report_timeout_ms);
+      if (rc == VigemIoResult::kOk) {
+        return true;
+      }
+      saw_disconnected = (rc == VigemIoResult::kDisconnected);
     }
 
-    const XusbSubmitReport req = MakeSubmitReport(state.serial_no, report);
-    uint32_t returned = 0;
-    const VigemIoResult rc = backend_->SyncIoctl(
-        kIoctlXusbSubmitReport, &req, req.size, nullptr, 0, &returned,
-        options_.report_timeout_ms);
-    return rc == VigemIoResult::kOk;
+    if (saw_disconnected) {
+      ResetDisconnectedBus();
+    }
+    return false;
   }
 
   bool IsSlotPlugged(uint8_t slot) const {
@@ -1182,8 +1226,12 @@ class VigemGamepadDriver {
         continue;
       }
 
+      if (rc == VigemIoResult::kDisconnected) {
+        HandleDisconnectedFromNotificationThread();
+        break;
+      }
+
       if (rc == VigemIoResult::kCancelled ||
-          rc == VigemIoResult::kDisconnected ||
           rc == VigemIoResult::kInvalidParameter) {
         break;
       }
@@ -1196,11 +1244,98 @@ class VigemGamepadDriver {
     }
   }
 
+  void JoinRetiredThreads() {
+    std::vector<std::thread> to_join;
+    {
+      std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      const auto self_id = std::this_thread::get_id();
+      auto it = retired_threads_.begin();
+      while (it != retired_threads_.end()) {
+        if (!it->joinable()) {
+          it = retired_threads_.erase(it);
+        } else if (it->get_id() != self_id) {
+          to_join.push_back(std::move(*it));
+          it = retired_threads_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto& t : to_join) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  }
+
+  // Called by external threads (SubmitReport/PlugIn/Unplug) when the ViGEmBus
+  // device handle becomes disconnected (e.g. driver reset/sleep). Stops and
+  // joins notification threads outside lifecycle_mutex_ before closing the dead
+  // handle so Probe() and subsequent PlugIn() reconnect cleanly.
+  void ResetDisconnectedBus() {
+    std::vector<std::thread> threads_to_join;
+    {
+      std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+      connected_ = false;
+      for (auto& state : slots_) {
+        state.plugged = false;
+        state.serial_no = 0;
+        state.stop_notification.store(true, std::memory_order_release);
+        if (state.notification_thread.joinable()) {
+          threads_to_join.push_back(std::move(state.notification_thread));
+        }
+      }
+      for (auto& retired : retired_threads_) {
+        if (retired.joinable()) {
+          threads_to_join.push_back(std::move(retired));
+        }
+      }
+      retired_threads_.clear();
+      if (backend_) {
+        backend_->CancelAllNotifications();
+      }
+    }
+
+    const auto self_id = std::this_thread::get_id();
+    for (auto& t : threads_to_join) {
+      if (t.joinable() && t.get_id() != self_id) {
+        t.join();
+      }
+    }
+
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (!connected_ && backend_) {
+      backend_->CancelAllNotifications();
+      backend_->Close();
+    }
+  }
+
+  // Called inside NotificationLoop when WaitNotification observes
+  // kDisconnected. Clears connected_ and closes the dead handle immediately
+  // without self-joining; external calls or Disconnect() join retired_threads_.
+  void HandleDisconnectedFromNotificationThread() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    connected_ = false;
+    for (auto& state : slots_) {
+      state.plugged = false;
+      state.serial_no = 0;
+      state.stop_notification.store(true, std::memory_order_release);
+      if (state.notification_thread.joinable()) {
+        retired_threads_.push_back(std::move(state.notification_thread));
+      }
+    }
+    if (backend_) {
+      backend_->CancelAllNotifications();
+      backend_->Close();
+    }
+  }
+
   std::unique_ptr<VigemIoBackend> backend_;
   Options options_{};
   mutable std::mutex lifecycle_mutex_;
   bool connected_ = false;
   std::array<SlotState, kMaxGamepadSlots> slots_{};
+  std::vector<std::thread> retired_threads_;
   std::mutex callback_mutex_;
   RumbleCallback rumble_callback_;
 };
