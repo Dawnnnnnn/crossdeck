@@ -1237,6 +1237,12 @@ int main() {
                        "SECURITY_SQOS_PRESENT");
   ok &= ExpectContains("named_pipe_deadline.h", pipe_deadline,
                        "SECURITY_IDENTIFICATION");
+  ok &= ExpectContains("named_pipe_deadline.h", pipe_deadline,
+                       "IsProcessOwnedByLocalSystemForPipeAuth");
+  ok &= ExpectContains("named_pipe_deadline.h", pipe_deadline,
+                       "OWNER_SECURITY_INFORMATION");
+  ok &= ExpectContains("named_pipe_deadline.h", pipe_deadline,
+                       "READ_CONTROL");
 
   ok &= ExpectContains("local_host_application.cpp", local_host_app,
                        "IsJsonNestingWithinLimit");

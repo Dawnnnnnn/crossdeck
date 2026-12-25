@@ -227,14 +227,82 @@ bool IsAllowedLockScreenPid(pid_t pid) {
       std::string_view(path, static_cast<size_t>(len)));
 }
 
-// Verify both macOS Secure Event Input and that the foreground keyboard focus
-// belongs strictly to loginwindow or ScreenSaverEngine (fail-closed).
+bool IsSystemLibraryPid(pid_t pid) {
+  if (pid <= 0) return false;
+  char path[PROC_PIDPATHINFO_MAXSIZE]{};
+  const int len = proc_pidpath(pid, path, sizeof(path));
+  if (len <= 0) return false;
+  return IsSystemLibraryExecutablePath(
+      std::string_view(path, static_cast<size_t>(len)));
+}
+
+bool HasTopmostLockScreenWindow() {
+  ScopedCF<CFArrayRef> windows(
+      CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+  if (!windows) return false;
+
+  const CFIndex count = CFArrayGetCount(windows.get());
+  const int32_t min_lock_layer = static_cast<int32_t>(kCGScreenSaverWindowLevel);
+  for (CFIndex i = 0; i < count; ++i) {
+    const void* item = CFArrayGetValueAtIndex(windows.get(), i);
+    if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) continue;
+    const auto dict = static_cast<CFDictionaryRef>(item);
+
+    const void* layer_ref = CFDictionaryGetValue(dict, kCGWindowLayer);
+    int32_t layer = 0;
+    if (!layer_ref || CFGetTypeID(layer_ref) != CFNumberGetTypeID() ||
+        !CFNumberGetValue(static_cast<CFNumberRef>(layer_ref), kCFNumberSInt32Type, &layer) ||
+        layer < min_lock_layer) {
+      continue;
+    }
+
+    const void* alpha_ref = CFDictionaryGetValue(dict, kCGWindowAlpha);
+    double alpha = 1.0;
+    if (alpha_ref && CFGetTypeID(alpha_ref) == CFNumberGetTypeID()) {
+      (void)CFNumberGetValue(static_cast<CFNumberRef>(alpha_ref), kCFNumberFloat64Type, &alpha);
+    }
+    if (alpha <= 0.0) continue;
+
+    const void* bounds_ref = CFDictionaryGetValue(dict, kCGWindowBounds);
+    CGRect bounds = CGRectZero;
+    if (!bounds_ref || CFGetTypeID(bounds_ref) != CFDictionaryGetTypeID() ||
+        !CGRectMakeWithDictionaryRepresentation(static_cast<CFDictionaryRef>(bounds_ref),
+                                                &bounds) ||
+        bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+      continue;
+    }
+
+    const void* pid_ref = CFDictionaryGetValue(dict, kCGWindowOwnerPID);
+    int64_t owner_pid_val = 0;
+    if (!pid_ref || CFGetTypeID(pid_ref) != CFNumberGetTypeID() ||
+        !CFNumberGetValue(static_cast<CFNumberRef>(pid_ref), kCFNumberSInt64Type,
+                          &owner_pid_val) ||
+        owner_pid_val <= 0 || owner_pid_val > std::numeric_limits<pid_t>::max()) {
+      continue;
+    }
+    const pid_t owner_pid = static_cast<pid_t>(owner_pid_val);
+    if (IsAllowedLockScreenPid(owner_pid)) {
+      return true;
+    }
+    // Allow SIP-protected system compositor/shield overlays (e.g. WindowServer)
+    // above the lock screen, but fail closed if any non-system app window sits
+    // at lock-screen level ahead of loginwindow/ScreenSaverEngine.
+    if (!IsSystemLibraryPid(owner_pid)) {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Verify both macOS Secure Event Input and that keyboard focus / topmost
+// lock-screen window ownership belongs strictly to loginwindow or
+// ScreenSaverEngine (fail-closed).
 bool IsLockScreenSecureInputFocused() {
   if (!IsSecureEventInputEnabled()) return false;
 
-  bool verified_any_pid = false;
-
-  // 1. Check Accessibility focused application if available.
+  // 1. Primary check: Accessibility focused application when available.
+  // Never veto on NSWorkspace.frontmostApplication, which frequently stays on
+  // the last desktop app (e.g. Finder/Chrome) while the console is locked.
   ScopedCF<AXUIElementRef> system_wide(AXUIElementCreateSystemWide());
   if (system_wide) {
     AXUIElementSetMessagingTimeout(system_wide.get(), 0.05f);
@@ -248,26 +316,16 @@ bool IsLockScreenSecureInputFocused() {
         if (AXUIElementGetPid(static_cast<AXUIElementRef>(focused_raw), &ax_pid) ==
                 kAXErrorSuccess &&
             ax_pid > 0) {
-          if (!IsAllowedLockScreenPid(ax_pid)) return false;
-          verified_any_pid = true;
+          if (IsAllowedLockScreenPid(ax_pid)) return true;
         }
       }
     }
   }
 
-  // 2. Check NSWorkspace frontmost application as well.
-  @autoreleasepool {
-    NSRunningApplication* front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    if (front != nil) {
-      const pid_t ws_pid = front.processIdentifier;
-      if (ws_pid > 0) {
-        if (!IsAllowedLockScreenPid(ws_pid)) return false;
-        verified_any_pid = true;
-      }
-    }
-  }
-
-  return verified_any_pid;
+  // 2. Fallback when AX focus is unavailable or still reflects the pre-lock
+  // user-session app: confirm a topmost visible lock-screen window owned by
+  // loginwindow/ScreenSaverEngine with no non-system overlay ahead of it.
+  return HasTopmostLockScreenWindow();
 }
 
 bool IsLockScreenReadyForKeystrokes(const LockedConsole& console) {

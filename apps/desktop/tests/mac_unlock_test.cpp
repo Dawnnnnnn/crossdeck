@@ -734,6 +734,12 @@ bool TestMacUnlockHelpersAndBackoffStateMachine() {
                      !IsAllowedLockScreenExecutablePath("/System/Library/../tmp/loginwindow") &&
                      !IsAllowedLockScreenExecutablePath("/System/Library/CoreServices/Finder"),
                  "non-SIP, traversal, or non-lockscreen executable paths must be rejected");
+    ok &= Expect(IsSystemLibraryExecutablePath(
+                     "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer"),
+                 "SIP WindowServer path must classify as system library executable");
+    ok &= Expect(!IsSystemLibraryExecutablePath("/Applications/Chrome.app/Contents/MacOS/Chrome") &&
+                     !IsSystemLibraryExecutablePath("/System/Library/../tmp/evil"),
+                 "user app or traversal path must not classify as system library executable");
   }
   return ok;
 }

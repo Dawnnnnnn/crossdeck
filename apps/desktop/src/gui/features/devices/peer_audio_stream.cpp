@@ -1,5 +1,12 @@
 #include "peer_audio_stream.h"
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#if defined(__BLOCKS__)
+#include <Block.h>
+#endif
+#endif
+
 #include <SDL3/SDL_audio.h>
 
 #include <algorithm>
@@ -44,6 +51,54 @@ PeerAudioStream::~PeerAudioStream() {
 }
 
 #ifdef __APPLE__
+void MacAudioUnitOutput::RegisterDefaultDeviceListener() {
+#if defined(__BLOCKS__)
+  if (listener_registered_) return;
+  if (!device_changed_) {
+    device_changed_ = std::make_shared<std::atomic<bool>>(false);
+  }
+  const AudioObjectPropertyAddress addr{
+      kAudioHardwarePropertyDefaultOutputDevice,
+      kAudioObjectPropertyScopeGlobal, kMainElement};
+  auto changed_flag = device_changed_;
+  AudioObjectPropertyListenerBlock block = Block_copy(
+      ^(UInt32 /*inNumberAddresses*/,
+        const AudioObjectPropertyAddress* /*inAddresses*/) {
+        if (changed_flag) {
+          changed_flag->store(true, std::memory_order_release);
+        }
+      });
+  if (!block) return;
+  dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+  if (AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr,
+                                          queue, block) == noErr) {
+    device_listener_block_ = reinterpret_cast<void*>(block);
+    listener_registered_ = true;
+  } else {
+    Block_release(block);
+  }
+#endif
+}
+
+void MacAudioUnitOutput::UnregisterDefaultDeviceListener() {
+#if defined(__BLOCKS__)
+  if (!listener_registered_) return;
+  const AudioObjectPropertyAddress addr{
+      kAudioHardwarePropertyDefaultOutputDevice,
+      kAudioObjectPropertyScopeGlobal, kMainElement};
+  if (device_listener_block_) {
+    auto block = reinterpret_cast<AudioObjectPropertyListenerBlock>(
+        device_listener_block_);
+    device_listener_block_ = nullptr;
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addr,
+                                           queue, block);
+    Block_release(block);
+  }
+  listener_registered_ = false;
+#endif
+}
+
 bool PeerAudioStream::OpenNative() {
   CloseNative();
   prebuffer_.Reset();

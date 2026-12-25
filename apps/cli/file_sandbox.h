@@ -51,8 +51,8 @@ public:
         }
       }
     } else if (options.use_env) {
-      if (const char *env_cfg = std::getenv("CROSSDESK_MCP_CONFIG_DIR");
-          env_cfg && *env_cfg) {
+      std::string env_cfg;
+      if (HasEnvVar("CROSSDESK_MCP_CONFIG_DIR", &env_cfg) && !env_cfg.empty()) {
         std::filesystem::path cfg;
         if (TryCanonicalPath(env_cfg, false, &cfg)) {
           blocked_config_dirs_.push_back(cfg);
@@ -76,9 +76,9 @@ public:
     }
 
     if (!has_configured_roots && options.use_env) {
-      const char *env_roots = std::getenv("CROSSDECK_MCP_FILE_ROOTS");
-      if (!env_roots) env_roots = std::getenv("CROSSDESK_MCP_FILE_ROOTS");
-      if (env_roots) {
+      std::string env_roots;
+      if (HasEnvVar("CROSSDECK_MCP_FILE_ROOTS", &env_roots) ||
+          HasEnvVar("CROSSDESK_MCP_FILE_ROOTS", &env_roots)) {
         has_configured_roots = true;
 #ifdef _WIN32
         constexpr char kDelim = ';';
@@ -313,15 +313,39 @@ private:
     return PathToUtf8(part);
   }
 
+  static bool HasEnvVar(const char *name, std::string *out) {
+    if (!name || !*name) return false;
+#ifdef _WIN32
+    char *buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) {
+      return false;
+    }
+    if (out) *out = buf;
+    std::free(buf);
+    return true;
+#else
+    const char *value = std::getenv(name);
+    if (!value) return false;
+    if (out) *out = value;
+    return true;
+#endif
+  }
+
   static std::string DetectHomeDir() {
 #ifdef _WIN32
-    if (const wchar_t *profile = _wgetenv(L"USERPROFILE"); profile && *profile) {
-      return PathToUtf8(std::filesystem::path(profile));
+    wchar_t *profile = nullptr;
+    std::size_t len = 0;
+    if (_wdupenv_s(&profile, &len, L"USERPROFILE") == 0 && profile) {
+      std::string out =
+          *profile ? PathToUtf8(std::filesystem::path(profile)) : std::string{};
+      std::free(profile);
+      return out;
     }
     return {};
 #else
-    const char *home = std::getenv("HOME");
-    return home ? std::string(home) : std::string{};
+    std::string home;
+    return HasEnvVar("HOME", &home) ? home : std::string{};
 #endif
   }
 

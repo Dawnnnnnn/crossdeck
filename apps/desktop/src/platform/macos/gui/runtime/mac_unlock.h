@@ -179,15 +179,22 @@ inline bool DecodeUtf8ToUtf16Units(std::string_view utf8,
   return !units.empty();
 }
 
-// Validates that a foreground process executable path belongs to macOS's
-// SIP-protected lock screen / screensaver binaries.
-inline bool IsAllowedLockScreenExecutablePath(std::string_view path) {
+// Returns true for SIP-protected macOS system executables under /System/Library/
+// (such as WindowServer or system shield overlays) that may sit above the lock
+// screen window without representing a user application.
+inline bool IsSystemLibraryExecutablePath(std::string_view path) {
   constexpr std::string_view kSystemPrefix = "/System/Library/";
   if (path.size() <= kSystemPrefix.size() ||
       path.compare(0, kSystemPrefix.size(), kSystemPrefix) != 0) {
     return false;
   }
-  if (path.find("..") != std::string_view::npos) return false;
+  return path.find("..") == std::string_view::npos;
+}
+
+// Validates that a foreground process executable path belongs to macOS's
+// SIP-protected lock screen / screensaver binaries.
+inline bool IsAllowedLockScreenExecutablePath(std::string_view path) {
+  if (!IsSystemLibraryExecutablePath(path)) return false;
   const size_t slash = path.rfind('/');
   if (slash == std::string_view::npos || slash + 1 >= path.size()) return false;
   const std::string_view base = path.substr(slash + 1);

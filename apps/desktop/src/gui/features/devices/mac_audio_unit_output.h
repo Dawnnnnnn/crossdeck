@@ -19,10 +19,6 @@
 #ifdef __APPLE__
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
-#include <dispatch/dispatch.h>
-#if defined(__BLOCKS__)
-#include <Block.h>
-#endif
 #endif
 
 namespace crossdesk {
@@ -597,53 +593,11 @@ class MacAudioUnitOutput {
     device_latency_us_.store(total_us, std::memory_order_relaxed);
   }
 
-  void RegisterDefaultDeviceListener() {
-#if defined(__BLOCKS__)
-    if (listener_registered_) return;
-    if (!device_changed_) {
-      device_changed_ = std::make_shared<std::atomic<bool>>(false);
-    }
-    const AudioObjectPropertyAddress addr{
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal, kMainElement};
-    auto changed_flag = device_changed_;
-    AudioObjectPropertyListenerBlock block = Block_copy(
-        ^(UInt32 /*inNumberAddresses*/,
-          const AudioObjectPropertyAddress* /*inAddresses*/) {
-          if (changed_flag) {
-            changed_flag->store(true, std::memory_order_release);
-          }
-        });
-    if (!block) return;
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    if (AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr,
-                                            queue, block) == noErr) {
-      device_listener_block_ = block;
-      listener_queue_ = queue;
-      listener_registered_ = true;
-    } else {
-      Block_release(block);
-    }
-#endif
-  }
-
-  void UnregisterDefaultDeviceListener() {
-#if defined(__BLOCKS__)
-    if (!listener_registered_) return;
-    const AudioObjectPropertyAddress addr{
-        kAudioHardwarePropertyDefaultOutputDevice,
-        kAudioObjectPropertyScopeGlobal, kMainElement};
-    if (device_listener_block_) {
-      AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addr,
-                                             listener_queue_,
-                                             device_listener_block_);
-      Block_release(device_listener_block_);
-      device_listener_block_ = nullptr;
-    }
-    listener_queue_ = nullptr;
-    listener_registered_ = false;
-#endif
-  }
+  // Defined out-of-line in pure C++ (peer_audio_stream.cpp) so Objective-C++
+  // ARC translation units including this header never compile C block calls
+  // or diverge in class/method ODR.
+  void RegisterDefaultDeviceListener();
+  void UnregisterDefaultDeviceListener();
 
   static OSStatus RenderCallback(void* inRefCon,
                                  AudioUnitRenderActionFlags* ioActionFlags,
@@ -697,10 +651,8 @@ class MacAudioUnitOutput {
   bool initialized_ = false;
   bool started_ = false;
   bool listener_registered_ = false;
-#if defined(__BLOCKS__)
-  AudioObjectPropertyListenerBlock device_listener_block_ = nullptr;
-  dispatch_queue_t listener_queue_ = nullptr;
-#endif
+  // Opaque retained block pointer (identical POD layout across pure C++ and ObjC++ ARC TUs).
+  void* device_listener_block_ = nullptr;
   std::shared_ptr<std::atomic<bool>> device_changed_ =
       std::make_shared<std::atomic<bool>>(false);
   std::atomic<int> output_channels_{SpscAudioRingBuffer::kChannels};

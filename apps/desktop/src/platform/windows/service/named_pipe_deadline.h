@@ -8,6 +8,7 @@
 #define _NAMED_PIPE_DEADLINE_H_
 
 #include <Windows.h>
+#include <aclapi.h>
 #include <winsvc.h>
 
 #include <algorithm>
@@ -103,6 +104,21 @@ inline bool IsCurrentProcessLocalSystemForPipeAuth() {
   return IsTokenLocalSystemForPipeAuth(token.value);
 }
 
+inline bool IsProcessOwnedByLocalSystemForPipeAuth(HANDLE process) {
+  if (process == nullptr || process == INVALID_HANDLE_VALUE) return false;
+  PSID owner_sid = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD rc = GetSecurityInfo(process, SE_KERNEL_OBJECT,
+                                   OWNER_SECURITY_INFORMATION, &owner_sid,
+                                   nullptr, nullptr, nullptr, &sd);
+  if (rc != ERROR_SUCCESS) return false;
+  const bool is_system =
+      owner_sid != nullptr &&
+      IsWellKnownSid(owner_sid, WinLocalSystemSid) != FALSE;
+  if (sd != nullptr) LocalFree(sd);
+  return is_system;
+}
+
 inline bool VerifyPidMatchesRunningService(const wchar_t* service_name,
                                            ULONG pid) {
   if (service_name == nullptr || pid == 0) return false;
@@ -159,8 +175,15 @@ inline bool VerifyNamedPipeServerIdentity(HANDLE pipe,
       _wcsnicmp(pipe_name.c_str(), kSessionHelperPrefix.data(),
                 kSessionHelperPrefix.size()) == 0;
 
-  Handle server_proc(
-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, server_pid));
+  bool has_read_control = false;
+  Handle server_proc(OpenProcess(
+      PROCESS_QUERY_LIMITED_INFORMATION | READ_CONTROL, FALSE, server_pid));
+  if (server_proc.value != nullptr) {
+    has_read_control = true;
+  } else {
+    server_proc.value =
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, server_pid);
+  }
   if (server_proc.value == nullptr) {
     const DWORD open_err = GetLastError();
     // Standard non-elevated GUI callers reading status from the SYSTEM service
@@ -223,14 +246,34 @@ inline bool VerifyNamedPipeServerIdentity(HANDLE pipe,
     return false;
   }
 
+  // User-mode session helpers (e.g. CrossDeckSessionHelper-*) do not require
+  // SYSTEM token ownership once expected PID, binary name, and same install
+  // directory are verified; avoid failing on cross-account OpenProcessToken.
+  if (!require_local_system_server && !is_service_pipe &&
+      !is_secure_input_pipe) {
+    return true;
+  }
+
   Handle server_token;
   if (!OpenProcessToken(server_proc.value, TOKEN_QUERY, &server_token.value) ||
       server_token.value == nullptr) {
     const DWORD token_err = GetLastError();
-    if (token_err == ERROR_ACCESS_DENIED && is_service_pipe &&
-        !require_local_system_server &&
-        VerifyPidMatchesRunningService(L"CrossDeckService", server_pid)) {
-      return true;
+    if (token_err == ERROR_ACCESS_DENIED && !require_local_system_server) {
+      if (is_service_pipe &&
+          VerifyPidMatchesRunningService(L"CrossDeckService", server_pid)) {
+        return true;
+      }
+      // Elevated interactive hosts (Administrators without SeDebugPrivilege)
+      // get ERROR_ACCESS_DENIED from OpenProcessToken on the SYSTEM-owned
+      // CrossDeckSecureInputHelper process. After matching the SCM-reported
+      // PID and same-directory crossdeck_session_helper.exe binary, verify the
+      // kernel process object owner SID is NT AUTHORITY\SYSTEM via READ_CONTROL.
+      if (is_secure_input_pipe && !IsCurrentProcessLocalSystemForPipeAuth() &&
+          expected_server_pid != 0 && server_pid == expected_server_pid &&
+          has_read_control &&
+          IsProcessOwnedByLocalSystemForPipeAuth(server_proc.value)) {
+        return true;
+      }
     }
     if (error_code) *error_code = token_err ? token_err : ERROR_ACCESS_DENIED;
     return false;
