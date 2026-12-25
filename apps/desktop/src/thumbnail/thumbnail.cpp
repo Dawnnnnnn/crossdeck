@@ -281,14 +281,24 @@ StoreResult StoreVerified(const std::string& target, const Thumbnail::RecentConn
   // Save verifies the shared item directly. A known password does not require
   // permission to read an older, per-device copy.
   if (credential_store::Save(Purpose::Connection, target, desired)) return StoreResult::Verified;
-  LOG_WARN("Connection password Keychain save or verification failed");
+  const auto& detail = credential_store::Diagnostics::LastError();
+  if (detail.empty()) {
+    LOG_WARN("Connection password Keychain save or verification failed");
+  } else {
+    LOG_WARN("Connection password Keychain save or verification failed: {}", detail);
+  }
   return StoreResult::WriteFailed;
 #else
   Secret current;
   if (credential_store::Load(Purpose::Connection, target, current) && current.text == desired.text)
     return StoreResult::Verified;
   if (!credential_store::Save(Purpose::Connection, target, desired)) {
-    LOG_WARN("Connection password write failed");
+    const auto& detail = credential_store::Diagnostics::LastError();
+    if (detail.empty()) {
+      LOG_WARN("Connection password write failed");
+    } else {
+      LOG_WARN("Connection password write failed: {}", detail);
+    }
     return StoreResult::WriteFailed;
   }
   Secret verified;

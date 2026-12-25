@@ -15,23 +15,34 @@ constexpr size_t kMaxEntrySize = 1025;
 #ifdef _WIN32
 bool Available(Purpose) { return true; }
 bool Load(Purpose, const std::string& target, Secret& result, bool* missing) {
+  Diagnostics::Clear();
   if (missing) *missing = false;
   const std::wstring name(target.begin(), target.end());
   PCREDENTIALW item = nullptr;
   if (!CredReadW(name.c_str(), CRED_TYPE_GENERIC, 0, &item)) {
     const auto error = GetLastError();
     if (missing) *missing = error == ERROR_NOT_FOUND;
-    if (error != ERROR_NOT_FOUND) LOG_WARN("CredReadW failed: error={}", error);
+    if (error != ERROR_NOT_FOUND) {
+      Diagnostics::Set("CredReadW error=" + std::to_string(error));
+      LOG_WARN("CredReadW failed: error={}", error);
+    }
     return false;
   }
   const bool valid = item->CredentialBlobSize && item->CredentialBlobSize <= kMaxEntrySize;
   if (valid)
     result.text.assign(reinterpret_cast<char*>(item->CredentialBlob), item->CredentialBlobSize);
+  else
+    Diagnostics::Set("CredReadW invalid blob size");
   SecureZeroMemory(item->CredentialBlob, item->CredentialBlobSize);
   CredFree(item);
   return valid;
 }
 bool Save(Purpose, const std::string& target, const Secret& value) {
+  Diagnostics::Clear();
+  if (value.text.empty() || value.text.size() > kMaxEntrySize) {
+    Diagnostics::Set("invalid credential entry size");
+    return false;
+  }
   std::wstring name(target.begin(), target.end());
   CREDENTIALW item{};
   item.Type = CRED_TYPE_GENERIC;
@@ -41,14 +52,17 @@ bool Save(Purpose, const std::string& target, const Secret& value) {
   item.CredentialBlob = reinterpret_cast<BYTE*>(const_cast<char*>(value.text.data()));
   if (CredWriteW(&item, 0)) return true;
   const auto error = GetLastError();
+  Diagnostics::Set("CredWriteW error=" + std::to_string(error));
   LOG_WARN("CredWriteW failed: error={}", error);
   return false;
 }
 bool Remove(Purpose, const std::string& target) {
+  Diagnostics::Clear();
   const std::wstring name(target.begin(), target.end());
   if (CredDeleteW(name.c_str(), CRED_TYPE_GENERIC, 0)) return true;
   const auto error = GetLastError();
   if (error == ERROR_NOT_FOUND) return true;
+  Diagnostics::Set("CredDeleteW error=" + std::to_string(error));
   LOG_WARN("CredDeleteW failed: error={}", error);
   return false;
 }
@@ -93,14 +107,21 @@ SecretService& Backend() {
 }  // namespace
 bool Available(Purpose purpose) { return Backend().Schema(purpose) != nullptr; }
 bool Load(Purpose purpose, const std::string& target, Secret& result, bool* missing) {
+  Diagnostics::Clear();
   if (missing) *missing = false;
   auto& b = Backend();
-  if (!b.Schema(purpose)) return false;
+  if (!b.Schema(purpose)) {
+    Diagnostics::Set("libsecret unavailable");
+    return false;
+  }
   void* error = nullptr;
   char* value = b.lookup(b.Schema(purpose), nullptr, &error, "target", target.c_str(), nullptr);
   if (!value) {
     if (missing) *missing = !error;
-    if (error) b.free_error(error);
+    if (error) {
+      Diagnostics::Set("libsecret lookup failed");
+      b.free_error(error);
+    }
     return false;
   }
   result.text.assign(value);
@@ -108,18 +129,40 @@ bool Load(Purpose purpose, const std::string& target, Secret& result, bool* miss
   return true;
 }
 bool Save(Purpose purpose, const std::string& target, const Secret& value) {
+  Diagnostics::Clear();
+  if (value.text.empty() || value.text.size() > kMaxEntrySize) {
+    Diagnostics::Set("invalid credential entry size");
+    return false;
+  }
   auto& b = Backend();
+  if (!b.Schema(purpose)) {
+    Diagnostics::Set("libsecret unavailable");
+    return false;
+  }
   const char* label = purpose == Purpose::ScreenUnlock ? "CrossDeck Screen Unlock"
                                                         : "CrossDeck Connection";
-  return b.Schema(purpose) && b.store(b.Schema(purpose), "default", label, value.text.c_str(),
-                                      nullptr, nullptr, "target", target.c_str(), nullptr);
+  void* error = nullptr;
+  const bool ok = b.store(b.Schema(purpose), "default", label, value.text.c_str(),
+                          nullptr, &error, "target", target.c_str(), nullptr) != 0;
+  if (error) {
+    Diagnostics::Set("libsecret store failed");
+    b.free_error(error);
+  } else if (!ok) {
+    Diagnostics::Set("libsecret store returned false");
+  }
+  return ok;
 }
 bool Remove(Purpose purpose, const std::string& target) {
+  Diagnostics::Clear();
   auto& b = Backend();
-  if (!b.Schema(purpose)) return false;
+  if (!b.Schema(purpose)) {
+    Diagnostics::Set("libsecret unavailable");
+    return false;
+  }
   void* error = nullptr;
   const bool removed = b.clear(b.Schema(purpose), nullptr, &error, "target", target.c_str(), nullptr);
   if (error) {
+    Diagnostics::Set("libsecret clear failed");
     b.free_error(error);
     return false;
   }
@@ -129,7 +172,10 @@ bool Remove(Purpose purpose, const std::string& target) {
   void* remaining = b.search(b.Schema(purpose), 0, nullptr, &error, "target", target.c_str(), nullptr);
   const bool absent = !remaining && !error;
   if (remaining) b.free_list(remaining, b.unref);
-  if (error) b.free_error(error);
+  if (error) {
+    Diagnostics::Set("libsecret search failed");
+    b.free_error(error);
+  }
   return absent;
 }
 #elif !defined(__APPLE__)

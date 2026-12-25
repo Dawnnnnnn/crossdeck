@@ -10,6 +10,7 @@
 #include <openssl/crypto.h>
 
 #include <string>
+#include <utility>
 #ifdef __APPLE__
 #include <vector>
 #endif
@@ -44,6 +45,18 @@ class ScopedAccess {
 #endif
   ScopedAccess(const ScopedAccess&) = delete;
   ScopedAccess& operator=(const ScopedAccess&) = delete;
+};
+
+// Thread-local non-secret diagnostic summary for the most recent credential
+// store failure on this thread (never contains passwords or account names).
+class Diagnostics {
+ public:
+  static void Clear() { last_error_.clear(); }
+  static void Set(std::string detail) { last_error_ = std::move(detail); }
+  static const std::string& LastError() { return last_error_; }
+
+ private:
+  inline static thread_local std::string last_error_;
 };
 
 #ifdef __APPLE__

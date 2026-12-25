@@ -25,6 +25,9 @@
 #include "runtime/privacy_session_policy.h"
 #include "runtime/remote_app_runtime.h"
 #include "runtime/trusted_devices.h"
+#if !defined(_WIN32)
+#include "platform/macos/macos_vault_core.h"
+#endif
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/runtime_daemon.h"
 #endif
@@ -1067,6 +1070,331 @@ bool TestRemoteAppRuntimeSecurityPolicy() {
   return ok;
 }
 
+#if !defined(_WIN32)
+bool TestMacOsVaultHardeningAndIssue5Recovery() {
+  using namespace crossdesk::credential_store::macos_vault;
+  bool ok = true;
+
+  const auto root =
+      std::filesystem::temp_directory_path() / "crossdeck-macos-vault-sec-test";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  const uint32_t uid = static_cast<uint32_t>(getuid());
+  const std::string uuid_a = "11111111-2222-3333-4444-555555555555";
+  const std::string uuid_b = "99999999-8888-7777-6666-555555555555";
+  const std::string conn_key = "connection/CrossDeck/Connection/422460417";
+
+  // 1. Keyfile wrap/unwrap roundtrip, tamper rejection, wrong-machine rejection,
+  //    and uid-only fallback when hardware UUID is empty.
+  {
+    CleansedKey master{};
+    ok &= Expect(RAND_bytes(master.bytes.data(), static_cast<int>(kVaultKeySize)) == 1,
+                 "RAND_bytes should generate test master key");
+    std::vector<uint8_t> wrapped;
+    ok &= Expect(WrapMasterKeyBlob(master, uuid_a, uid, &wrapped) &&
+                     wrapped.size() == kKeyFileTotalSize,
+                 "WrapMasterKeyBlob must produce fixed-size authenticated blob");
+
+    CleansedKey unwrapped{};
+    ok &= Expect(UnwrapMasterKeyBlob(wrapped, uuid_a, uid, &unwrapped) &&
+                     CRYPTO_memcmp(master.bytes.data(), unwrapped.bytes.data(),
+                                   kVaultKeySize) == 0,
+                 "UnwrapMasterKeyBlob must recover exact master key on same machine");
+    ok &= Expect(!UnwrapMasterKeyBlob(wrapped, uuid_b, uid, &unwrapped),
+                 "UnwrapMasterKeyBlob must reject different machine hardware UUID");
+    ok &= Expect(!UnwrapMasterKeyBlob(wrapped, uuid_a, uid + 1, &unwrapped),
+                 "UnwrapMasterKeyBlob must reject different UID");
+
+    auto tampered_aad = wrapped;
+    tampered_aad[12] ^= 0x01;
+    ok &= Expect(!UnwrapMasterKeyBlob(tampered_aad, uuid_a, uid, &unwrapped),
+                 "UnwrapMasterKeyBlob must reject tampered header AAD");
+    auto tampered_ct = wrapped;
+    tampered_ct[kKeyFileHeaderSize] ^= 0x80;
+    ok &= Expect(!UnwrapMasterKeyBlob(tampered_ct, uuid_a, uid, &unwrapped),
+                 "UnwrapMasterKeyBlob must reject tampered ciphertext");
+
+    std::vector<uint8_t> uid_only_wrapped;
+    ok &= Expect(WrapMasterKeyBlob(master, "", uid, &uid_only_wrapped) &&
+                     UnwrapMasterKeyBlob(uid_only_wrapped, "", uid, &unwrapped) &&
+                     CRYPTO_memcmp(master.bytes.data(), unwrapped.bytes.data(),
+                                   kVaultKeySize) == 0,
+                 "uid-only fallback wrap/unwrap must succeed when hardware UUID is empty");
+    ok &= Expect(!UnwrapMasterKeyBlob(uid_only_wrapped, "", uid + 1, &unwrapped),
+                 "uid-only fallback must still reject different UID");
+  }
+
+  // 2. Exact Issue #5 regression: v1.7.13-39 created vault.v2.enc + Keychain
+  //    master key (no vault.v2.key); after self-signed update to v1.8.0,
+  //    macOS securityd rejects the old Keychain ACL with -25293 errSecAuthFailed.
+  //    Verify Load fails conservatively without destroying vault.v2.enc, while
+  //    foreground Save recovers cleanly using a fresh 32-byte CSPRNG key in
+  //    0600 vault.v2.key without deleting the locked Keychain item, and survives
+  //    all subsequent self-signed updates.
+  {
+    const auto dir = root / "issue5_self_signed_upgrade";
+    CleansedKey old_v1713_key{};
+    ok &= Expect(RAND_bytes(old_v1713_key.bytes.data(), static_cast<int>(kVaultKeySize)) == 1,
+                 "RAND_bytes should generate simulated v1.7.13-39 master key");
+
+    std::vector<uint8_t> old_blob;
+    ok &= Expect(EncryptV2VaultBlob({{conn_key, "OldPwd"}}, old_v1713_key.bytes.data(), &old_blob),
+                 "EncryptV2VaultBlob should create simulated v1.7.13-39 vault.v2.enc");
+    ok &= Expect(WritePrivateFileAtomic(dir / "vault.v2.enc", old_blob.data(), old_blob.size()),
+                 "writing simulated v1.7.13-39 vault.v2.enc should succeed");
+
+    bool locked_kc_item_touched_or_deleted = false;
+    std::string last_error;
+    VaultBackendHooks blocked_hooks;
+    blocked_hooks.vault_dir = dir;
+    blocked_hooks.hardware_uuid = uuid_a;
+    blocked_hooks.uid = uid;
+    blocked_hooks.load_keychain_master_key =
+        [](bool, CleansedKey*, int* out_status) {
+          if (out_status) *out_status = -25293;  // errSecAuthFailed
+          return KeychainReadStatus::kUnavailable;
+        };
+    blocked_hooks.store_keychain_master_key =
+        [&](const CleansedKey&, bool allow_interactive, int* out_status) {
+          // Best-effort sync must stay silent and never delete locked items.
+          if (allow_interactive) locked_kc_item_touched_or_deleted = true;
+          if (out_status) *out_status = -25293;  // errSecAuthFailed
+          return false;
+        };
+    blocked_hooks.set_last_error = [&](const std::string& msg) { last_error = msg; };
+
+    VaultEngine v180(blocked_hooks);
+    std::string loaded;
+    bool missing = false;
+    ok &= Expect(!v180.LoadEntry(conn_key, /*allow_interactive=*/true, &loaded, &missing) &&
+                     !missing && last_error.find("-25293") != std::string::npos,
+                 "Load with -25293 Keychain error must fail conservatively and report OSStatus");
+    ok &= Expect(FileExistsNoFollow(dir / "vault.v2.enc"),
+                 "Load failure must preserve existing vault.v2.enc");
+
+    // Foreground Save must recover instead of permanently deadlocking!
+    ok &= Expect(v180.SaveEntry(conn_key, "NewPwd", /*allow_interactive=*/true),
+                 "foreground Save must recover when Keychain ACL returns -25293");
+    ok &= Expect(!locked_kc_item_touched_or_deleted,
+                 "recovery must not run interactive Keychain prompts or delete locked entries");
+    ok &= Expect(FileExistsNoFollow(dir / "vault.v2.key"),
+                 "recovery must persist 0600 wrapped vault.v2.key");
+
+    // Verify 0600 file mode on vault.v2.key and vault.v2.enc.
+    struct stat key_st{};
+    struct stat enc_st{};
+    ok &= Expect(lstat((dir / "vault.v2.key").c_str(), &key_st) == 0 &&
+                     (key_st.st_mode & 0777) == 0600 &&
+                     lstat((dir / "vault.v2.enc").c_str(), &enc_st) == 0 &&
+                     (enc_st.st_mode & 0777) == 0600,
+                 "vault.v2.key and vault.v2.enc must enforce strict 0600 permissions");
+
+    // Verify newly generated key is distinct from old key and non-zero.
+    CleansedKey recovered_key{};
+    ok &= Expect(v180.ReadKeyFile(&recovered_key) == FileVaultStatus::kOk &&
+                     CRYPTO_memcmp(recovered_key.bytes.data(), old_v1713_key.bytes.data(),
+                                   kVaultKeySize) != 0,
+                 "recovered CSPRNG master key must be freshly generated");
+
+    // Simulate next self-signed update (v1.8.1 -> v1.8.2): Keychain STILL returns -25293,
+    // yet Load and Save both work seamlessly via vault.v2.key with zero password loss!
+    VaultEngine v182(blocked_hooks);
+    ok &= Expect(v182.LoadEntry(conn_key, /*allow_interactive=*/false, &loaded, &missing) &&
+                     loaded == "NewPwd" && !missing,
+                 "post-update Load must succeed silently via vault.v2.key even when Keychain fails");
+    ok &= Expect(v182.SaveEntry("connection/second", "Sec123", /*allow_interactive=*/true) &&
+                     v182.LoadEntry("connection/second", /*allow_interactive=*/true, &loaded) &&
+                     loaded == "Sec123" &&
+                     v182.LoadEntry(conn_key, /*allow_interactive=*/true, &loaded) &&
+                     loaded == "NewPwd",
+                 "subsequent saves must preserve existing entries across updates");
+    ok &= Expect(v182.RemoveEntry(conn_key, /*allow_interactive=*/true) &&
+                     !v182.LoadEntry(conn_key, /*allow_interactive=*/true, &loaded, &missing) &&
+                     missing,
+                 "RemoveEntry must delete target while keeping other entries intact");
+  }
+
+  // 3. Self-healing mirror: when upgrading from v1.7.13-39 and Keychain IS readable
+  //    (e.g. user approves once), Load decrypts vault.v2.enc AND mirrors master key
+  //    into 0600 vault.v2.key so future self-signed updates survive Keychain lockout.
+  {
+    const auto dir = root / "self_heal_mirror";
+    CleansedKey kc_key{};
+    ok &= Expect(RAND_bytes(kc_key.bytes.data(), static_cast<int>(kVaultKeySize)) == 1,
+                 "RAND_bytes should generate Keychain master key");
+    std::vector<uint8_t> blob;
+    ok &= Expect(EncryptV2VaultBlob({{conn_key, "KeepMe"}}, kc_key.bytes.data(), &blob) &&
+                     WritePrivateFileAtomic(dir / "vault.v2.enc", blob.data(), blob.size()),
+                 "writing pre-existing vault.v2.enc should succeed");
+
+    bool keychain_blocked = false;
+    VaultBackendHooks hooks;
+    hooks.vault_dir = dir;
+    hooks.hardware_uuid = uuid_a;
+    hooks.uid = uid;
+    hooks.load_keychain_master_key = [&](bool, CleansedKey* out, int* out_status) {
+      if (keychain_blocked) {
+        if (out_status) *out_status = -25293;
+        return KeychainReadStatus::kUnavailable;
+      }
+      std::memcpy(out->bytes.data(), kc_key.bytes.data(), kVaultKeySize);
+      if (out_status) *out_status = 0;
+      return KeychainReadStatus::kOk;
+    };
+
+    VaultEngine engine(hooks);
+    std::string loaded;
+    ok &= Expect(engine.LoadEntry(conn_key, /*allow_interactive=*/true, &loaded) &&
+                     loaded == "KeepMe",
+                 "Load should recover existing v2 password from readable Keychain");
+    ok &= Expect(FileExistsNoFollow(dir / "vault.v2.key"),
+                 "successful Keychain load must mirror master key into vault.v2.key");
+
+    // Now lock out Keychain to simulate a future self-signed update.
+    keychain_blocked = true;
+    loaded.clear();
+    ok &= Expect(engine.LoadEntry(conn_key, /*allow_interactive=*/false, &loaded) &&
+                     loaded == "KeepMe",
+                 "mirrored vault.v2.key must keep passwords readable after Keychain lockout");
+  }
+
+  // 4. Legacy v1 -> v2 migration works even when Keychain is completely unavailable,
+  //    and securely erases vault.v1.enc after verifying vault.v2.enc.
+  {
+    const auto dir = root / "v1_to_v2_no_keychain";
+    std::vector<uint8_t> v1_blob;
+    ok &= Expect(EncryptLegacyV1VaultBlobForTest({{conn_key, "V1Pass"}}, uuid_a, uid, &v1_blob) &&
+                     WritePrivateFileAtomic(dir / "vault.v1.enc", v1_blob.data(), v1_blob.size()),
+                 "writing legacy vault.v1.enc for migration test should succeed");
+
+    VaultBackendHooks hooks;
+    hooks.vault_dir = dir;
+    hooks.hardware_uuid = uuid_a;
+    hooks.uid = uid;
+    hooks.load_keychain_master_key = [](bool, CleansedKey*, int* out_status) {
+      if (out_status) *out_status = -25300;  // errSecItemNotFound
+      return KeychainReadStatus::kNotFound;
+    };
+    hooks.store_keychain_master_key = [](const CleansedKey&, bool, int* out_status) {
+      if (out_status) *out_status = -34018;  // errSecMissingEntitlement
+      return false;
+    };
+
+    VaultEngine engine(hooks);
+    std::string loaded;
+    ok &= Expect(engine.LoadEntry(conn_key, /*allow_interactive=*/true, &loaded) &&
+                     loaded == "V1Pass",
+                 "v1 -> v2 migration must preserve saved passwords even when Keychain rejects writes");
+    ok &= Expect(FileExistsNoFollow(dir / "vault.v2.enc") &&
+                     FileExistsNoFollow(dir / "vault.v2.key") &&
+                     !FileExistsNoFollow(dir / "vault.v1.enc"),
+                 "v1 -> v2 migration must create v2 files and securely erase vault.v1.enc");
+  }
+
+  // 5. Background deferred guard: when vault.v2.enc exists without vault.v2.key
+  //    and Keychain returns kDeferred (-25308) in background mode, Save must NOT
+  //    overwrite the recoverable vault.
+  {
+    const auto dir = root / "bg_deferred_guard";
+    CleansedKey existing_key{};
+    ok &= Expect(RAND_bytes(existing_key.bytes.data(), static_cast<int>(kVaultKeySize)) == 1,
+                 "RAND_bytes should generate existing key");
+    std::vector<uint8_t> blob;
+    ok &= Expect(EncryptV2VaultBlob({{conn_key, "Protected"}}, existing_key.bytes.data(), &blob) &&
+                     WritePrivateFileAtomic(dir / "vault.v2.enc", blob.data(), blob.size()),
+                 "writing protected vault.v2.enc should succeed");
+
+    VaultBackendHooks hooks;
+    hooks.vault_dir = dir;
+    hooks.hardware_uuid = uuid_a;
+    hooks.uid = uid;
+    hooks.load_keychain_master_key = [](bool allow_interactive, CleansedKey*, int* out_status) {
+      if (out_status) *out_status = -25308;  // errSecInteractionNotAllowed
+      return allow_interactive ? KeychainReadStatus::kUnavailable : KeychainReadStatus::kDeferred;
+    };
+
+    VaultEngine engine(hooks);
+    ok &= Expect(!engine.SaveEntry("connection/other", "TmpPwd", /*allow_interactive=*/false),
+                 "background Save must defer rather than clobber recoverable v2 vault");
+    // Verify original vault.v2.enc is completely intact.
+    CleansedEntryMap check;
+    ok &= Expect(engine.OpenV2Vault(existing_key, &check) == FileVaultStatus::kOk &&
+                     check.entries[conn_key] == "Protected",
+                 "deferred background Save must leave original vault.v2.enc untouched");
+  }
+
+  // 6. Corrupt vault.v1.enc + valid Keychain master key must NOT fail Save
+  //    (regression for previous `if (probe != kNotFound) return false` bug).
+  {
+    const auto dir = root / "corrupt_v1_valid_kc";
+    const uint8_t junk[] = {'b', 'a', 'd', 'v', '1'};
+    ok &= Expect(WritePrivateFileAtomic(dir / "vault.v1.enc", junk, sizeof(junk)),
+                 "writing corrupt vault.v1.enc should succeed");
+
+    CleansedKey kc_key{};
+    ok &= Expect(RAND_bytes(kc_key.bytes.data(), static_cast<int>(kVaultKeySize)) == 1,
+                 "RAND_bytes should generate valid Keychain key");
+    VaultBackendHooks hooks;
+    hooks.vault_dir = dir;
+    hooks.hardware_uuid = uuid_a;
+    hooks.uid = uid;
+    hooks.load_keychain_master_key = [&](bool, CleansedKey* out, int* out_status) {
+      std::memcpy(out->bytes.data(), kc_key.bytes.data(), kVaultKeySize);
+      if (out_status) *out_status = 0;
+      return KeychainReadStatus::kOk;
+    };
+
+    VaultEngine engine(hooks);
+    std::string loaded;
+    ok &= Expect(engine.SaveEntry(conn_key, "Fresh1", /*allow_interactive=*/true) &&
+                     engine.LoadEntry(conn_key, /*allow_interactive=*/true, &loaded) &&
+                     loaded == "Fresh1",
+                 "Save must succeed when vault.v1.enc is corrupt and Keychain master key is valid");
+  }
+
+  // 7. Non-static CSPRNG entropy check: two fresh vaults produce distinct 32-byte
+  //    master keys (must never regress to hardcoded/hardware-only key derivation).
+  {
+    const auto dir1 = root / "entropy_1";
+    const auto dir2 = root / "entropy_2";
+    VaultBackendHooks h1{dir1, uuid_a, uid, nullptr, nullptr, nullptr, nullptr};
+    VaultBackendHooks h2{dir2, uuid_a, uid, nullptr, nullptr, nullptr, nullptr};
+    VaultEngine e1(h1);
+    VaultEngine e2(h2);
+    ok &= Expect(e1.SaveEntry(conn_key, "SamePw", true) &&
+                     e2.SaveEntry(conn_key, "SamePw", true),
+                 "fresh vaults should initialize and save cleanly");
+    CleansedKey k1{}, k2{};
+    ok &= Expect(e1.ReadKeyFile(&k1) == FileVaultStatus::kOk &&
+                     e2.ReadKeyFile(&k2) == FileVaultStatus::kOk &&
+                     CRYPTO_memcmp(k1.bytes.data(), k2.bytes.data(), kVaultKeySize) != 0,
+                 "independent vaults on same hardware must generate distinct CSPRNG master keys");
+  }
+
+  // 8. Reject permissive permissions (0644) and symlinks on private files.
+  {
+    const auto dir = root / "perm_symlink_check";
+    VaultBackendHooks h{dir, uuid_a, uid, nullptr, nullptr, nullptr, nullptr};
+    VaultEngine engine(h);
+    ok &= Expect(engine.SaveEntry(conn_key, "SecPw1", true), "initial save should succeed");
+    ok &= Expect(chmod((dir / "vault.v2.key").c_str(), 0644) == 0, "chmod 0644 for test");
+    CleansedKey rejected{};
+    ok &= Expect(engine.ReadKeyFile(&rejected) == FileVaultStatus::kIoError,
+                 "ReadKeyFile must reject world/group-readable 0644 keyfile");
+
+    const auto link_path = dir / "symlink.key";
+    std::filesystem::create_symlink(dir / "vault.v2.key", link_path, ec);
+    std::vector<uint8_t> out;
+    ok &= Expect(ReadPrivateFile(link_path, &out) == FileReadStatus::kError,
+                 "ReadPrivateFile must reject symlinks via O_NOFOLLOW");
+  }
+
+  std::filesystem::remove_all(root, ec);
+  return ok;
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1080,6 +1408,9 @@ int main() {
   ok &= TestConfigCenterUpdateMirrorAndHudStyle();
   ok &= TestGalleryWindowStateResizableMainWindow();
   ok &= TestRemoteAppRuntimeSecurityPolicy();
+#if !defined(_WIN32)
+  ok &= TestMacOsVaultHardeningAndIssue5Recovery();
+#endif
   if (ok) {
     std::cout << "PASS: desktop security hardening tests\n";
   }
