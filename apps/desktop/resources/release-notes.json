@@ -1,6 +1,11 @@
 {
   "zh-CN": [
-    "1.7.13-39 更新内容",
+    "1.7.14 更新内容",
+    "桌面端交互与配置架构全面焕新：主设置重构为 4 维侧栏布局（主视图精简超 70%），流窗口悬浮栏收敛为 7 入口紧凑设计并搭配 3 标签页会话设置与 4+1 智能画质场景预设；新增全屏隐藏悬浮球、18 项自定义快捷键（含老板键）以及拖拽传文件默认目录兜底。",
+    "Android 移动端操控与音频体验跃升：控制中心升级为 4 标签页原地刷新面板；新增全手势触觉反馈、相对鼠标灵敏度与加速度调节、双击按住拖拽及独立粘滞快捷键条；消除三指截屏冲突并释放三指呼出快捷栏；支持刘海屏全屏铺满与旋转自动重匹配；内置 3 套游戏键位预设及分享码导入导出，并引入原生无锁 AAudio 48 kHz 立体声低延迟播放引擎。",
+    "双端无感自动重连与主动卡顿归因：桌面端与 Android 端均支持会话内断线无感自动重连，网络波动时无需退出会话即可平滑恢复；新增主动卡顿归因提示，实时识别链路波动或编解码压力并呈现清晰状态指引。",
+    "核心画质、编解码与跨平台稳定性升级：打通 Windows 至 Windows 的 HEVC 4:4:4 硬件解码通路；优化 H.264 High/Main CABAC 与独显自适应量化（AQ）清晰度；新增 Android MediaCodec 厂商私有低延迟适配；拆分 macOS 录屏锁降低帧间抖动，并完成全平台剩余安全与稳定性加固。",
+    "1.7.13-39 历史更新",
     "全栈安全加固：强化文件传输方向隔离、局域网直连认证前报文校验、RTCP 加密（SRTCP）与带内 PMTU/Punch V2 鉴权防护；加固 macOS 更新器证书指纹钉扎、Keychain 根密钥加密凭据库与锁屏聚焦安全校验；强化 Windows 服务、命名管道、虚拟屏驱动与隐私屏安全层级；补齐便携版 Ed25519 更新校验、Android 系统证书信任收敛与更新包校验，以及 MCP/CLI 文件根目录沙盒与凭据防泄漏。",
     "稳定性与跨平台关键修复：修复 macOS 单控应用（RemoteApp）窗口捕获与缩放异常，解决 MiniRTC 帧发送节拍、连接竞态、AV1 软解排空与 10-bit HEVC 解析问题；修复 Windows/Linux 隐私屏与虚拟屏残留及分辨率/DPI 还原缺陷，修复 Linux Wayland/DRM/PipeWire 采集与无系统音频时防误录麦克风问题；加固 Windows D3D11 与 macOS Metal 多线程渲染同步，并修复 Android Surface 销毁、前台服务保活、画中画（PiP）息屏及 Wi-Fi/蜂窝切换恢复问题。",
     "音画与默认体验升级：全平台系统音频升级为 48 kHz 立体声并解除低码率限制（自动兼容旧版单声道）；Android 移动端默认帧率提升至 60 FPS，自动编码优先硬件 HEVC 解码，并默认精简首次连接时的虚拟鼠标操作栏；优化桌面端全屏状态性能浮窗展示与默认无人值守设置。",
@@ -148,7 +153,12 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-39",
+    "What’s New in 1.7.14",
+    "Desktop UX and settings overhaul: redesigned main settings into a 4-category sidebar (reducing primary view clutter by over 70%) alongside a compact 7-entry floating stream bar, 3-tab session settings, and 4+1 smart quality scene presets; added full-screen floating-ball hiding, 18 customizable shortcuts (including Boss Key), and a default-directory fallback for drag-and-drop file transfers.",
+    "Major Android control and audio upgrade: revamped the control center into an in-place 4-tab panel; added haptic feedback across gestures, relative mouse sensitivity and acceleration controls, double-tap-and-hold dragging, and a dedicated sticky shortcut bar; eliminated three-finger screenshot conflicts so three-finger gestures invoke the quick bar; added cutout edge-to-edge fill with automatic rotation re-matching, 3 built-in game keymap presets with share codes, and a native lock-free AAudio 48 kHz stereo low-latency playback engine.",
+    "Seamless in-session auto-reconnect and proactive stutter attribution: both desktop and Android clients now recover automatically from transient disconnects without leaving the session, paired with proactive stutter diagnostics that surface network or codec bottlenecks in real time.",
+    "Core video quality, codec, and stability improvements: enabled end-to-end Windows-to-Windows HEVC 4:4:4 hardware decoding; enhanced H.264 High/Main CABAC with discrete-GPU adaptive quantization (AQ); added vendor low-latency MediaCodec adaptations on Android; split macOS screen-capture locks to cut frame jitter, and completed cross-platform security and stability hardening.",
+    "Earlier in 1.7.13-39",
     "Full-stack security hardening: enforced directional file-transfer isolation, pre-auth LAN packet validation, negotiated SRTCP encryption, and authenticated in-band PMTU/Punch V2 protection; hardened macOS updater certificate pinning, Keychain-rooted encrypted credential vault, and lock-screen secure-input verification; strengthened Windows service, named-pipe, virtual display driver, and privacy-screen isolation; added Ed25519 manifest verification for portable builds, tightened Android system-CA trust and update verification, and enforced MCP/CLI file-root sandboxing and credential hygiene.",
     "Core stability and cross-platform fixes: resolved macOS RemoteApp capture and scaling issues along with MiniRTC pacing, connection races, AV1 software decoder draining, and 10-bit HEVC parsing; fixed Windows/Linux privacy-screen and virtual-display cleanup plus resolution/DPI restoration, and resolved Linux Wayland/DRM/PipeWire capture issues while preventing unintended microphone fallback; hardened Windows D3D11 and macOS Metal render synchronization, and fixed Android Surface teardown, foreground-service lifecycle, PiP screen-off retention, and Wi-Fi/cellular handover recovery.",
     "Audio and default experience upgrades: upgraded system audio across all platforms to 48 kHz stereo with unlocked music/media bitrates (with seamless mono fallback for older peers); raised Android default frame rate to 60 FPS with hardware HEVC auto-decode priority and a cleaner first-connect view with the virtual mouse bar hidden by default; refined the desktop fullscreen status HUD and unattended access defaults.",
@@ -296,7 +306,12 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-39 更新內容",
+    "1.7.14 更新內容",
+    "桌面端互動與設定架構全面煥新：主設定重構為 4 維側欄佈局（主檢視精簡逾 70%），串流視窗懸浮列收斂為 7 入口緊湊設計，搭配 3 分頁工作階段設定與 4+1 智慧畫質場景預設；新增全螢幕隱藏懸浮球、18 項自訂快速鍵（含老闆鍵）以及拖曳傳檔預設目錄備援。",
+    "Android 行動端操控與音訊體驗躍升：控制中心升級為 4 分頁原地重新整理面板；新增全手勢觸覺回饋、相對滑鼠靈敏度與加速度調節、雙擊按住拖曳及獨立黏滯快速鍵列；消除三指截圖衝突並支援三指喚出快捷列；支援瀏海屏全螢幕填滿與旋轉自動重新匹配；內建 3 套遊戲鍵位預設與分享碼匯入匯出，並導入原生無鎖 AAudio 48 kHz 立體聲低延遲播放引擎。",
+    "雙端無感自動重連與主動卡頓歸因：桌面端與 Android 端皆支援工作階段內斷線無感自動重連，網路波動時無需離開畫面即可平滑恢復；新增主動卡頓歸因提示，即時識別連線或編解碼瓶頸並提供清晰指引。",
+    "核心畫質、編解碼與跨平台穩定性升級：打通 Windows 至 Windows 的 HEVC 4:4:4 硬體解碼通路；最佳化 H.264 High/Main CABAC 與獨顯自適應量化（AQ）清晰度；新增 Android MediaCodec 廠商私有低延遲適配；拆分 macOS 錄影鎖降低幀間抖動，並完成全平台其餘安全與穩定性加固。",
+    "1.7.13-39 歷史更新",
     "全端安全加固：強化檔案傳輸方向隔離、區域網路直連驗證前封包校驗、RTCP 加密（SRTCP）與帶內 PMTU/Punch V2 鑑權防護；加固 macOS 更新器憑證指紋釘扎、Keychain 根金鑰加密憑據庫與鎖定畫面聚焦安全校驗；強化 Windows 服務、命名管道、虛擬顯示驅動與隱私屏安全層級；補齊可攜版 Ed25519 更新校驗、Android 系統憑證信任收斂，以及 MCP/CLI 檔案根目錄沙盒與憑據防外洩。",
     "穩定性與跨平台關鍵修復：修復 macOS 單控應用（RemoteApp）視窗擷取與縮放異常，解決 MiniRTC 發送節拍、連線競態、AV1 軟體解碼排空與 10-bit HEVC 解析問題；修復 Windows/Linux 隱私屏與虛擬顯示殘留及解析度/DPI 還原缺陷，修復 Linux Wayland/DRM/PipeWire 擷取並防止誤錄麥克風；加固 Windows D3D11 與 macOS Metal 多執行緒渲染同步，並修復 Android Surface 銷毀、前景服務保活、子母畫面（PiP）息屏與 Wi-Fi 切換恢復問題。",
     "音畫與預設體驗升級：全平台系統音訊升級為 48 kHz 立體聲並解除低位元率限制（相容舊版單聲道）；Android 行動端預設幀率提升至 60 FPS，自動編碼優先硬體 HEVC 解碼，並預設精簡首次連線的虛擬滑鼠列；最佳化桌面端全螢幕效能浮窗與預設無人值守設定。",
@@ -444,7 +459,12 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-39",
+    "Что нового в версии 1.7.14",
+    "Обновлённый интерфейс и настройки на ПК: главные настройки переработаны в 4-раздельную боковую панель (основной экран стал компактнее более чем на 70%), добавлены компактная плавающая панель на 7 пунктов, 3-вкладочные настройки сессии и 4+1 интеллектуальных пресета качества; появились скрытие плавающей кнопки в полноэкранном режиме, 18 настраиваемых горячих клавиш (включая «клавишу босса») и резервная папка по умолчанию для перетаскивания файлов.",
+    "Крупное обновление управления и звука на Android: центр управления переведён на 4 вкладки с мгновенным обновлением на месте; добавлены тактильная отдача для жестов, настройка чувствительности и ускорения относительной мыши, перетаскивание двойным нажатием с удержанием и отдельная панель залипающих сочетаний клавиш; устранён конфликт трёхпальцевого скриншота для вызова быстрой панели; добавлены отображение на весь экран с вырезом, автоадаптация при повороте, 3 игровых пресета раскладки с кодами обмена и нативный lock-free движок AAudio 48 кГц стерео.",
+    "Незаметное автопереподключение и диагностика подтормаживаний: на ПК и Android реализовано бесшовное восстановление сессии без закрытия окна, а также проактивные подсказки о причинах подтормаживаний сети или кодека.",
+    "Улучшения качества видео, кодеков и стабильности: заработало аппаратное декодирование HEVC 4:4:4 между Windows и Windows; улучшены H.264 High/Main CABAC и адаптивное квантование (AQ) на дискретных GPU; добавлены низколатентные профили Android MediaCodec для вендоров; разделены блокировки захвата экрана в macOS и завершено усиление безопасности и стабильности на всех платформах.",
+    "Ранее в 1.7.13-39",
     "Комплексное усиление безопасности: добавлены изоляция направления передачи файлов, проверка пакетов LAN до аутентификации, шифрование SRTCP и проверка подлинности PMTU/Punch V2; усилены проверка сертификата обновлений, хранилище учётных данных на базе Keychain и контроль разблокировки на macOS; укреплены службы, именованные каналы, виртуальный дисплей и экран конфиденциальности Windows; добавлена проверка Ed25519 для портативных сборок, ограничено доверие сертификатам на Android и усилена песочница MCP/CLI.",
     "Ключевые исправления стабильности на всех платформах: исправлены захват и масштабирование RemoteApp на macOS, гонки в MiniRTC, программное декодирование AV1 и разбор 10-bit HEVC; устранены проблемы с экраном конфиденциальности и виртуальными дисплеями Windows/Linux, захватом Wayland/DRM/PipeWire и случайной записью микрофона на Linux; улучшена синхронизация рендеринга D3D11 и Metal, а также работа Surface, фоновой службы, PiP и переключения Wi-Fi на Android.",
     "Улучшение звука и настроек по умолчанию: системный звук на всех платформах обновлён до стерео 48 кГц с повышенным битрейтом (совместим со старыми клиентами); на Android частота кадров по умолчанию увеличена до 60 FPS и скрыта лишняя панель виртуальной мыши при первом подключении; улучшены полноэкранный HUD производительности и настройки автоматического доступа на ПК.",
@@ -592,6 +612,11 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.14 の更新内容",
+    "デスクトップ UI と設定構造を全面刷新：メイン設定を 4 カテゴリのサイドバー構成に再設計（メイン表示項目を 70% 以上整理）し、7 項目に集約したコンパクトなフローティングバー、3 タブのセッション設定、4+1 のスマート画質プリセットを導入。フルスクリーン時のフローティングボタン非表示、ボスキーを含む 18 種のカスタムショートカット、ドラッグ＆ドロップ転送時のデフォルト保存先フォールバックを追加しました。",
+    "Android の操作性と音声再生を大幅に強化：コントロールセンターを 4 タブのインプレース更新パネルへ刷新。全ジェスチャーの触覚フィードバック、相対マウス感度・加速度調整、ダブルタップ長押しドラッグ、独立したスティッキーショートカットバーを追加。3 本指スクリーンショット競合を解消してクイックバー呼び出しに対応し、ノッチ画面フル表示・回転時の自動解像度再適合、共有コード対応のゲームキー配置プリセット 3 種、ネイティブ・ロックフリー AAudio 48 kHz ステレオ低遅延再生エンジンを実装しました。",
+    "シームレス自動再接続とカクつき原因ガイド：デスクトップ・Android 双方でセッション画面を維持したまま自動再接続に対応し、ネットワーク変動やコーデック負荷を検知して原因を分かりやすく案内します。",
+    "画質・コーデック・安定性のコア改善：Windows 間の HEVC 4:4:4 ハードウェア復号に対応。H.264 High/Main CABAC とディスクリート GPU の適応量子化（AQ）を最適化し、Android MediaCodec のベンダー独自低遅延設定を追加。macOS の画面収録ロック分離と全プラットフォームのセキュリティ・安定性強化を完了しました。",
     "1.7.13-39 の更新内容",
     "全プラットフォームのセキュリティを強化：ファイル転送の方向分離、LAN 認証前パケット検証、SRTCP 暗号化および PMTU/Punch V2 認証保護を実装。macOS のアップデータ証明書ピン留め・Keychain ルート暗号化保管庫・ロック解除時の入力検証、Windows サービス／名前付きパイプ／仮想ディスプレイ／プライバシー画面の保護、ポータブル版の Ed25519 署名検証、Android のシステム証明書限定、MCP/CLI のファイルルート制限と認証情報保護を強化しました。",
     "安定性とクロスプラットフォームの重要な修正：macOS の RemoteApp 取得・拡大縮小、MiniRTC のペーシング／接続競合／AV1 ソフト復号／10-bit HEVC 解析を修正。Windows/Linux のプライバシー画面・仮想ディスプレイ・解像度／DPI 復元、Linux Wayland/DRM/PipeWire キャプチャとマイク誤録音を防止。D3D11/Metal の描画同期、Android の Surface 破棄・フォアグラウンドサービス・PiP・Wi-Fi 切替復旧を改善しました。",
@@ -740,7 +765,12 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-39 업데이트 내용",
+    "1.7.14 업데이트 내용",
+    "데스크톱 UI 및 설정 아키텍처 전면 개편: 기본 설정을 4개 카테고리 사이드바로 재구성해 메인 화면 복잡도를 70% 이상 줄였고, 7개 핵심 항목의 컴팩트 플로팅 바, 3탭 세션 설정, 4+1 스마트 화질 프리셋을 도입했습니다. 전체 화면 플로팅 볼 숨김, 보스 키 포함 18개 사용자 지정 단축키, 드래그 앤 드롭 파일 전송 기본 폴더 폴백을 추가했습니다.",
+    "Android 조작성과 오디오 경험 대폭 향상: 제어 센터를 4탭 제자리 갱신 패널로 개편하고 전체 제스처 햅틱 피드백, 상대 마우스 감도·가속도 조절, 두 번 탭 후 길게 눌러 드래그, 독립 고정 단축키 바를 추가했습니다. 세 손가락 스크린샷 충돌을 해소해 빠른 도구 모음 호출을 지원하며, 노치 전체 화면 채움 및 회전 자동 재맞춤, 공유 코드가 포함된 게임 키맵 프리셋 3종, 네이티브 락프리 AAudio 48 kHz 스테레오 저지연 재생 엔진을 탑재했습니다.",
+    "세션 내 무중단 자동 재연결 및 끊김 원인 안내: 데스크톱과 Android 모두 창을 닫지 않고 일시적 단절을 자동 복구하며, 지연·패킷 손실·코덱 병목을 실시간으로 진단해 원인을 안내합니다.",
+    "핵심 화질·코덱·안정성 업그레이드: Windows 간 HEVC 4:4:4 하드웨어 디코딩을 지원하고 H.264 High/Main CABAC 및 외장 GPU 적응형 양자화(AQ) 화질을 개선했습니다. Android MediaCodec 제조사별 저지연 최적화, macOS 화면 캡처 잠금 분리 및 전 플랫폼 보안·안정성 강화를 완료했습니다.",
+    "1.7.13-39 이전 업데이트",
     "전반적인 보안 강화: 파일 전송 방향 격리, LAN 인증 전 패킷 검증, SRTCP 암호화 및 PMTU/Punch V2 인증 보호를 적용했습니다. macOS 업데이터 인증서 고정·Keychain 기반 자격 증명 저장소·잠금 해제 보안 검증, Windows 서비스/네임드 파이프/가상 디스플레이/프라이버시 화면 보호, 포터블 버전 Ed25519 검증, Android 시스템 인증서 신뢰 제한 및 MCP/CLI 파일 샌드박스를 강화했습니다.",
     "안정성 및 크로스 플랫폼 핵심 수정: macOS RemoteApp 캡처·스케일링과 MiniRTC 페이싱/연결 경합/AV1 소프트 디코딩/10-bit HEVC 파싱 오류를 수정했습니다. Windows/Linux 프라이버시 화면·가상 디스플레이 정리 및 Linux Wayland/DRM/PipeWire 캡처와 마이크 오녹음 방지, D3D11/Metal 렌더링 동기화, Android Surface 해제·포그라운드 서비스·PiP·Wi-Fi 전환 복구를 개선했습니다.",
     "오디오 및 기본 사용성 업그레이드: 모든 플랫폼의 시스템 오디오를 48 kHz 스테레오로 업그레이드하고 저비트레이트 제한을 해제했습니다(구버전 모노 호환 유지). Android 기본 프레임률을 60 FPS로 높이고 첫 연결 시 가상 마우스 바를 기본 숨김 처리했으며, 데스크톱 전체 화면 성능 HUD와 무인 접속 기본 설정을 개선했습니다.",
@@ -888,7 +918,12 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-39",
+    "Neuerungen in 1.7.14",
+    "Runderneuerte Desktop-Oberfläche und Einstellungen: Hauptmenü in eine 4-Bereiche-Seitenleiste umgebaut (über 70 % übersichtlicher) mit kompakter 7-Punkte-Steuerleiste, 3-Tab-Sitzungseinstellungen und 4+1 smarten Qualitäts-Presets; neu sind das Ausblenden des schwebenden Buttons im Vollbild, 18 anpassbare Tastenkürzel (inkl. Boss-Key) und ein Standardordner-Fallback beim Drag-and-Drop-Dateiversand.",
+    "Großes Steuerungs- und Audio-Upgrade unter Android: Kontrollzentrum auf ein direkt aktualisierendes 4-Tab-Panel umgestellt; haptisches Feedback für alle Gesten, Empfindlichkeit und Beschleunigung für relative Maussteuerung, Doppeltippen-und-Halten zum Ziehen sowie eine separate einrastende Shortcut-Leiste hinzugefügt; Drei-Finger-Screenshot-Konflikt behoben (ruft nun die Schnellleiste auf); randlose Notch-Darstellung mit automatischer Neuanpassung bei Drehung, 3 integrierte Game-Keymap-Presets mit Share-Codes sowie eine native lock-freie AAudio-Engine (48 kHz Stereo).",
+    "Nahtlose automatische Wiederverbindung und proaktive Ruckel-Diagnose: Desktop und Android verbinden sich bei kurzen Unterbrechungen unauffällig innerhalb der laufenden Sitzung neu und weisen aktiv auf Netzwerk- oder Codec-Engpässe hin.",
+    "Verbesserungen bei Bildqualität, Codecs und Stabilität: Hardware-Dekodierung für HEVC 4:4:4 von Windows zu Windows freigeschaltet; H.264 High/Main CABAC und Adaptive Quantization (AQ) auf dedizierten GPUs optimiert; herstellerspezifische Android-MediaCodec-Low-Latency-Profile ergänzt; macOS-Aufnahmesperren aufgetrennt sowie plattformweite Sicherheits- und Stabilitätshärtung abgeschlossen.",
+    "Früher in 1.7.13-39",
     "Umfassende Sicherheitshärtung: Richtungsisolierung bei der Dateiübertragung, Vorab-Validierung von LAN-Paketen, SRTCP-Verschlüsselung sowie authentifizierter PMTU-/Punch-V2-Schutz; Zertifikat-Pinning, Keychain-gesicherter Tresor und sichere Entsperrprüfung unter macOS; Härtung von Windows-Dienst, Named Pipes, virtuellem Displaytreiber und Privatsphäre-Bildschirm; Ed25519-Prüfung für portable Builds, strengere Android-Zertifikatsprüfung sowie MCP-/CLI-Dateisandbox.",
     "Wichtige Stabilitäts- und Plattformkorrekturen: Probleme bei macOS RemoteApp, MiniRTC-Pacing/Verbindungsrennen, AV1-Softwaredekodierung und 10-Bit-HEVC behoben; Bereinigung von Privatsphäre- und virtuellen Displays unter Windows/Linux sowie Linux Wayland/DRM/PipeWire-Aufnahme und ungewollter Mikrofon-Fallback korrigiert; D3D11-/Metal-Synchronisation sowie Android-Surface, Vordergrunddienst, PiP und WLAN-Wechsel stabilisiert.",
     "Audio- und Standard-Upgrades: Systemaudio auf allen Plattformen auf 48 kHz Stereo mit höherer Bitrate aufgerüstet (kompatibel mit älteren Versionen); Android nutzt standardmäßig 60 FPS und blendet die virtuelle Mausleiste beim Erststart aus; Vollbild-Leistungs-HUD und Standardeinstellungen für unbeaufsichtigten Zugriff auf dem Desktop verbessert.",
@@ -1036,7 +1071,12 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-39",
+    "Nouveautés de la 1.7.14",
+    "Refonte complète de l’interface et des paramètres bureau : réglages réorganisés en barre latérale à 4 catégories (vue principale allégée de plus de 70 %), barre flottante compacte à 7 entrées, paramètres de session en 3 onglets et 4+1 préréglages intelligents de qualité ; ajout du masquage de la bulle flottante en plein écran, de 18 raccourcis personnalisables (dont la touche Boss) et d’un dossier par défaut de secours pour le glisser-déposer de fichiers.",
+    "Bond en avant du contrôle et de l’audio sur Android : centre de contrôle repensé en panneau à 4 onglets actualisé sur place ; retour haptique complet, sensibilité et accélération de la souris relative, glisser par double-appui maintenu et barre de raccourcis rémanents dédiée ; suppression du conflit de capture à trois doigts au profit de la barre rapide ; affichage plein écran sur encoche avec réadaptation automatique à la rotation, 3 préréglages de commandes de jeu avec codes de partage et moteur audio natif AAudio 48 kHz stéréo sans verrou.",
+    "Reconnexion automatique transparente et diagnostic proactif des saccades : les clients bureau et Android rétablissent la session sans la fermer lors des coupures passagères et signalent clairement les causes de latence réseau ou codec.",
+    "Qualité vidéo, codecs et stabilité renforcés : décodage matériel HEVC 4:4:4 de Windows vers Windows activé ; H.264 High/Main CABAC et quantification adaptative (AQ) sur GPU dédié améliorés ; profils faible latence constructeur ajoutés pour Android MediaCodec ; découplage des verrous de capture sur macOS et renforcement global de la sécurité et de la stabilité.",
+    "Précédemment dans 1.7.13-39",
     "Renforcement complet de la sécurité : isolation directionnelle du transfert de fichiers, validation LAN avant authentification, chiffrement SRTCP et authentification PMTU/Punch V2 ; épinglage de certificat de mise à jour, coffre chiffré par Keychain et vérification du déverrouillage sur macOS ; durcissement du service Windows, des tubes nommés, du pilote d'écran virtuel et de l'écran de confidentialité ; vérification Ed25519 des versions portables, certificats système Android et bac à sable MCP/CLI.",
     "Corrections majeures de stabilité multiplateforme : résolution des problèmes de capture/mise à l'échelle RemoteApp sur macOS, du pacing et des courses MiniRTC, du décodage logiciel AV1 et du HEVC 10 bits ; correctifs pour l'écran de confidentialité et les écrans virtuels Windows/Linux, la capture Wayland/DRM/PipeWire et le repli micro involontaire sous Linux ; synchronisation D3D11/Metal ainsi que Surface, service au premier plan, PiP et bascule Wi-Fi sur Android.",
     "Audio et expérience par défaut améliorés : passage de l'audio système en stéréo 48 kHz sans bridage bas débit sur toutes les plateformes (compatible avec les anciennes versions) ; fréquence par défaut portée à 60 FPS sur Android avec barre de souris virtuelle masquée à la première connexion ; optimisation du HUD plein écran et des réglages d'accès sans surveillance sur ordinateur.",
@@ -1184,7 +1224,12 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-39",
+    "Novedades de la versión 1.7.14",
+    "Renovación integral de interfaz y configuración en escritorio: ajustes principales reorganizados en una barra lateral de 4 categorías (más de un 70 % menos de carga visual), barra flotante compacta de 7 accesos, ajustes de sesión en 3 pestañas y 4+1 preajustes inteligentes de calidad; ahora permite ocultar el botón flotante en pantalla completa, personalizar 18 atajos (incluida la tecla jefe) y usar una carpeta predeterminada de respaldo al arrastrar archivos.",
+    "Salto en control y audio en Android: panel de control renovado con 4 pestañas de actualización instantánea; respuesta háptica en gestos, sensibilidad y aceleración de ratón relativo, arrastre con doble toque mantenido y barra independiente de atajos persistentes; eliminación del conflicto de captura con tres dedos para abrir la barra rápida; pantalla completa en áreas con muesca con reajuste automático al rotar, 3 preajustes de controles de juego con códigos para compartir y motor nativo AAudio estéreo de 48 kHz sin bloqueos.",
+    "Reconexión automática fluida y diagnóstico proactivo de tirones: tanto escritorio como Android recuperan desconexiones breves sin salir de la sesión y muestran avisos claros sobre cuellos de botella de red o códec.",
+    "Mejoras clave de calidad, códecs y estabilidad: habilitada la decodificación por hardware HEVC 4:4:4 entre Windows y Windows; mejoras en H.264 High/Main CABAC y cuantización adaptativa (AQ) en GPU dedicada; optimizaciones de baja latencia por fabricante en Android MediaCodec; separación de bloqueos de captura en macOS y endurecimiento general de seguridad y estabilidad.",
+    "Anteriormente en 1.7.13-39",
     "Refuerzo integral de seguridad: aislamiento direccional en transferencia de archivos, validación LAN previa a la autenticación, cifrado SRTCP y protección autenticada PMTU/Punch V2; fijación de certificados, bóveda cifrada con Keychain y validación de desbloqueo en macOS; endurecimiento del servicio Windows, tuberías con nombre, controlador de pantalla virtual y pantalla de privacidad; verificación Ed25519 en versiones portables, confianza estricta de certificados en Android y sandbox de archivos en MCP/CLI.",
     "Correcciones clave de estabilidad multiplataforma: solucionados fallos de RemoteApp en macOS, condiciones de carrera y pacing en MiniRTC, decodificación AV1 por software y HEVC de 10 bits; corregidos pantalla de privacidad y pantallas virtuales en Windows/Linux, captura Wayland/DRM/PipeWire y captura accidental de micrófono en Linux; mejorada la sincronización D3D11/Metal y la estabilidad de Surface, servicio en primer plano, PiP y cambio de red Wi-Fi en Android.",
     "Mejoras de audio y valores predeterminados: audio del sistema actualizado a estéreo de 48 kHz con mayor tasa de bits en todas las plataformas (compatible con versiones anteriores); Android sube a 60 FPS por defecto y oculta la barra de ratón virtual al conectar por primera vez; perfeccionados el HUD de rendimiento en pantalla completa y los ajustes predeterminados de acceso desatendido.",
@@ -1332,7 +1377,12 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-39",
+    "Novidades da versão 1.7.14",
+    "Interface e configurações de desktop totalmente renovadas: configurações reorganizadas em barra lateral de 4 categorias (tela principal mais de 70% mais enxuta), barra flutuante compacta de 7 entradas, ajustes de sessão em 3 abas e 4+1 perfis inteligentes de qualidade; adição de ocultação do botão flutuante em tela cheia, 18 atalhos personalizáveis (incluindo Tecla Chefe) e pasta padrão de fallback ao arrastar e soltar arquivos.",
+    "Grande evolução de controle e áudio no Android: central de controle reformulada em 4 abas com atualização local; retorno tátil em gestos, sensibilidade e aceleração do mouse relativo, arraste com toque duplo mantido e barra dedicada de atalhos fixos; fim do conflito de captura com três dedos para abrir a barra rápida; preenchimento total em telas com recorte e reajuste automático ao girar, 3 perfis integrados de teclas para jogos com códigos de compartilhamento e mecanismo nativo AAudio estéreo 48 kHz sem bloqueios.",
+    "Reconexão automática transparente e diagnóstico proativo de engasgos: desktop e Android restabelecem quedas breves sem fechar a sessão e identificam em tempo real gargalos de rede ou codec.",
+    "Avanços em qualidade de vídeo, codecs e estabilidade: decodificação por hardware HEVC 4:4:4 de Windows para Windows habilitada; aprimoramentos em H.264 High/Main CABAC e quantização adaptativa (AQ) em GPUs dedicadas; ajustes proprietários de baixa latência no Android MediaCodec; divisão de travas de captura no macOS e reforço multiplataforma de segurança e estabilidade.",
+    "Anteriormente na versão 1.7.13-39",
     "Reforço completo de segurança: isolamento direcional na transferência de arquivos, validação LAN pré-autenticação, criptografia SRTCP e autenticação PMTU/Punch V2; fixação de certificado do atualizador, cofre criptografado no Keychain e verificação segura de desbloqueio no macOS; endurecimento de serviço, pipes nomeados, driver de tela virtual e tela de privacidade no Windows; verificação Ed25519 em versões portáteis, restrição de certificados no Android e sandbox de arquivos em MCP/CLI.",
     "Correções críticas de estabilidade multiplataforma: corrigidos captura/escala do RemoteApp no macOS, pacing e corridas do MiniRTC, decodificação AV1 por software e HEVC 10 bits; corrigidos tela de privacidade e monitores virtuais no Windows/Linux, captura Wayland/DRM/PipeWire e gravação acidental de microfone no Linux; reforçada a sincronização D3D11/Metal e a estabilidade de Surface, serviço em primeiro plano, PiP e troca de Wi-Fi no Android.",
     "Atualização de áudio e padrões de uso: áudio do sistema atualizado para estéreo 48 kHz sem limite baixo de taxa de bits em todas as plataformas (compatível com versões anteriores); Android agora usa 60 FPS por padrão com barra de mouse virtual oculta na primeira conexão; refinados o HUD de desempenho em tela cheia e os padrões de acesso autônomo no desktop.",
@@ -1480,7 +1530,12 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-39 sürümündeki yenilikler",
+    "1.7.14 sürümündeki yenilikler",
+    "Masaüstü arayüz ve ayar mimarisi yenilendi: ana ayarlar 4 kategorili yan menüye taşındı (ana görünüm %70'in üzerinde sadeleştirildi); 7 öğeli kompakt kayan çubuk, 3 sekmeli oturum ayarları ve 4+1 akıllı kalite ön ayarı eklendi. Tam ekranda kayan düğmeyi gizleme, Patron Tuşu dahil 18 özelleştirilebilir kısayol ve sürükle-bırak dosya aktarımı için varsayılan klasör yedeği kullanıma sunuldu.",
+    "Android kontrol ve ses deneyiminde büyük sıçrama: kontrol merkezi yerinde güncellenen 4 sekmeli panele yükseltildi; tüm hareketler için dokunsal geri bildirim, göreceli fare hassasiyeti/ivmesi, çift dokunup tutarak sürükleme ve ayrı yapışkan kısayol çubuğu eklendi. Üç parmak ekran görüntüsü çakışması giderilerek hızlı çubuk açma desteklendi; çentikli tam ekran ve döndürmede otomatik yeniden eşleme, paylaşım kodlu 3 dahili oyun tuş şeması ve yerel kilitsiz AAudio 48 kHz stereo düşük gecikmeli ses motoru eklendi.",
+    "Kesintisiz otomatik yeniden bağlanma ve proaktif takılma analizi: hem masaüstü hem Android istemcileri oturumdan çıkmadan kısa kopmaları otomatik olarak toparlar ve ağ veya kodek kaynaklı takılmaları anlık olarak bildirir.",
+    "Temel görüntü kalitesi, kodek ve kararlılık yükseltmesi: Windows'tan Windows'a HEVC 4:4:4 donanım çözme devreye alındı; harici GPU'larda H.264 High/Main CABAC ve uyarlanabilir niceleme (AQ) iyileştirildi; Android MediaCodec için üreticiye özel düşük gecikme desteği eklendi; macOS ekran yakalama kilitleri ayrıştırıldı ve tüm platformlarda güvenlik ve kararlılık güçlendirmeleri tamamlandı.",
+    "1.7.13-39 önceki değişiklikler",
     "Uçtan uca güvenlik güçlendirmesi: dosya aktarım yön yalıtımı, kimlik doğrulama öncesi LAN paket denetimi, SRTCP şifrelemesi ve doğrulanmış PMTU/Punch V2 koruması eklendi; macOS güncelleyici sertifika sabitleme, Keychain tabanlı şifreli kasa ve kilit açma güvenliği, Windows hizmet/adlandırılmış kanal/sanal ekran/gizlilik ekranı koruması, taşınabilir sürüm Ed25519 doğrulaması, Android sistem sertifikası kısıtlaması ve MCP/CLI dosya koruması güçlendirildi.",
     "Kararlılık ve çapraz platform düzeltmeleri: macOS RemoteApp yakalama/ölçekleme, MiniRTC zamanlama/bağlantı yarışları, AV1 yazılım çözme ve 10-bit HEVC sorunları giderildi; Windows/Linux gizlilik ve sanal ekran temizliği, Linux Wayland/DRM/PipeWire yakalama ile yanlışlıkla mikrofon kaydı engellendi; D3D11/Metal senkronizasyonu ve Android Surface, ön plan hizmeti, PiP ve Wi-Fi geçiş kararlılığı iyileştirildi.",
     "Ses ve varsayılan deneyim yükseltmesi: tüm platformlarda sistem sesi düşük bit hızı sınırı kaldırılarak 48 kHz stereoya yükseltildi (eski sürümlerle uyumlu); Android varsayılan kare hızı 60 FPS'ye çıkarıldı ve ilk bağlantıda sanal fare çubuğu varsayılan olarak gizlendi; masaüstü tam ekran performans HUD'u ve gözetimsiz erişim varsayılanları iyileştirildi.",
@@ -1628,7 +1683,12 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-39",
+    "מה חדש בגרסה 1.7.14",
+    "שדרוג מקיף של ממשק והגדרות שולחן העבודה: ההגדרות הראשיות אורגנו מחדש לסרגל צד בן 4 קטגוריות (צמצום של מעל 70% בעומס התצוגה), לצד סרגל צף קומפקטי בן 7 פריטים, הגדרות הפעלה ב-3 לשוניות ו-4+1 ערכות איכות חכמות; נוספו הסתרת הכפתור הצף במסך מלא, 18 קיצורי מקשים מותאמים אישית (כולל מקש בוס) ותיקיית ברירת מחדל לגרירת קבצים.",
+    "קפיצת מדרגה בשליטה ובשמע ב-Android: מרכז הבקרה שודרג ללוח בן 4 לשוניות עם רענון מיידי במקום; נוספו משוב רטט לכל המחוות, רגישות והאצה לעכבר יחסי, גרירה בלחיצה כפולה ממושכת וסרגל קיצורים דביקים ייעודי; בוטלה ההתנגשות בצילום מסך ב-3 אצבעות לפתיחת הסרגל המהיר; נוספו מילוי מלא סביב מגרעת והתאמה אוטומטית בסיבוב, 3 פריסות משחק מובנות עם קודי שיתוף ומנוע שמע מקומי AAudio 48 kHz סטריאו בהשהיה נמוכה.",
+    "חיבור מחדש אוטומטי חלק ואבחון גמגומים יזום: לקוחות שולחן העבודה ו-Android מתאוששים אוטומטית מניתוקים קצרים בלי לצאת מההפעלה ומציגים אבחון ברור לצווארי בקבוק ברשת או בקודק.",
+    "שדרוגי איכות וידאו, קודקים ויציבות: הופעל פענוח חומרה HEVC 4:4:4 בין Windows ל-Windows; שופרו H.264 High/Main CABAC וכימות מסתגל (AQ) בכרטיסי מסך ייעודיים; נוספו התאמות השהיה נמוכה ליצרנים ב-Android MediaCodec; פוצלו נעילות לכידת המסך ב-macOS והושלמה הקשחת אבטחה ויציבות בכל הפלטפורמות.",
+    "קודם בגרסה 1.7.13-39",
     "הקשחת אבטחה מקצה לקצה: בידוד כיוון העברת קבצים, אימות חבילות LAN לפני הזדהות, הצפנת SRTCP והגנת PMTU/Punch V2 מאומתת; חיזוק אימות התעודה בעדכון macOS, כספת סיסמאות מוצפנת מבוססת Keychain ואימות שחרור נעילה; חיזוק שירותי Windows, צינורות בעלי שם, מנהל תצוגה וירטואלית ומסך פרטיות; אימות Ed25519 לגרסאות ניידות, הגבלת תעודות אמון ב-Android ובידוד תיקיות ב-MCP/CLI.",
     "תיקוני יציבות קריטיים בכל הפלטפורמות: תוקנו לכידה ושינוי גודל ב-RemoteApp ב-macOS, תזמון ומרוצי חיבור ב-MiniRTC, פענוח AV1 תוכנתי ו-HEVC 10-bit; תוקנו מסך פרטיות ותצוגות וירטואליות ב-Windows/Linux, לכידת Wayland/DRM/PipeWire ומניעת הקלטת מיקרופון בשוגג ב-Linux; שופרו סנכרון רינדור D3D11/Metal ויציבות Surface, שירות קדמה, PiP ומעבר Wi-Fi ב-Android.",
     "שדרוג שמע וברירות מחדל: שמע המערכת בכל הפלטפורמות שודרג לסטריאו 48 kHz ללא הגבלת קצב נמוכה (תואם לאחור לגרסאות קודמות); ברירת המחדל ב-Android עלתה ל-60 FPS עם הסתרת סרגל העכבר הווירטואלי בחיבור ראשון; שופרו תצוגת הביצועים במסך מלא והגדרות ברירת המחדל לגישה ללא השגחה.",
@@ -1776,7 +1836,12 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-39",
+    "Có gì mới trong phiên bản 1.7.14",
+    "Làm mới toàn diện giao diện và cài đặt máy tính: tái cấu trúc cài đặt chính thành thanh bên 4 nhóm (giảm hơn 70% rối mắt ở màn hình chính), thanh nổi gọn 7 mục, cài đặt phiên 3 thẻ và 4+1 chế độ chất lượng thông minh; bổ sung ẩn nút nổi khi toàn màn hình, 18 phím tắt tùy chỉnh (gồm phím ẩn nhanh) và thư mục mặc định dự phòng khi kéo-thả tệp.",
+    "Nâng tầm điều khiển và âm thanh trên Android: trung tâm điều khiển nâng cấp thành bảng 4 thẻ cập nhật tại chỗ; bổ sung phản hồi rung cho mọi cử chỉ, độ nhạy và gia tốc chuột tương đối, chạm đúp giữ để kéo và thanh phím tắt dính riêng biệt; loại bỏ xung đột chụp màn hình 3 ngón để gọi thanh nhanh bằng 3 ngón; hỗ trợ tràn viền tai thỏ và tự khớp lại khi xoay màn hình, 3 bộ phím chơi game kèm mã chia sẻ cùng bộ phát âm thanh AAudio 48 kHz stereo độ trễ thấp không khóa.",
+    "Tự động kết nối lại mượt mà và chẩn đoán giật lag chủ động: cả máy tính và Android đều tự khôi phục khi mạng chập chờn mà không thoát phiên, kèm gợi ý nguyên nhân tắc nghẽn mạng hoặc codec theo thời gian thực.",
+    "Nâng cấp chất lượng hình ảnh, codec và độ ổn định: kích hoạt giải mã phần cứng HEVC 4:4:4 giữa Windows và Windows; cải thiện H.264 High/Main CABAC và lượng tử hóa thích ứng (AQ) trên GPU rời; bổ sung tối ưu độ trễ thấp theo hãng cho Android MediaCodec; tách khóa chụp màn hình trên macOS và hoàn tất gia cố bảo mật, độ ổn định đa nền tảng.",
+    "Trước đó trong bản 1.7.13-39",
     "Tăng cường bảo mật toàn diện: cô lập chiều truyền tệp, kiểm tra gói LAN trước xác thực, mã hóa SRTCP và xác thực PMTU/Punch V2; ghim chứng chỉ cập nhật, kho thông tin mã hóa bằng Keychain và xác minh mở khóa màn hình trên macOS; tăng cường bảo vệ dịch vụ Windows, đường ống đặt tên, trình điều khiển màn hình ảo và màn hình riêng tư; xác minh Ed25519 cho bản di động, siết tin cậy chứng chỉ hệ thống Android và hộp cát tệp cho MCP/CLI.",
     "Sửa lỗi ổn định trọng yếu đa nền tảng: khắc phục lỗi chụp và tỉ lệ RemoteApp trên macOS, xung đột kết nối/điều nhịp MiniRTC, giải mã phần mềm AV1 và phân tích HEVC 10-bit; sửa lỗi màn hình riêng tư và màn hình ảo Windows/Linux, cải thiện chụp Wayland/DRM/PipeWire và chặn thu nhầm micro trên Linux; tăng đồng bộ hiển thị D3D11/Metal cùng độ ổn định Surface, dịch vụ nền trước, PiP và chuyển mạng Wi-Fi trên Android.",
     "Nâng cấp âm thanh và trải nghiệm mặc định: nâng âm thanh hệ thống trên mọi nền tảng lên stereo 48 kHz không bị giới hạn tốc độ bit thấp (tương thích ngược với bản cũ); Android mặc định 60 FPS, ưu tiên giải mã phần cứng HEVC và ẩn gọn thanh chuột ảo khi kết nối lần đầu; tinh chỉnh HUD hiệu năng toàn màn hình và thiết lập truy cập không giám sát mặc định trên máy tính.",
