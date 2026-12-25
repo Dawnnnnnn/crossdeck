@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -77,7 +78,10 @@ bool PrivateDirectory(const fs::path &path) {
   return attributes != INVALID_FILE_ATTRIBUTES &&
          !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 #else
-  fs::create_directories(path.parent_path());
+  std::error_code parent_ec;
+  const auto parent = path.parent_path();
+  if (!parent.empty())
+    fs::create_directories(parent, parent_ec);
   if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST)
     return false;
   struct stat info{};
@@ -171,28 +175,110 @@ private:
 #endif
 };
 
+std::atomic<bool> g_disable_hard_link_for_test{false};
+
+bool WritePrivateTempFile(const fs::path &tmp, const std::string &text) {
+#ifdef _WIN32
+  std::ofstream out(tmp, std::ios::binary);
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  out.close();
+  return static_cast<bool>(out);
+#else
+  const int fd =
+      ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+             0600);
+  if (fd < 0)
+    return false;
+  size_t written = 0;
+  bool ok = true;
+  while (written < text.size()) {
+    const ssize_t n =
+        ::write(fd, text.data() + written, text.size() - written);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      ok = false;
+      break;
+    }
+    written += static_cast<size_t>(n);
+  }
+  if (::close(fd) != 0)
+    ok = false;
+  return ok;
+#endif
+}
+
+#ifndef _WIN32
+#if !defined(__ANDROID__)
+bool IsHardLinkUnsupportedError(const std::error_code &ec) {
+  if (!ec)
+    return false;
+  const int code = ec.value();
+  if (code == EACCES || code == EPERM || code == EXDEV || code == ENOSYS ||
+      code == EINVAL)
+    return true;
+#ifdef ENOTSUP
+  if (code == ENOTSUP)
+    return true;
+#endif
+#ifdef EOPNOTSUPP
+  if (code == EOPNOTSUPP)
+    return true;
+#endif
+  return false;
+}
+#endif
+
+bool PublishExclusiveWithLock(const fs::path &tmp, const fs::path &target) {
+  RepairLock lock(target.parent_path());
+  if (!lock.locked())
+    return false;
+  std::error_code status_ec;
+  const auto status = fs::symlink_status(target, status_ec);
+  if (status.type() != fs::file_type::not_found)
+    return false;
+  std::error_code rename_ec;
+  fs::rename(tmp, target, rename_ec);
+  return !rename_ec;
+}
+#endif
+
 // Publish only complete files. First-use writers converge on one winner.
 bool Publish(const fs::path &target, const std::string &text, bool replace) {
-  auto tmp = target.parent_path() / (Uuid() + ".tmp");
+  const auto tmp = target.parent_path() / (Uuid() + ".tmp");
   std::error_code ec;
-  std::ofstream out(tmp, std::ios::binary);
-  out.write(text.data(), text.size());
-  out.close();
   bool published = false;
-  if (out) {
+  if (WritePrivateTempFile(tmp, text)) {
 #ifdef _WIN32
     published = MoveFileExW(tmp.c_str(), target.c_str(),
-                MOVEFILE_WRITE_THROUGH |
-                    (replace ? MOVEFILE_REPLACE_EXISTING : 0));
+                            MOVEFILE_WRITE_THROUGH |
+                                (replace ? MOVEFILE_REPLACE_EXISTING : 0)) != 0;
 #else
-    if (replace)
+    if (replace) {
       fs::rename(tmp, target, ec);
-    else
-      fs::create_hard_link(tmp, target, ec);
-    published = !ec;
+      published = !ec;
+    } else {
+#if defined(__ANDROID__)
+      // Android SELinux denies link(2) for untrusted_app (always EACCES).
+      // Serialize first-use creation under RepairLock and atomically rename.
+      published = PublishExclusiveWithLock(tmp, target);
+#else
+      if (g_disable_hard_link_for_test.load(std::memory_order_acquire)) {
+        published = PublishExclusiveWithLock(tmp, target);
+      } else {
+        fs::create_hard_link(tmp, target, ec);
+        if (!ec) {
+          published = true;
+        } else if (IsHardLinkUnsupportedError(ec)) {
+          published = PublishExclusiveWithLock(tmp, target);
+        }
+      }
+#endif
+    }
 #endif
   }
-  fs::remove(tmp, ec);
+  std::error_code remove_ec;
+  fs::remove(tmp, remove_ec);
   return published;
 }
 
@@ -229,6 +315,10 @@ std::string Field(const Json &message, const char *key, const char *alphabet) {
              : "";
 }
 } // namespace
+
+void ClientDiagnostics::SetDisableHardLinkForTest(bool disable) noexcept {
+  g_disable_hard_link_for_test.store(disable, std::memory_order_release);
+}
 
 ClientDiagnostics ClientDiagnostics::Open(const char *path, const char *host,
                                           int port) {

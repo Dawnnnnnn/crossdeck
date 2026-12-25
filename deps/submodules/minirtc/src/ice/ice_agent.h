@@ -164,6 +164,13 @@ class IceAgent {
   static webrtc::EcnMarking ExtractEcnFromExtraData(
       NiceMessageExtraData* exdata);
 
+  // Experimental L4S ECN socket marking/reception is opt-in only via
+  // MINIRTC_ENABLE_EXPERIMENTAL_ECN=1. Default wire behavior is DSCP AF41
+  // Not-ECT (0x88) with nice_agent_attach_recv.
+  static bool IsExperimentalEcnEnabled();
+  static void ConfigureSocketInteractiveQos(intptr_t sock_fd, bool is_ipv6,
+                                            bool is_tcp = false);
+
   uint64_t EcnEct1RxCount() const {
     return ecn_ect1_rx_.load(std::memory_order_relaxed);
   }
@@ -554,7 +561,10 @@ class IceAgent {
 
   static void OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
                                guint component_id, guint size, gchar* buffer,
-                               NiceMessageExtraData* exdata, gpointer data);
+                               gpointer data);
+  static void OnNiceRecvExStatic(NiceAgent* agent, guint stream_id,
+                                 guint component_id, guint size, gchar* buffer,
+                                 NiceMessageExtraData* exdata, gpointer data);
   static void OnNiceStateChangedStatic(NiceAgent* agent, guint stream_id,
                                        guint component_id,
                                        NiceComponentState state, gpointer data);

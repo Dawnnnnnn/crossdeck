@@ -35,9 +35,14 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #endif
 
 #include "api/transport/network_types.h"
@@ -45,6 +50,7 @@
 #include "api/units/data_size.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
+#include "client_diagnostics.h"
 #include "congestion_control.h"
 #include "fec_decoder.h"
 #include "fec_encoder.h"
@@ -873,6 +879,115 @@ void TestEcnL4sClosedLoop() {
     EXPECT_TRUE(pacer_ecn.congestion_backoff);
     EXPECT_EQ(cc_none.L4sEcnCePackets(), 0u);
   }
+
+#if !defined(_WIN32)
+  // 2e. Verify ConfigureSocketInteractiveQos default Not-ECT (0x88, AF41) and
+  //     opt-in MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 behavior on real IPv4/IPv6
+  //     UDP and TCP sockets.
+  {
+    struct ScopedEnvGuard {
+      const char* name;
+      bool had_value = false;
+      std::string old_value;
+      explicit ScopedEnvGuard(const char* env_name) : name(env_name) {
+        if (const char* v = std::getenv(name)) {
+          had_value = true;
+          old_value = v;
+        }
+      }
+      ~ScopedEnvGuard() {
+        if (had_value) {
+          ::setenv(name, old_value.c_str(), 1);
+        } else {
+          ::unsetenv(name);
+        }
+      }
+    };
+
+    constexpr int kExpectedDefaultTos = 0x88;  // AF41 + Not-ECT
+    constexpr int kExpectedEct1Tos = 0x89;     // AF41 + ECT(1)
+    ScopedEnvGuard env_guard("MINIRTC_ENABLE_EXPERIMENTAL_ECN");
+
+    // Default (unset): UDP & TCP must stay Not-ECT (0x88) with IP_RECVTOS=0.
+    ::unsetenv("MINIRTC_ENABLE_EXPERIMENTAL_ECN");
+    EXPECT_TRUE(!IceAgent::IsExperimentalEcnEnabled());
+
+    auto check_ipv4 = [&](int sock_type, bool is_tcp, int expected_tos,
+                          int expected_recv_tos) {
+      const int fd = ::socket(AF_INET, sock_type, 0);
+      EXPECT_TRUE(fd >= 0);
+      if (fd < 0) return;
+      IceAgent::ConfigureSocketInteractiveQos(fd, /*is_ipv6=*/false, is_tcp);
+#ifdef IP_TOS
+      int tos = -1;
+      socklen_t tos_len = sizeof(tos);
+      if (::getsockopt(fd, IPPROTO_IP, IP_TOS, &tos, &tos_len) == 0) {
+        EXPECT_EQ(tos & 0xFF, expected_tos);
+        if (expected_tos == kExpectedDefaultTos) {
+          EXPECT_EQ(tos & 0x03, 0);
+        } else {
+          EXPECT_EQ(tos & 0x03, 0x01);
+        }
+      }
+#endif
+#ifdef IP_RECVTOS
+      int recv_tos = -1;
+      socklen_t recv_len = sizeof(recv_tos);
+      if (::getsockopt(fd, IPPROTO_IP, IP_RECVTOS, &recv_tos, &recv_len) == 0) {
+        EXPECT_EQ(recv_tos != 0 ? 1 : 0, expected_recv_tos);
+      }
+#endif
+      ::close(fd);
+    };
+
+    auto check_ipv6 = [&](int sock_type, bool is_tcp, int expected_tclass,
+                          int expected_recv_tclass) {
+      const int fd = ::socket(AF_INET6, sock_type, 0);
+      if (fd < 0) return;  // Host kernel may disable IPv6.
+      IceAgent::ConfigureSocketInteractiveQos(fd, /*is_ipv6=*/true, is_tcp);
+#ifdef IPV6_TCLASS
+      int tclass = -1;
+      socklen_t tc_len = sizeof(tclass);
+      if (::getsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &tclass, &tc_len) == 0) {
+        EXPECT_EQ(tclass & 0xFF, expected_tclass);
+        if (expected_tclass == kExpectedDefaultTos) {
+          EXPECT_EQ(tclass & 0x03, 0);
+        } else {
+          EXPECT_EQ(tclass & 0x03, 0x01);
+        }
+      }
+#endif
+#ifdef IPV6_RECVTCLASS
+      int recv_tc = -1;
+      socklen_t recv_len = sizeof(recv_tc);
+      if (::getsockopt(fd, IPPROTO_IPV6, IPV6_RECVTCLASS, &recv_tc,
+                       &recv_len) == 0) {
+        EXPECT_EQ(recv_tc != 0 ? 1 : 0, expected_recv_tclass);
+      }
+#endif
+      ::close(fd);
+    };
+
+    check_ipv4(SOCK_DGRAM, /*is_tcp=*/false, kExpectedDefaultTos, 0);
+    check_ipv4(SOCK_STREAM, /*is_tcp=*/true, kExpectedDefaultTos, 0);
+    check_ipv6(SOCK_DGRAM, /*is_tcp=*/false, kExpectedDefaultTos, 0);
+    check_ipv6(SOCK_STREAM, /*is_tcp=*/true, kExpectedDefaultTos, 0);
+
+    // Explicit opt-in: UDP enables ECT(1) + IP_RECVTOS/IPV6_RECVTCLASS, while
+    // TCP still stays strictly Not-ECT without RECVTOS/RECVTCLASS.
+    ::setenv("MINIRTC_ENABLE_EXPERIMENTAL_ECN", "1", 1);
+    EXPECT_TRUE(IceAgent::IsExperimentalEcnEnabled());
+    check_ipv4(SOCK_DGRAM, /*is_tcp=*/false, kExpectedEct1Tos, 1);
+    check_ipv4(SOCK_STREAM, /*is_tcp=*/true, kExpectedDefaultTos, 0);
+    check_ipv6(SOCK_DGRAM, /*is_tcp=*/false, kExpectedEct1Tos, 1);
+    check_ipv6(SOCK_STREAM, /*is_tcp=*/true, kExpectedDefaultTos, 0);
+
+    // Non-"1" values must keep ECN disabled.
+    ::setenv("MINIRTC_ENABLE_EXPERIMENTAL_ECN", "0", 1);
+    EXPECT_TRUE(!IceAgent::IsExperimentalEcnEnabled());
+    check_ipv4(SOCK_DGRAM, /*is_tcp=*/false, kExpectedDefaultTos, 0);
+  }
+#endif
 }
 
 // ============================================================================
@@ -1760,6 +1875,152 @@ void TestReadOnlyCwdLoggingResilience() {
     EXPECT_TRUE(written);
   }));
 }
+
+// ============================================================================
+// 7. ClientDiagnostics No-Hard-Link Fallback & Diagnostic Report Readback
+// ============================================================================
+
+void TestClientDiagnosticsNoHardLinkFallback() {
+  std::printf(
+      "[Test 7] ClientDiagnostics No-Hard-Link Fallback & Report Readback...\n");
+
+  struct HardLinkFlagGuard {
+    explicit HardLinkFlagGuard(bool disable) {
+      ClientDiagnostics::SetDisableHardLinkForTest(disable);
+    }
+    ~HardLinkFlagGuard() {
+      ClientDiagnostics::SetDisableHardLinkForTest(false);
+    }
+  };
+
+  std::error_code ec;
+  const auto pid_str = std::to_string(static_cast<long long>(::getpid()));
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("minirtc_diag_no_hardlink_" + pid_str);
+  std::filesystem::remove_all(root, ec);
+
+  struct CleanupGuard {
+    std::filesystem::path dir;
+    ~CleanupGuard() {
+      std::error_code cleanup_ec;
+      std::filesystem::remove_all(dir, cleanup_ec);
+    }
+  } cleanup{root};
+
+  {
+    HardLinkFlagGuard disable_hardlink(true);
+
+    // 7a. First-use ID creation without link(2), 0600 permissions, Failure()
+    //     persistence, and MiniRtcReadDiagnosticReport readback.
+    const auto diag_dir = root / "diag_primary";
+    const auto opened =
+        ClientDiagnostics::Open(diag_dir.string().c_str(), "api.crossdesk.cn", 9099);
+    EXPECT_EQ(opened.id.size(), 36u);
+    EXPECT_EQ(opened.server, std::string("api.crossdesk.cn:9099"));
+
+    // Verify exactly one .id file with 0600 mode and no leftover .tmp files.
+    size_t id_files = 0;
+    size_t tmp_files = 0;
+    std::filesystem::path id_path;
+    for (const auto& entry : std::filesystem::directory_iterator(diag_dir)) {
+      const auto ext = entry.path().extension().string();
+      if (ext == ".id") {
+        ++id_files;
+        id_path = entry.path();
+      } else if (ext == ".tmp") {
+        ++tmp_files;
+      }
+    }
+    EXPECT_EQ(id_files, 1u);
+    EXPECT_EQ(tmp_files, 0u);
+    struct stat id_st{};
+    EXPECT_EQ(::lstat(id_path.c_str(), &id_st), 0);
+    EXPECT_EQ(static_cast<unsigned>(id_st.st_mode & 0777), 0600u);
+
+    // Second Open returns the same persisted ID.
+    const auto reopened =
+        ClientDiagnostics::Open(diag_dir.string().c_str(), "api.crossdesk.cn", 9099);
+    EXPECT_EQ(reopened.id, opened.id);
+
+    // Record failure and verify last-failure.json permissions and report API.
+    opened.Failure("join", nlohmann::json{
+                               {"error_code", "REMOTE_UNAVAILABLE"},
+                               {"diagnostic_ref", "deadbeef.001-cafe"},
+                               {"request_id", "77"}});
+    const auto failure_path = diag_dir / "last-failure.json";
+    EXPECT_TRUE(std::filesystem::exists(failure_path));
+    struct stat fail_st{};
+    EXPECT_EQ(::lstat(failure_path.c_str(), &fail_st), 0);
+    EXPECT_EQ(static_cast<unsigned>(fail_st.st_mode & 0777), 0600u);
+
+    char current_buf[1024]{};
+    EXPECT_EQ(MiniRtcReadDiagnosticReport(diag_dir.string().c_str(),
+                                          "api.crossdesk.cn", 9099, false,
+                                          current_buf, sizeof(current_buf)),
+              0);
+    const auto current_json = nlohmann::json::parse(current_buf, nullptr, false);
+    EXPECT_TRUE(current_json.is_object());
+    EXPECT_EQ(current_json.value("diagnostic_id", ""), opened.id);
+    EXPECT_EQ(current_json.value("server", ""), std::string("api.crossdesk.cn:9099"));
+
+    char failure_buf[1024]{};
+    EXPECT_EQ(MiniRtcReadDiagnosticReport(diag_dir.string().c_str(),
+                                          "api.crossdesk.cn", 9099, true,
+                                          failure_buf, sizeof(failure_buf)),
+              0);
+    const auto failure_json = nlohmann::json::parse(failure_buf, nullptr, false);
+    EXPECT_TRUE(failure_json.is_object());
+    EXPECT_EQ(failure_json.value("diagnostic_id", ""), opened.id);
+    EXPECT_EQ(failure_json.value("stage", ""), std::string("join"));
+    EXPECT_EQ(failure_json.value("error_code", ""),
+              std::string("REMOTE_UNAVAILABLE"));
+    EXPECT_EQ(failure_json.value("diagnostic_ref", ""),
+              std::string("deadbeef.001-cafe"));
+    EXPECT_EQ(failure_json.value("request_id", ""), std::string("77"));
+
+    // 7b. Concurrent first-use writers under no-hard-link fallback must
+    //     converge on one single winning UUID.
+    const auto concurrent_dir = root / "diag_concurrent";
+    constexpr int kWriters = 6;
+    std::vector<std::string> ids(kWriters);
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kWriters; ++i) {
+      threads.emplace_back([i, &go, &ids, &concurrent_dir]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        ids[i] = ClientDiagnostics::Open(concurrent_dir.string().c_str(),
+                                         "api.crossdesk.cn", 9099)
+                     .id;
+      });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(ids[0].size(), 36u);
+    for (int i = 1; i < kWriters; ++i) {
+      EXPECT_EQ(ids[i], ids[0]);
+    }
+
+    // 7c. Symlink protection: pre-existing symlink at <sha256>.id must never
+    //     be overwritten or followed under no-hard-link fallback.
+    const auto symlink_dir = root / "diag_symlink";
+    EXPECT_TRUE(std::filesystem::create_directories(symlink_dir, ec));
+    EXPECT_EQ(::chmod(symlink_dir.string().c_str(), 0700), 0);
+    const auto victim = root / "victim.txt";
+    {
+      std::ofstream out(victim, std::ios::binary);
+      out << "untouched";
+    }
+    const auto link_path = symlink_dir / id_path.filename();
+    std::filesystem::create_symlink(victim, link_path, ec);
+    EXPECT_TRUE(!ec);
+    const auto blocked = ClientDiagnostics::Open(
+        symlink_dir.string().c_str(), "api.crossdesk.cn", 9099);
+    EXPECT_TRUE(blocked.id.empty());
+    EXPECT_TRUE(std::filesystem::is_symlink(link_path));
+    EXPECT_TRUE(ReadFileContains(victim, "untouched"));
+  }
+}
 #endif
 
 }  // namespace
@@ -1769,6 +2030,7 @@ int main() {
   // Run isolated fork()-based read-only CWD logging tests first while the
   // process is single-threaded and before any logger initialization occurs.
   TestReadOnlyCwdLoggingResilience();
+  TestClientDiagnosticsNoHardLinkFallback();
 #endif
   TestLockFreeSimdRsFec();
   TestEcnL4sClosedLoop();

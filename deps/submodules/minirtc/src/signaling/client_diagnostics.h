@@ -18,6 +18,7 @@ struct ClientDiagnostics {
   std::string id, server;
   static ClientDiagnostics Open(const char *directory, const char *host,
                                 int port);
+  static void SetDisableHardLinkForTest(bool disable) noexcept;
   void Failure(const char *stage, const nlohmann::json &message) const noexcept;
 };
 

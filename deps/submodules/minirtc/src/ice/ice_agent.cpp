@@ -82,101 +82,11 @@ void ClearSocketErrorCode() {
 }
 
 // Best-effort interactive video traffic class marking (DSCP AF41 = 34 << 2 =
-// 0x88, plus L4S ECT(1) = 0x01 -> 0x89; macOS/iOS WMM AC_VI via
-// SO_NET_SERVICE_TYPE) and ancillary IP_RECVTOS / IPV6_RECVTCLASS reception so
-// libnice 0.1.24 exposes incoming 2-bit ECN marks via NiceMessageExtraData.
-// Failures are silently ignored so ICE/STUN/TURN connectivity is never
-// disrupted.
-void ConfigureSocketInteractiveQos(intptr_t sock_fd, bool is_ipv6) {
-  constexpr int kDscpAf41Tos = 34 << 2;          // 0x88 (AF41, Not-ECT)
-  constexpr int kDscpAf41Ect1Tos = kDscpAf41Tos | 0x01;  // 0x89 (AF41 + ECT(1))
-#if defined(_WIN32)
-  const SOCKET s = static_cast<SOCKET>(sock_fd);
-  if (s == INVALID_SOCKET) return;
-  const int saved_err = WSAGetLastError();
-  int dscp_ecn_tos = kDscpAf41Ect1Tos;
-  int dscp_tos = kDscpAf41Tos;
-  int recv_tos = 1;
-  if (!is_ipv6) {
-#ifdef IP_TOS
-    if (::setsockopt(s, IPPROTO_IP, IP_TOS,
-                     reinterpret_cast<const char*>(&dscp_ecn_tos),
-                     static_cast<int>(sizeof(dscp_ecn_tos))) != 0) {
-      (void)::setsockopt(s, IPPROTO_IP, IP_TOS,
-                         reinterpret_cast<const char*>(&dscp_tos),
-                         static_cast<int>(sizeof(dscp_tos)));
-    }
-#endif
-#ifdef IP_RECVTOS
-    (void)::setsockopt(s, IPPROTO_IP, IP_RECVTOS,
-                       reinterpret_cast<const char*>(&recv_tos),
-                       static_cast<int>(sizeof(recv_tos)));
-#endif
-  } else {
-#ifdef IPV6_TCLASS
-    if (::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
-                     reinterpret_cast<const char*>(&dscp_ecn_tos),
-                     static_cast<int>(sizeof(dscp_ecn_tos))) != 0) {
-      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
-                         reinterpret_cast<const char*>(&dscp_tos),
-                         static_cast<int>(sizeof(dscp_tos)));
-    }
-#endif
-#ifdef IPV6_RECVTCLASS
-    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_RECVTCLASS,
-                       reinterpret_cast<const char*>(&recv_tos),
-                       static_cast<int>(sizeof(recv_tos)));
-#endif
-  }
-  (void)dscp_ecn_tos;
-  (void)dscp_tos;
-  (void)recv_tos;
-  WSASetLastError(saved_err);
-#else
-  if (sock_fd < 0) return;
-  const int s = static_cast<int>(sock_fd);
-  const int saved_errno = errno;
-#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && \
-    defined(NET_SERVICE_TYPE_VI)
-  int service_type = NET_SERVICE_TYPE_VI;
-  (void)::setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type,
-                     static_cast<socklen_t>(sizeof(service_type)));
-#endif
-  int dscp_ecn_tos = kDscpAf41Ect1Tos;
-  int dscp_tos = kDscpAf41Tos;
-  int recv_tos = 1;
-  if (!is_ipv6) {
-#ifdef IP_TOS
-    if (::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_ecn_tos,
-                     static_cast<socklen_t>(sizeof(dscp_ecn_tos))) != 0) {
-      (void)::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_tos,
-                         static_cast<socklen_t>(sizeof(dscp_tos)));
-    }
-#endif
-#ifdef IP_RECVTOS
-    (void)::setsockopt(s, IPPROTO_IP, IP_RECVTOS, &recv_tos,
-                       static_cast<socklen_t>(sizeof(recv_tos)));
-#endif
-  } else {
-#ifdef IPV6_TCLASS
-    if (::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_ecn_tos,
-                     static_cast<socklen_t>(sizeof(dscp_ecn_tos))) != 0) {
-      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_tos,
-                         static_cast<socklen_t>(sizeof(dscp_tos)));
-    }
-#endif
-#ifdef IPV6_RECVTCLASS
-    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_RECVTCLASS, &recv_tos,
-                       static_cast<socklen_t>(sizeof(recv_tos)));
-#endif
-  }
-  (void)dscp_ecn_tos;
-  (void)dscp_tos;
-  (void)recv_tos;
-  errno = saved_errno;
-#endif
-}
-
+// 0x88, Not-ECT; macOS/iOS WMM AC_VI via SO_NET_SERVICE_TYPE). Experimental
+// L4S ECT(1) marking (0x89) and ancillary IP_RECVTOS / IPV6_RECVTCLASS
+// reception are strictly opt-in via MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 on UDP
+// sockets only, never on TCP sockets. Failures are silently ignored so
+// ICE/STUN/TURN connectivity is never disrupted.
 void ConfigureTcpSocketNoDelay(intptr_t sock_fd) {
 #if defined(_WIN32)
   const SOCKET s = static_cast<SOCKET>(sock_fd);
@@ -1031,9 +941,15 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       g_object_set(agent, "force-relay", true, NULL);
     }
 
-    nice_agent_attach_recv_ex(agent, stream_id_, NICE_COMPONENT_TYPE_RTP,
-                              g_main_loop_get_context(loop),
-                              &IceAgent::OnNiceRecvStatic, this, nullptr);
+    if (IsExperimentalEcnEnabled()) {
+      nice_agent_attach_recv_ex(agent, stream_id_, NICE_COMPONENT_TYPE_RTP,
+                                g_main_loop_get_context(loop),
+                                &IceAgent::OnNiceRecvExStatic, this, nullptr);
+    } else {
+      nice_agent_attach_recv(agent, stream_id_, NICE_COMPONENT_TYPE_RTP,
+                             g_main_loop_get_context(loop),
+                             &IceAgent::OnNiceRecvStatic, this);
+    }
     StartRoamWatch();
 
     nice_inited_.store(true);
@@ -2160,7 +2076,8 @@ void IceAgent::ConfigureSocketBuffers() {
       if (sock_type == G_SOCKET_TYPE_STREAM) {
         ConfigureTcpSocketNoDelay(sock_fd);
         if (fam == G_SOCKET_FAMILY_IPV4 || fam == G_SOCKET_FAMILY_IPV6) {
-          ConfigureSocketInteractiveQos(sock_fd, fam == G_SOCKET_FAMILY_IPV6);
+          ConfigureSocketInteractiveQos(sock_fd, fam == G_SOCKET_FAMILY_IPV6,
+                                        /*is_tcp=*/true);
         }
         continue;
       }
@@ -2171,7 +2088,8 @@ void IceAgent::ConfigureSocketBuffers() {
       DisableUdpConnReset(sock_fd);
       if (fam == G_SOCKET_FAMILY_IPV4 || fam == G_SOCKET_FAMILY_IPV6) {
         SetSocketDontFragment(sock_fd, fam == G_SOCKET_FAMILY_IPV6, false);
-        ConfigureSocketInteractiveQos(sock_fd, fam == G_SOCKET_FAMILY_IPV6);
+        ConfigureSocketInteractiveQos(sock_fd, fam == G_SOCKET_FAMILY_IPV6,
+                                      /*is_tcp=*/false);
       }
       for (int option : {SO_RCVBUF, SO_SNDBUF}) {
         int current = 0;
@@ -2650,6 +2568,135 @@ bool IceAgent::ShouldUseDtls() const {
          (enable_srtp_ || punch_remote_supported_);
 }
 
+bool IceAgent::IsExperimentalEcnEnabled() {
+  const char* value = std::getenv("MINIRTC_ENABLE_EXPERIMENTAL_ECN");
+  return value && std::string_view(value) == "1";
+}
+
+void IceAgent::ConfigureSocketInteractiveQos(intptr_t sock_fd, bool is_ipv6,
+                                             bool is_tcp) {
+  constexpr int kDscpAf41Tos = 34 << 2;                  // 0x88 (AF41, Not-ECT)
+  constexpr int kDscpAf41Ect1Tos = kDscpAf41Tos | 0x01;  // 0x89 (AF41 + ECT(1))
+  const bool enable_ecn = !is_tcp && IsExperimentalEcnEnabled();
+#if defined(_WIN32)
+  const SOCKET s = static_cast<SOCKET>(sock_fd);
+  if (s == INVALID_SOCKET) return;
+  const int saved_err = WSAGetLastError();
+  int dscp_ecn_tos = kDscpAf41Ect1Tos;
+  int dscp_tos = kDscpAf41Tos;
+  int recv_tos = 1;
+  if (!is_ipv6) {
+#ifdef IP_TOS
+    if (enable_ecn) {
+      if (::setsockopt(s, IPPROTO_IP, IP_TOS,
+                       reinterpret_cast<const char*>(&dscp_ecn_tos),
+                       static_cast<int>(sizeof(dscp_ecn_tos))) != 0) {
+        (void)::setsockopt(s, IPPROTO_IP, IP_TOS,
+                           reinterpret_cast<const char*>(&dscp_tos),
+                           static_cast<int>(sizeof(dscp_tos)));
+      }
+    } else {
+      (void)::setsockopt(s, IPPROTO_IP, IP_TOS,
+                         reinterpret_cast<const char*>(&dscp_tos),
+                         static_cast<int>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IP_RECVTOS
+    if (enable_ecn) {
+      (void)::setsockopt(s, IPPROTO_IP, IP_RECVTOS,
+                         reinterpret_cast<const char*>(&recv_tos),
+                         static_cast<int>(sizeof(recv_tos)));
+    }
+#endif
+  } else {
+#ifdef IPV6_TCLASS
+    if (enable_ecn) {
+      if (::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
+                       reinterpret_cast<const char*>(&dscp_ecn_tos),
+                       static_cast<int>(sizeof(dscp_ecn_tos))) != 0) {
+        (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
+                           reinterpret_cast<const char*>(&dscp_tos),
+                           static_cast<int>(sizeof(dscp_tos)));
+      }
+    } else {
+      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
+                         reinterpret_cast<const char*>(&dscp_tos),
+                         static_cast<int>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IPV6_RECVTCLASS
+    if (enable_ecn) {
+      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_RECVTCLASS,
+                         reinterpret_cast<const char*>(&recv_tos),
+                         static_cast<int>(sizeof(recv_tos)));
+    }
+#endif
+  }
+  (void)dscp_ecn_tos;
+  (void)dscp_tos;
+  (void)recv_tos;
+  (void)enable_ecn;
+  WSASetLastError(saved_err);
+#else
+  if (sock_fd < 0) return;
+  const int s = static_cast<int>(sock_fd);
+  const int saved_errno = errno;
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && \
+    defined(NET_SERVICE_TYPE_VI)
+  int service_type = NET_SERVICE_TYPE_VI;
+  (void)::setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type,
+                     static_cast<socklen_t>(sizeof(service_type)));
+#endif
+  int dscp_ecn_tos = kDscpAf41Ect1Tos;
+  int dscp_tos = kDscpAf41Tos;
+  int recv_tos = 1;
+  if (!is_ipv6) {
+#ifdef IP_TOS
+    if (enable_ecn) {
+      if (::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_ecn_tos,
+                       static_cast<socklen_t>(sizeof(dscp_ecn_tos))) != 0) {
+        (void)::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_tos,
+                           static_cast<socklen_t>(sizeof(dscp_tos)));
+      }
+    } else {
+      (void)::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_tos,
+                         static_cast<socklen_t>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IP_RECVTOS
+    if (enable_ecn) {
+      (void)::setsockopt(s, IPPROTO_IP, IP_RECVTOS, &recv_tos,
+                         static_cast<socklen_t>(sizeof(recv_tos)));
+    }
+#endif
+  } else {
+#ifdef IPV6_TCLASS
+    if (enable_ecn) {
+      if (::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_ecn_tos,
+                       static_cast<socklen_t>(sizeof(dscp_ecn_tos))) != 0) {
+        (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_tos,
+                           static_cast<socklen_t>(sizeof(dscp_tos)));
+      }
+    } else {
+      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_tos,
+                         static_cast<socklen_t>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IPV6_RECVTCLASS
+    if (enable_ecn) {
+      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_RECVTCLASS, &recv_tos,
+                         static_cast<socklen_t>(sizeof(recv_tos)));
+    }
+#endif
+  }
+  (void)dscp_ecn_tos;
+  (void)dscp_tos;
+  (void)recv_tos;
+  (void)enable_ecn;
+  errno = saved_errno;
+#endif
+}
+
 webrtc::EcnMarking IceAgent::ExtractEcnFromExtraData(
     NiceMessageExtraData* exdata) {
   if (!exdata) return webrtc::EcnMarking::kNotEct;
@@ -2678,7 +2725,16 @@ webrtc::EcnMarking IceAgent::ExtractEcnFromExtraData(
 
 void IceAgent::OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
                                 guint component_id, guint size, gchar* buffer,
-                                NiceMessageExtraData* exdata, gpointer data) {
+                                gpointer data) {
+  IceAgent* self = reinterpret_cast<IceAgent*>(data);
+  if (!self) return;
+  self->OnNiceRecv(agent, stream_id, component_id, size, buffer,
+                   webrtc::EcnMarking::kNotEct);
+}
+
+void IceAgent::OnNiceRecvExStatic(NiceAgent* agent, guint stream_id,
+                                  guint component_id, guint size, gchar* buffer,
+                                  NiceMessageExtraData* exdata, gpointer data) {
   IceAgent* self = reinterpret_cast<IceAgent*>(data);
   if (!self) return;
   const webrtc::EcnMarking ecn = ExtractEcnFromExtraData(exdata);
