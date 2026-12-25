@@ -12,10 +12,13 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #include "autostart/autostart.h"
 #include "common/desktop_automation.h"
+#include "common/private_file.h"
 #include "config_center/config_center.h"
 #include "features/devices/port_forward_ssh_launcher.h"
 #include "platform/autostart_backend.h"
@@ -26,6 +29,8 @@
 #include "runtime/remote_app_runtime.h"
 #include "runtime/trusted_devices.h"
 #if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
 #include "platform/macos/macos_vault_core.h"
 #endif
 #if defined(__linux__) && !defined(__OHOS__)
@@ -1395,6 +1400,318 @@ bool TestMacOsVaultHardeningAndIssue5Recovery() {
 }
 #endif
 
+bool TestWindowsCredentialCacheAndMissingPathStatus() {
+  using crossdesk::private_file::HasAnyExistingCacheFile;
+  using crossdesk::private_file::IsMissingPathStatus;
+  using crossdesk::private_file::IsPathMissingOrThrow;
+  using crossdesk::private_file::ReadPrivateCacheIfPresent;
+  namespace fs = std::filesystem;
+
+  bool ok = true;
+  const std::error_code ok_ec{};
+  const std::error_code enoent_ec =
+      std::make_error_code(std::errc::no_such_file_or_directory);
+  const std::error_code eacces_ec =
+      std::make_error_code(std::errc::permission_denied);
+  const std::error_code eio_ec = std::make_error_code(std::errc::io_error);
+  const std::error_code eagain_ec =
+      std::make_error_code(std::errc::resource_unavailable_try_again);
+
+  // 0. Truth table for MSVC STL vs POSIX STL symlink_status semantics.
+  ok &= Expect(IsMissingPathStatus(fs::file_status(fs::file_type::not_found), ok_ec),
+               "POSIX not_found with empty ec must be treated as missing");
+  ok &= Expect(IsMissingPathStatus(fs::file_status(fs::file_type::not_found), enoent_ec),
+               "MSVC not_found with errc::no_such_file_or_directory must be treated as missing");
+  ok &= Expect(!IsMissingPathStatus(fs::file_status(fs::file_type::none), eacces_ec),
+               "permission_denied with file_type::none must never be treated as missing");
+  ok &= Expect(!IsMissingPathStatus(fs::file_status(fs::file_type::not_found), eacces_ec),
+               "permission_denied even with file_type::not_found must never be treated as missing");
+  ok &= Expect(!IsMissingPathStatus(fs::file_status(fs::file_type::not_found), eio_ec),
+               "I/O error must never be treated as missing");
+  ok &= Expect(!IsMissingPathStatus(fs::file_status(fs::file_type::not_found), eagain_ec),
+               "non-ENOENT error (e.g. ERROR_NOT_READY) must never be treated as missing");
+  ok &= Expect(!IsMissingPathStatus(fs::file_status(fs::file_type::regular), ok_ec) &&
+                   !IsMissingPathStatus(fs::file_status(fs::file_type::symlink), ok_ec) &&
+                   !IsMissingPathStatus(fs::file_status(fs::file_type::directory), ok_ec),
+               "existing regular/symlink/directory paths must never be treated as missing");
+
+  // Cross-check file_transfer::detail::IsMissingPathStatus matches identical semantics.
+  ok &= Expect(
+      crossdesk::file_transfer::detail::IsMissingPathStatus(
+          fs::file_status(fs::file_type::not_found), ok_ec) &&
+          crossdesk::file_transfer::detail::IsMissingPathStatus(
+              fs::file_status(fs::file_type::not_found), enoent_ec) &&
+          !crossdesk::file_transfer::detail::IsMissingPathStatus(
+              fs::file_status(fs::file_type::none), eacces_ec) &&
+          !crossdesk::file_transfer::detail::IsMissingPathStatus(
+              fs::file_status(fs::file_type::not_found), eagain_ec),
+      "file_transfer::detail::IsMissingPathStatus must enforce MSVC-safe missing semantics");
+
+#if defined(_WIN32)
+  // On Windows MSVC, verify actual Win32 ERROR_FILE_NOT_FOUND (2) and
+  // ERROR_PATH_NOT_FOUND (3) both match std::errc::no_such_file_or_directory,
+  // while ERROR_ACCESS_DENIED (5) and ERROR_NOT_READY (21) are rejected.
+  const std::error_code win_file_not_found(
+      static_cast<int>(ERROR_FILE_NOT_FOUND), std::system_category());
+  const std::error_code win_path_not_found(
+      static_cast<int>(ERROR_PATH_NOT_FOUND), std::system_category());
+  const std::error_code win_access_denied(
+      static_cast<int>(ERROR_ACCESS_DENIED), std::system_category());
+  const std::error_code win_not_ready(
+      static_cast<int>(ERROR_NOT_READY), std::system_category());
+  ok &= Expect(IsMissingPathStatus(fs::file_status(fs::file_type::not_found), win_file_not_found),
+               "Win32 ERROR_FILE_NOT_FOUND (2) must be recognized as missing");
+  ok &= Expect(IsMissingPathStatus(fs::file_status(fs::file_type::not_found), win_path_not_found),
+               "Win32 ERROR_PATH_NOT_FOUND (3) must be recognized as missing");
+  ok &= Expect(!IsMissingPathStatus(fs::file_status(fs::file_type::none), win_access_denied) &&
+                   !IsMissingPathStatus(fs::file_status(fs::file_type::not_found), win_access_denied) &&
+                   !IsMissingPathStatus(fs::file_status(fs::file_type::not_found), win_not_ready),
+               "Win32 ERROR_ACCESS_DENIED (5) and ERROR_NOT_READY (21) must not be treated as missing");
+#endif
+
+  // Helper simulating Windows SettingsManager::Load() v3 -> v2 -> v1 lookup + guard.
+  struct SimulatedEntry {
+    fs::file_type type = fs::file_type::not_found;
+    std::error_code stat_ec{};
+    std::string payload;
+    std::error_code read_ec{};
+    bool reject_non_regular = false;
+  };
+  struct LookupOutcome {
+    std::string loaded_tier;
+    std::string loaded_payload;
+    bool allowed_first_run_create = false;
+    bool threw_system_error = false;
+    std::error_code thrown_ec{};
+    bool threw_runtime_error = false;
+    int read_calls = 0;
+  };
+
+  auto run_windows_cache_lookup =
+      [&](const fs::path& cache_dir,
+          const std::unordered_map<std::string, SimulatedEntry>& entries,
+          const std::error_code& missing_ec) -> LookupOutcome {
+    LookupOutcome out;
+    auto stat_fn = [&](const fs::path& p, std::error_code& ec) -> fs::file_status {
+      const auto it = entries.find(p.filename().string());
+      if (it == entries.end()) {
+        ec = missing_ec;
+        return fs::file_status(fs::file_type::not_found);
+      }
+      ec = it->second.stat_ec;
+      return fs::file_status(it->second.type);
+    };
+    auto read_fn = [&](const fs::path& p) -> std::string {
+      ++out.read_calls;
+      const auto it = entries.find(p.filename().string());
+      if (it == entries.end()) {
+        throw std::system_error(missing_ec, "Cannot open private path");
+      }
+      if (it->second.read_ec) {
+        throw std::system_error(it->second.read_ec, "Cannot open private path");
+      }
+      if (it->second.reject_non_regular || it->second.type != fs::file_type::regular) {
+        throw std::runtime_error("Unexpected private path type");
+      }
+      return it->second.payload;
+    };
+    auto valid_payload = [](const std::string& raw, const std::string& expected_prefix) {
+      return raw.rfind(expected_prefix, 0) == 0;
+    };
+
+    try {
+      std::string raw;
+      if (ReadPrivateCacheIfPresent(cache_dir / "secure_cache_v3.enc", raw, stat_fn, read_fn) &&
+          valid_payload(raw, "V3:")) {
+        out.loaded_tier = "v3";
+        out.loaded_payload = raw;
+        return out;
+      }
+      raw.clear();
+      if (ReadPrivateCacheIfPresent(cache_dir / "secure_cache_v2.enc", raw, stat_fn, read_fn) &&
+          valid_payload(raw, "V2:")) {
+        out.loaded_tier = "v2";
+        out.loaded_payload = raw;
+        return out;
+      }
+      raw.clear();
+      if (ReadPrivateCacheIfPresent(cache_dir / "secure_cache.enc", raw, stat_fn, read_fn) &&
+          valid_payload(raw, "V1:")) {
+        out.loaded_tier = "v1";
+        out.loaded_payload = raw;
+        return out;
+      }
+      if (HasAnyExistingCacheFile(cache_dir, stat_fn)) {
+        throw std::runtime_error(
+            "Cannot read existing Windows credential cache; existing data was kept");
+      }
+      out.allowed_first_run_create = true;
+    } catch (const std::system_error& e) {
+      out.threw_system_error = true;
+      out.thrown_ec = e.code();
+    } catch (const std::runtime_error&) {
+      out.threw_runtime_error = true;
+    }
+    return out;
+  };
+
+  const fs::path fake_cache = fs::path("fake_win_cache_dir");
+
+  // Scenario 1 (Issue #5): Empty/missing cache dir with NO cache files.
+  // MSVC symlink_status returns {file_type::not_found, errc::no_such_file_or_directory}
+  // (covering both ERROR_FILE_NOT_FOUND=2 and ERROR_PATH_NOT_FOUND=3).
+  // Must NOT call private_file::Read and must allow first-run creation cleanly.
+  {
+    std::unordered_map<std::string, SimulatedEntry> files;
+    const auto res = run_windows_cache_lookup(fake_cache, files, enoent_ec);
+    ok &= Expect(res.allowed_first_run_create && !res.threw_system_error &&
+                     !res.threw_runtime_error && res.read_calls == 0,
+                 "Issue #5 scenario 1: absent v3/v2/v1 with MSVC not_found+ENOENT must allow first-run creation without calling Read");
+
+    // Simulate first-run creation persisting secure_cache_v3.enc, then re-loading.
+    files["secure_cache_v3.enc"] = {fs::file_type::regular, ok_ec, "V3:fresh-id", ok_ec, false};
+    const auto reloaded = run_windows_cache_lookup(fake_cache, files, enoent_ec);
+    ok &= Expect(reloaded.loaded_tier == "v3" && reloaded.loaded_payload == "V3:fresh-id" &&
+                     reloaded.read_calls == 1,
+                 "after first-run creation, subsequent load must read created v3 cache");
+  }
+
+  // Scenario 2: Legacy v2-only and v1-only caches with missing v3 (MSVC not_found+ENOENT).
+  // Must skip absent v3 and migrate from v2 or v1 seamlessly.
+  {
+    std::unordered_map<std::string, SimulatedEntry> v2_only;
+    v2_only["secure_cache_v2.enc"] = {fs::file_type::regular, ok_ec, "V2:legacy-id-2", ok_ec, false};
+    const auto res_v2 = run_windows_cache_lookup(fake_cache, v2_only, enoent_ec);
+    ok &= Expect(res_v2.loaded_tier == "v2" && res_v2.loaded_payload == "V2:legacy-id-2" &&
+                     !res_v2.allowed_first_run_create && res_v2.read_calls == 1,
+                 "Issue #5 scenario 2a: v2-only install must skip missing v3 and load v2 for migration");
+
+    std::unordered_map<std::string, SimulatedEntry> v1_only;
+    v1_only["secure_cache.enc"] = {fs::file_type::regular, ok_ec, "V1:legacy-id-1", ok_ec, false};
+    const auto res_v1 = run_windows_cache_lookup(fake_cache, v1_only, enoent_ec);
+    ok &= Expect(res_v1.loaded_tier == "v1" && res_v1.loaded_payload == "V1:legacy-id-1" &&
+                     !res_v1.allowed_first_run_create && res_v1.read_calls == 1,
+                 "Issue #5 scenario 2b: v1-only install must skip missing v3/v2 and load v1 for migration");
+  }
+
+  // Scenario 3: Existing cache with permission_denied, symlink, directory, or corrupt payload.
+  // Must strictly fail and NEVER fall through to first-run identity creation/overwrite.
+  {
+    // 3a. symlink_status itself fails with permission_denied.
+    std::unordered_map<std::string, SimulatedEntry> stat_denied;
+    stat_denied["secure_cache_v3.enc"] = {fs::file_type::none, eacces_ec, "", ok_ec, false};
+    const auto res_stat_denied = run_windows_cache_lookup(fake_cache, stat_denied, enoent_ec);
+    ok &= Expect(res_stat_denied.threw_system_error &&
+                     res_stat_denied.thrown_ec == std::errc::permission_denied &&
+                     !res_stat_denied.allowed_first_run_create &&
+                     res_stat_denied.read_calls == 0,
+                 "Issue #5 scenario 3a: permission_denied from symlink_status must throw and block recreation");
+
+    // 3b. symlink_status succeeds (regular), but private_file::Read hits permission_denied.
+    std::unordered_map<std::string, SimulatedEntry> read_denied;
+    read_denied["secure_cache_v3.enc"] = {fs::file_type::regular, ok_ec, "", eacces_ec, false};
+    const auto res_read_denied = run_windows_cache_lookup(fake_cache, read_denied, enoent_ec);
+    ok &= Expect(res_read_denied.threw_system_error &&
+                     res_read_denied.thrown_ec == std::errc::permission_denied &&
+                     !res_read_denied.allowed_first_run_create &&
+                     res_read_denied.read_calls == 1,
+                 "Issue #5 scenario 3b: permission_denied from private_file::Read must throw and block recreation");
+
+    // 3c. Existing cache path is a symlink or directory -> strictly rejected.
+    std::unordered_map<std::string, SimulatedEntry> symlink_cache;
+    symlink_cache["secure_cache_v3.enc"] = {fs::file_type::symlink, ok_ec, "V3:evil", ok_ec, true};
+    const auto res_symlink = run_windows_cache_lookup(fake_cache, symlink_cache, enoent_ec);
+    ok &= Expect(res_symlink.threw_runtime_error && !res_symlink.allowed_first_run_create,
+                 "Issue #5 scenario 3c: symlink cache must be rejected and never overwritten");
+
+    // 3d. Existing v3 file is corrupt -> HasAnyExistingCacheFile guard must block first-run recreation.
+    std::unordered_map<std::string, SimulatedEntry> corrupt_v3;
+    corrupt_v3["secure_cache_v3.enc"] = {fs::file_type::regular, ok_ec, "CORRUPT", ok_ec, false};
+    const auto res_corrupt = run_windows_cache_lookup(fake_cache, corrupt_v3, enoent_ec);
+    ok &= Expect(res_corrupt.threw_runtime_error && !res_corrupt.allowed_first_run_create,
+                 "Issue #5 scenario 3d: corrupt existing v3 cache must fail closed and never recreate");
+
+    // 3e. Non-ENOENT stat error paired with file_type::not_found (e.g. offline drive) must fail closed.
+    std::unordered_map<std::string, SimulatedEntry> not_ready;
+    not_ready["secure_cache_v3.enc"] = {fs::file_type::not_found, eagain_ec, "", ok_ec, false};
+    const auto res_not_ready = run_windows_cache_lookup(fake_cache, not_ready, enoent_ec);
+    ok &= Expect(res_not_ready.threw_system_error &&
+                     res_not_ready.thrown_ec == std::errc::resource_unavailable_try_again &&
+                     !res_not_ready.allowed_first_run_create,
+                 "Issue #5 scenario 3e: non-ENOENT stat error must never be mistaken for missing cache");
+  }
+
+  // 4. Real filesystem integration tests for IsPathMissingOrThrow & file_transfer helpers.
+  {
+    std::error_code ec;
+    const fs::path root =
+        fs::temp_directory_path() / "crossdeck-win-cache-stl-test";
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+
+    const fs::path missing_file = root / "secure_cache_v3.enc";
+    const fs::path missing_nested = root / "nonexistent_dir" / "secure_cache_v3.enc";
+    const fs::path regular_file = root / "existing.enc";
+    {
+      std::ofstream f(regular_file, std::ios::binary);
+      f << "hello";
+    }
+
+    ok &= Expect(IsPathMissingOrThrow(missing_file),
+                 "IsPathMissingOrThrow must return true for missing file in existing dir");
+    ok &= Expect(IsPathMissingOrThrow(missing_nested),
+                 "IsPathMissingOrThrow must return true for missing file in absent dir");
+    ok &= Expect(!IsPathMissingOrThrow(regular_file),
+                 "IsPathMissingOrThrow must return false for existing regular file");
+    ok &= Expect(crossdesk::file_transfer::detail::IsNotFound(missing_file) &&
+                     crossdesk::file_transfer::detail::IsNotFound(missing_nested) &&
+                     !crossdesk::file_transfer::detail::IsNotFound(regular_file),
+                 "file_transfer::detail::IsNotFound must classify real missing and existing files");
+    ok &= Expect(crossdesk::file_transfer::detail::IsNotSymlinkIfPresent(missing_file) &&
+                     crossdesk::file_transfer::detail::IsNotSymlinkIfPresent(regular_file),
+                 "file_transfer::detail::IsNotSymlinkIfPresent must accept missing and regular files");
+
+#if !defined(_WIN32)
+    const fs::path dangling_link = root / "dangling.enc";
+    fs::create_symlink(root / "does_not_exist_target", dangling_link, ec);
+    ok &= Expect(!ec && !IsPathMissingOrThrow(dangling_link),
+                 "IsPathMissingOrThrow must not treat dangling symlink as missing");
+    ok &= Expect(!crossdesk::file_transfer::detail::IsNotSymlinkIfPresent(dangling_link),
+                 "file_transfer::detail::IsNotSymlinkIfPresent must reject dangling symlink");
+
+    if (geteuid() != 0) {
+      const fs::path locked_dir = root / "locked";
+      fs::create_directories(locked_dir, ec);
+      {
+        std::ofstream f(locked_dir / "secure_cache_v3.enc", std::ios::binary);
+        f << "secret";
+      }
+      if (chmod(locked_dir.c_str(), 0000) == 0) {
+        bool threw_perm = false;
+        try {
+          (void)IsPathMissingOrThrow(locked_dir / "secure_cache_v3.enc");
+        } catch (const std::filesystem::filesystem_error& e) {
+          threw_perm = (e.code() == std::errc::permission_denied);
+        }
+        const bool existing_guard = HasAnyExistingCacheFile(
+            locked_dir, [](const fs::path& p, std::error_code& st_ec) {
+              return fs::symlink_status(p, st_ec);
+            });
+        (void)chmod(locked_dir.c_str(), 0700);
+        ok &= Expect(threw_perm,
+                     "IsPathMissingOrThrow must throw filesystem_error(permission_denied) on unreadable dir");
+        ok &= Expect(existing_guard,
+                     "HasAnyExistingCacheFile must fail closed on unreadable dir");
+      }
+    }
+#endif
+
+    fs::remove_all(root, ec);
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1408,6 +1725,7 @@ int main() {
   ok &= TestConfigCenterUpdateMirrorAndHudStyle();
   ok &= TestGalleryWindowStateResizableMainWindow();
   ok &= TestRemoteAppRuntimeSecurityPolicy();
+  ok &= TestWindowsCredentialCacheAndMissingPathStatus();
 #if !defined(_WIN32)
   ok &= TestMacOsVaultHardeningAndIssue5Recovery();
 #endif

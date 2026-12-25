@@ -122,7 +122,10 @@ bool IsReparsePointOrSymlink(const fs::path& path, bool must_exist = false) {
 #endif
   std::error_code ec;
   const auto status = fs::symlink_status(path, ec);
-  if (ec) return must_exist;
+  if (file_transfer::detail::IsMissingPathStatus(status, ec)) {
+    return must_exist;
+  }
+  if (ec) return true;
   return fs::is_symlink(status);
 }
 bool HasUnsafePathComponent(const std::string& name) {

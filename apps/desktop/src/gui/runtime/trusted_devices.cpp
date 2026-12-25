@@ -59,8 +59,8 @@ TrustedDevices::TrustedDevices(const std::filesystem::path& directory,
                                bool require_existing)
     : path_(directory / "devices.json") {
   private_file::EnsureDirectory(directory);
-  const bool exists = std::filesystem::symlink_status(path_).type() !=
-                      std::filesystem::file_type::not_found;
+  const bool exists = !private_file::IsPathMissingOrThrow(
+      path_, "Cannot inspect trusted device list");
   Require(exists || !require_existing,
           "Trusted device list is missing while restrictions are enabled; restore the original configuration");
   PrivateText legacy_key;

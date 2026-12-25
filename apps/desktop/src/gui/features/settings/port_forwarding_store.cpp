@@ -195,7 +195,7 @@ bool PortForwardingStore::Load(const std::filesystem::path &path) {
 
   std::error_code ec;
   const auto status = std::filesystem::symlink_status(path_, ec);
-  if (status.type() == std::filesystem::file_type::not_found) {
+  if (private_file::IsMissingPathStatus(status, ec)) {
     return true;
   }
   if (ec || status.type() != std::filesystem::file_type::regular) {

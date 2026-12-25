@@ -28,6 +28,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -300,10 +301,19 @@ FileConflictPolicyMap() noexcept {
   return overrides;
 }
 
+// MSVC STL's symlink_status(p, ec) returns file_type::not_found while setting
+// ec to ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3), both of which
+// match std::errc::no_such_file_or_directory. POSIX STLs clear ec on not_found.
+inline bool IsMissingPathStatus(std::filesystem::file_status st,
+                                const std::error_code& ec) noexcept {
+  return st.type() == std::filesystem::file_type::not_found &&
+         (!ec || ec == std::errc::no_such_file_or_directory);
+}
+
 inline bool IsNotFound(const std::filesystem::path& p) noexcept {
   std::error_code ec;
   const auto st = std::filesystem::symlink_status(p, ec);
-  return st.type() == std::filesystem::file_type::not_found;
+  return IsMissingPathStatus(st, ec);
 }
 
 inline bool IsSafeExistingDir(const std::filesystem::path& dir) noexcept {
@@ -323,7 +333,7 @@ inline bool IsSafeRegularFile(const std::filesystem::path& p) noexcept {
 inline bool IsNotSymlinkIfPresent(const std::filesystem::path& p) noexcept {
   std::error_code ec;
   const auto st = std::filesystem::symlink_status(p, ec);
-  if (st.type() == std::filesystem::file_type::not_found) return true;
+  if (IsMissingPathStatus(st, ec)) return true;
   if (ec) return false;
   return !std::filesystem::is_symlink(st);
 }

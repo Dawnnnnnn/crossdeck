@@ -691,10 +691,12 @@ struct LogCollection {
     std::error_code error;
     auto directory = fs::symlink_status(root, error);
     const auto parent = (root / stem).parent_path();
-    if (fs::is_directory(directory) && root != parent)
+    if (!error && fs::is_directory(directory) && root != parent) {
+      error.clear();
       directory = fs::symlink_status(parent, error);
-    if (!fs::is_directory(directory)) {
-      if (directory.type() != fs::file_type::not_found)
+    }
+    if (error || !fs::is_directory(directory)) {
+      if (!private_file::IsMissingPathStatus(directory, error))
         ReadFailure(prefix + stem + ".log");
       else if (expected)
         coverage += prefix + stem + ".log: missing\n";
@@ -705,8 +707,9 @@ struct LogCollection {
       const auto suffix = rotation ? "." + std::to_string(rotation) + ".log" : ".log";
       const auto name = prefix + stem + suffix;
       const auto path = root / (stem + suffix);
+      error.clear();
       const auto status = fs::symlink_status(path, error);
-      if (status.type() == fs::file_type::not_found) {
+      if (private_file::IsMissingPathStatus(status, error)) {
         if (expected && !rotation) coverage += name + ": missing\n";
         continue;
       }
@@ -714,6 +717,7 @@ struct LogCollection {
         ReadFailure(name);
         continue;
       }
+      error.clear();
       const auto size = fs::file_size(path, error);
       if (error) {
         ReadFailure(name);

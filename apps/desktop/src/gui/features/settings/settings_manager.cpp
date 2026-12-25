@@ -91,13 +91,12 @@ bool UnprotectCachePayloadWindows(const std::string &raw, void *out,
 
 bool ReadWindowsPrivateCache(const std::filesystem::path &path,
                              std::string &content) {
-  std::error_code ec;
-  const auto status = std::filesystem::symlink_status(path, ec);
-  if (!ec && status.type() == std::filesystem::file_type::not_found) {
-    return false;
-  }
-  content = private_file::Read(path);
-  return true;
+  return private_file::ReadPrivateCacheIfPresent(
+      path, content,
+      [](const std::filesystem::path &p, std::error_code &ec) {
+        return std::filesystem::symlink_status(p, ec);
+      },
+      [](const std::filesystem::path &p) { return private_file::Read(p); });
 }
 
 bool WriteWindowsProtectedCache(const std::filesystem::path &target,
@@ -335,7 +334,7 @@ SettingsManager::SettingsManager(GuiRuntime &owner) : owner_(owner) {}
 
 void SettingsManager::LoadIdentitiesLocked(bool read_only) {
   const auto path = PathFromUtf8(owner_.cache_path_) / ServerIdentities::kFile;
-  if (std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found) {
+  if (private_file::IsPathMissingOrThrow(path, "Cannot inspect server identity table")) {
     if (ServerIdentities::Migrated(cache_v2_.self_hosted_id))
       throw std::runtime_error("Missing server identity table");
     identities_ = {};
@@ -658,14 +657,10 @@ int SettingsManager::Load() {
       SecureZeroMemory(raw_v1.data(), raw_v1.size());
     }
     if (!loaded_v1) {
-      std::error_code ec;
-      const bool any_existing =
-          std::filesystem::symlink_status(cache_dir / "secure_cache_v3.enc", ec)
-                  .type() != std::filesystem::file_type::not_found ||
-          std::filesystem::symlink_status(cache_dir / "secure_cache_v2.enc", ec)
-                  .type() != std::filesystem::file_type::not_found ||
-          std::filesystem::symlink_status(cache_dir / "secure_cache.enc", ec)
-                  .type() != std::filesystem::file_type::not_found;
+      const bool any_existing = private_file::HasAnyExistingCacheFile(
+          cache_dir, [](const std::filesystem::path &p, std::error_code &ec) {
+            return std::filesystem::symlink_status(p, ec);
+          });
       if (any_existing) {
         throw std::runtime_error(
             "Cannot read existing Windows credential cache; existing data was kept");

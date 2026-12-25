@@ -73,8 +73,10 @@ void Validate(const nlohmann::json& document) {
 
 std::optional<nlohmann::json> ReadLocked(const std::filesystem::path& directory) {
   const auto path = directory / "identity.json";
-  if (std::filesystem::symlink_status(path).type() ==
-      std::filesystem::file_type::not_found) return std::nullopt;
+  if (private_file::IsPathMissingOrThrow(
+          path, "Cannot inspect device identity store")) {
+    return std::nullopt;
+  }
   PrivateText text{private_file::Read(path)};
   auto saved = nlohmann::json::parse(text.value, nullptr, false);
   Require(!saved.is_discarded());

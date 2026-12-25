@@ -13,6 +13,7 @@
 #include <fstream>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -208,6 +209,15 @@ bool WritePrivateTempFile(const fs::path &tmp, const std::string &text) {
 #endif
 }
 
+// MSVC STL's symlink_status(p, ec) returns file_type::not_found while setting
+// ec to ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3), both of which
+// match std::errc::no_such_file_or_directory. POSIX STLs clear ec on not_found.
+bool IsMissingPathStatus(fs::file_status status,
+                         const std::error_code &ec) noexcept {
+  return status.type() == fs::file_type::not_found &&
+         (!ec || ec == std::errc::no_such_file_or_directory);
+}
+
 #ifndef _WIN32
 #if !defined(__ANDROID__)
 bool IsHardLinkUnsupportedError(const std::error_code &ec) {
@@ -235,7 +245,7 @@ bool PublishExclusiveWithLock(const fs::path &tmp, const fs::path &target) {
     return false;
   std::error_code status_ec;
   const auto status = fs::symlink_status(target, status_ec);
-  if (status.type() != fs::file_type::not_found)
+  if (!IsMissingPathStatus(status, status_ec))
     return false;
   std::error_code rename_ec;
   fs::rename(tmp, target, rename_ec);
@@ -283,8 +293,12 @@ bool Publish(const fs::path &target, const std::string &text, bool replace) {
 }
 
 std::string LoadId(const fs::path &file) {
-  if (fs::symlink_status(file).type() == fs::file_type::not_found)
+  std::error_code status_ec;
+  const auto status = fs::symlink_status(file, status_ec);
+  if (IsMissingPathStatus(status, status_ec))
     Publish(file, Uuid(), false);
+  else if (status_ec)
+    return {};
   auto id = Read(file, 36);
   if (!id || ValidId(*id)) return id.value_or("");
 
