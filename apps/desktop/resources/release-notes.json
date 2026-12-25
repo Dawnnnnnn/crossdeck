@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-38 更新内容",
+    "1.7.13-39 更新内容",
+    "全栈安全加固：强化文件传输方向隔离、局域网直连认证前报文校验、RTCP 加密（SRTCP）与带内 PMTU/Punch V2 鉴权防护；加固 macOS 更新器证书指纹钉扎、Keychain 根密钥加密凭据库与锁屏聚焦安全校验；强化 Windows 服务、命名管道、虚拟屏驱动与隐私屏安全层级；补齐便携版 Ed25519 更新校验、Android 系统证书信任收敛与更新包校验，以及 MCP/CLI 文件根目录沙盒与凭据防泄漏。",
+    "稳定性与跨平台关键修复：修复 macOS 单控应用（RemoteApp）窗口捕获与缩放异常，解决 MiniRTC 帧发送节拍、连接竞态、AV1 软解排空与 10-bit HEVC 解析问题；修复 Windows/Linux 隐私屏与虚拟屏残留及分辨率/DPI 还原缺陷，修复 Linux Wayland/DRM/PipeWire 采集与无系统音频时防误录麦克风问题；加固 Windows D3D11 与 macOS Metal 多线程渲染同步，并修复 Android Surface 销毁、前台服务保活、画中画（PiP）息屏及 Wi-Fi/蜂窝切换恢复问题。",
+    "音画与默认体验升级：全平台系统音频升级为 48 kHz 立体声并解除低码率限制（自动兼容旧版单声道）；Android 移动端默认帧率提升至 60 FPS，自动编码优先硬件 HEVC 解码，并默认精简首次连接时的虚拟鼠标操作栏；优化桌面端全屏状态性能浮窗展示与默认无人值守设置。",
+    "1.7.13-38 历史更新",
     "全面修复单控应用（RemoteApp）模式下菜单、保存确认弹窗与文件打开/保存对话框无法显示或点击失效的问题（Windows + macOS 双端同步支持）：Windows 端新增目标窗口家族追踪与同设备 D3D11 多窗 GPU 零拷贝合成器（支持 Win11 新版记事本 XAML 菜单、经典 Win32 下拉菜单、关闭保存提示框与「文件 → 打开/保存」系统对话框及其二级菜单，无弹窗常态 100% 保持原 WGC 零拷贝零额外开销）；macOS 端同步支持同应用弹出菜单、Sheet 与文件选择面板动态捕获。",
     "根治单控应用弹窗交互与视口漂移隐患：修复点击菜单或子对话框时宿主机强行将焦点拉回主窗口导致菜单瞬间关闭的问题，以及点击弹窗顶部被误判为主窗标题栏拖动的问题；实现每帧原子几何边界同步与 150ms 退出防抖，控制端在弹窗期间自动抑制反向拉伸远端主窗并在画布向左/上扩展时自动锚定平移，确保主窗原地稳定、弹窗丝滑浮现且点击 1px 精准。",
     "1.7.13-37 历史更新",
@@ -144,7 +148,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-38",
+    "What’s New in 1.7.13-39",
+    "Full-stack security hardening: enforced directional file-transfer isolation, pre-auth LAN packet validation, negotiated SRTCP encryption, and authenticated in-band PMTU/Punch V2 protection; hardened macOS updater certificate pinning, Keychain-rooted encrypted credential vault, and lock-screen secure-input verification; strengthened Windows service, named-pipe, virtual display driver, and privacy-screen isolation; added Ed25519 manifest verification for portable builds, tightened Android system-CA trust and update verification, and enforced MCP/CLI file-root sandboxing and credential hygiene.",
+    "Core stability and cross-platform fixes: resolved macOS RemoteApp capture and scaling issues along with MiniRTC pacing, connection races, AV1 software decoder draining, and 10-bit HEVC parsing; fixed Windows/Linux privacy-screen and virtual-display cleanup plus resolution/DPI restoration, and resolved Linux Wayland/DRM/PipeWire capture issues while preventing unintended microphone fallback; hardened Windows D3D11 and macOS Metal render synchronization, and fixed Android Surface teardown, foreground-service lifecycle, PiP screen-off retention, and Wi-Fi/cellular handover recovery.",
+    "Audio and default experience upgrades: upgraded system audio across all platforms to 48 kHz stereo with unlocked music/media bitrates (with seamless mono fallback for older peers); raised Android default frame rate to 60 FPS with hardware HEVC auto-decode priority and a cleaner first-connect view with the virtual mouse bar hidden by default; refined the desktop fullscreen status HUD and unattended access defaults.",
+    "Earlier in 1.7.13-38",
     "Fixed missing menus, save-confirmation prompts, and Open/Save file dialogs in single-application (RemoteApp) mode across Windows and macOS: Windows now tracks the target window family with a same-device D3D11 GPU zero-copy multi-window compositor covering modern Win11 Notepad XAML menus, classic Win32 menus, modal save dialogs, and system file pickers (while short-circuiting to zero-overhead single-window WGC whenever no popups are open); macOS adds dynamic capture for associated menus, sheets, and Open/Save panels.",
     "Eliminated RemoteApp popup interaction and viewport glitches: prevented host focus-stealing from dismissing open menus or covering dialogs, stopped title-bar hit-testing from hijacking clicks on overlapping popups, bound composite frame bounds atomically per frame with 150ms exit debounce, and anchored controller windows while suppressing unintended remote ResizeWindow feedback during popups.",
     "Earlier in 1.7.13-37",
@@ -288,7 +296,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-38 更新內容",
+    "1.7.13-39 更新內容",
+    "全端安全加固：強化檔案傳輸方向隔離、區域網路直連驗證前封包校驗、RTCP 加密（SRTCP）與帶內 PMTU/Punch V2 鑑權防護；加固 macOS 更新器憑證指紋釘扎、Keychain 根金鑰加密憑據庫與鎖定畫面聚焦安全校驗；強化 Windows 服務、命名管道、虛擬顯示驅動與隱私屏安全層級；補齊可攜版 Ed25519 更新校驗、Android 系統憑證信任收斂，以及 MCP/CLI 檔案根目錄沙盒與憑據防外洩。",
+    "穩定性與跨平台關鍵修復：修復 macOS 單控應用（RemoteApp）視窗擷取與縮放異常，解決 MiniRTC 發送節拍、連線競態、AV1 軟體解碼排空與 10-bit HEVC 解析問題；修復 Windows/Linux 隱私屏與虛擬顯示殘留及解析度/DPI 還原缺陷，修復 Linux Wayland/DRM/PipeWire 擷取並防止誤錄麥克風；加固 Windows D3D11 與 macOS Metal 多執行緒渲染同步，並修復 Android Surface 銷毀、前景服務保活、子母畫面（PiP）息屏與 Wi-Fi 切換恢復問題。",
+    "音畫與預設體驗升級：全平台系統音訊升級為 48 kHz 立體聲並解除低位元率限制（相容舊版單聲道）；Android 行動端預設幀率提升至 60 FPS，自動編碼優先硬體 HEVC 解碼，並預設精簡首次連線的虛擬滑鼠列；最佳化桌面端全螢幕效能浮窗與預設無人值守設定。",
+    "1.7.13-38 歷史更新",
     "全面修復單控應用（RemoteApp）模式下選單、儲存確認彈窗與檔案開啟/儲存對話方塊無法顯示或點擊失效的問題（Windows + macOS 雙端支援）：Windows 端新增目標視窗家族追蹤與同裝置 D3D11 多視窗 GPU 零拷貝合成器（支援 Win11 記事本 XAML 選單、經典選單、關閉儲存提示與系統檔案選擇器，無彈窗常態零額外開銷）；macOS 端同步支援彈出選單、Sheet 與檔案面板動態擷取。",
     "根治單控應用彈窗互動與視口偏移：修復點擊選單或對話方塊時焦點被強行拉回主視窗導致選單瞬間關閉、以及點擊彈窗頂部誤判標題列拖曳的問題；實現逐幀原子幾何同步與控制端防拉伸錨定平移，確保主視窗原地穩定、彈窗點擊精準。",
     "1.7.13-37 歷史更新",
@@ -432,7 +444,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-38",
+    "Что нового в версии 1.7.13-39",
+    "Комплексное усиление безопасности: добавлены изоляция направления передачи файлов, проверка пакетов LAN до аутентификации, шифрование SRTCP и проверка подлинности PMTU/Punch V2; усилены проверка сертификата обновлений, хранилище учётных данных на базе Keychain и контроль разблокировки на macOS; укреплены службы, именованные каналы, виртуальный дисплей и экран конфиденциальности Windows; добавлена проверка Ed25519 для портативных сборок, ограничено доверие сертификатам на Android и усилена песочница MCP/CLI.",
+    "Ключевые исправления стабильности на всех платформах: исправлены захват и масштабирование RemoteApp на macOS, гонки в MiniRTC, программное декодирование AV1 и разбор 10-bit HEVC; устранены проблемы с экраном конфиденциальности и виртуальными дисплеями Windows/Linux, захватом Wayland/DRM/PipeWire и случайной записью микрофона на Linux; улучшена синхронизация рендеринга D3D11 и Metal, а также работа Surface, фоновой службы, PiP и переключения Wi-Fi на Android.",
+    "Улучшение звука и настроек по умолчанию: системный звук на всех платформах обновлён до стерео 48 кГц с повышенным битрейтом (совместим со старыми клиентами); на Android частота кадров по умолчанию увеличена до 60 FPS и скрыта лишняя панель виртуальной мыши при первом подключении; улучшены полноэкранный HUD производительности и настройки автоматического доступа на ПК.",
+    "Ранее в 1.7.13-38",
     "Исправлено отображение и работа меню, диалогов сохранения и окон открытия/сохранения файлов в режиме одного приложения (RemoteApp) на Windows и macOS: в Windows добавлено отслеживание семейства окон и многооконный GPU-композитор D3D11 zero-copy (меню Win11 Блокнота XAML, классические меню, модальные окна и диалоги файлов с нулевыми накладными расходами при отсутствии всплывающих окон); на macOS добавлен динамический захват меню, листов и панелей файлов.",
     "Устранены перехват фокуса, закрывающий меню, и ложное перетаскивание заголовка при клике по всплывающим окнам; добавлена покадровая синхронизация границ и фиксация положения окна клиента без нежелательного изменения размера удалённого приложения.",
     "Ранее в 1.7.13-37",
@@ -576,6 +592,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-39 の更新内容",
+    "全プラットフォームのセキュリティを強化：ファイル転送の方向分離、LAN 認証前パケット検証、SRTCP 暗号化および PMTU/Punch V2 認証保護を実装。macOS のアップデータ証明書ピン留め・Keychain ルート暗号化保管庫・ロック解除時の入力検証、Windows サービス／名前付きパイプ／仮想ディスプレイ／プライバシー画面の保護、ポータブル版の Ed25519 署名検証、Android のシステム証明書限定、MCP/CLI のファイルルート制限と認証情報保護を強化しました。",
+    "安定性とクロスプラットフォームの重要な修正：macOS の RemoteApp 取得・拡大縮小、MiniRTC のペーシング／接続競合／AV1 ソフト復号／10-bit HEVC 解析を修正。Windows/Linux のプライバシー画面・仮想ディスプレイ・解像度／DPI 復元、Linux Wayland/DRM/PipeWire キャプチャとマイク誤録音を防止。D3D11/Metal の描画同期、Android の Surface 破棄・フォアグラウンドサービス・PiP・Wi-Fi 切替復旧を改善しました。",
+    "音質と初期設定の体験を向上：全プラットフォームのシステム音声を 48 kHz ステレオへアップグレードし低ビットレート制限を解除（旧バージョンとの互換性維持）。Android の標準フレームレートを 60 FPS に引き上げ初回接続時の仮想マウスバーを簡素化し、デスクトップの全画面ステータス HUD と無人アクセス初期設定を最適化しました。",
     "1.7.13-38 の更新内容",
     "単一アプリ操作（RemoteApp）モードでメニュー・保存確認ダイアログ・ファイルを開く／保存ダイアログが表示されない問題を Windows・macOS 両方で根本修正：Windows にウィンドウファミリー追跡と同一 D3D11 デバイス GPU ゼロコピー合成を追加（Win11 メモ帳の XAML メニュー、従来メニュー、モーダル保存ダイアログ、ファイル選択ダイアログに対応し、通常時はゼロオーバーヘッドを維持）；macOS でも関連メニュー・シート・ファイルパネルの動的キャプチャに対応しました。",
     "ポップアップ操作と表示ずれを解消：メニューやダイアログ操作時にメインウィンドウへフォーカスを奪ってメニューが閉じる問題とタイトルバードラッグ誤判定を修正し、フレーム単位の幾何同期およびポップアップ表示中の誤リサイズ抑止・アンカー補正を追加しました。",
@@ -720,7 +740,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-38 업데이트 내용",
+    "1.7.13-39 업데이트 내용",
+    "전반적인 보안 강화: 파일 전송 방향 격리, LAN 인증 전 패킷 검증, SRTCP 암호화 및 PMTU/Punch V2 인증 보호를 적용했습니다. macOS 업데이터 인증서 고정·Keychain 기반 자격 증명 저장소·잠금 해제 보안 검증, Windows 서비스/네임드 파이프/가상 디스플레이/프라이버시 화면 보호, 포터블 버전 Ed25519 검증, Android 시스템 인증서 신뢰 제한 및 MCP/CLI 파일 샌드박스를 강화했습니다.",
+    "안정성 및 크로스 플랫폼 핵심 수정: macOS RemoteApp 캡처·스케일링과 MiniRTC 페이싱/연결 경합/AV1 소프트 디코딩/10-bit HEVC 파싱 오류를 수정했습니다. Windows/Linux 프라이버시 화면·가상 디스플레이 정리 및 Linux Wayland/DRM/PipeWire 캡처와 마이크 오녹음 방지, D3D11/Metal 렌더링 동기화, Android Surface 해제·포그라운드 서비스·PiP·Wi-Fi 전환 복구를 개선했습니다.",
+    "오디오 및 기본 사용성 업그레이드: 모든 플랫폼의 시스템 오디오를 48 kHz 스테레오로 업그레이드하고 저비트레이트 제한을 해제했습니다(구버전 모노 호환 유지). Android 기본 프레임률을 60 FPS로 높이고 첫 연결 시 가상 마우스 바를 기본 숨김 처리했으며, 데스크톱 전체 화면 성능 HUD와 무인 접속 기본 설정을 개선했습니다.",
+    "1.7.13-38 이전 업데이트",
     "단일 앱 원격 제어(RemoteApp) 모드에서 메뉴, 저장 확인 창, 파일 열기/저장 대화상자가 표시되지 않던 문제를 Windows 및 macOS에서 전면 수정했습니다: Windows에 대상 창 패밀리 추적 및 동일 D3D11 GPU 제로카피 다중 창 합성기를 도입(Win11 메모장 XAML 메뉴, 기존 메뉴, 저장 팝업, 파일 선택기 지원, 팝업이 없을 때는 오버헤드 0 유지)하고 macOS에서도 관련 메뉴·시트·파일 패널 동적 캡처를 지원합니다.",
     "팝업 상호작용 및 뷰포트 흔들림을 해결했습니다: 메뉴 클릭 시 메인 창으로 포커스를 빼앗겨 메뉴가 즉시 닫히는 문제와 제목 표시줄 드래그 오작동을 수정하고, 프레임별 원자적 경계 동기화 및 팝업 중 원격 리사이즈 억제·위치 고정 기능을 추가했습니다.",
     "1.7.13-37 이전 업데이트",
@@ -864,7 +888,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-38",
+    "Neuerungen in 1.7.13-39",
+    "Umfassende Sicherheitshärtung: Richtungsisolierung bei der Dateiübertragung, Vorab-Validierung von LAN-Paketen, SRTCP-Verschlüsselung sowie authentifizierter PMTU-/Punch-V2-Schutz; Zertifikat-Pinning, Keychain-gesicherter Tresor und sichere Entsperrprüfung unter macOS; Härtung von Windows-Dienst, Named Pipes, virtuellem Displaytreiber und Privatsphäre-Bildschirm; Ed25519-Prüfung für portable Builds, strengere Android-Zertifikatsprüfung sowie MCP-/CLI-Dateisandbox.",
+    "Wichtige Stabilitäts- und Plattformkorrekturen: Probleme bei macOS RemoteApp, MiniRTC-Pacing/Verbindungsrennen, AV1-Softwaredekodierung und 10-Bit-HEVC behoben; Bereinigung von Privatsphäre- und virtuellen Displays unter Windows/Linux sowie Linux Wayland/DRM/PipeWire-Aufnahme und ungewollter Mikrofon-Fallback korrigiert; D3D11-/Metal-Synchronisation sowie Android-Surface, Vordergrunddienst, PiP und WLAN-Wechsel stabilisiert.",
+    "Audio- und Standard-Upgrades: Systemaudio auf allen Plattformen auf 48 kHz Stereo mit höherer Bitrate aufgerüstet (kompatibel mit älteren Versionen); Android nutzt standardmäßig 60 FPS und blendet die virtuelle Mausleiste beim Erststart aus; Vollbild-Leistungs-HUD und Standardeinstellungen für unbeaufsichtigten Zugriff auf dem Desktop verbessert.",
+    "Früher in 1.7.13-38",
     "Fehlende Menüs, Speichern-Abfragen und Datei-Öffnen/Speichern-Dialoge im Einzelanwendungsmodus (RemoteApp) unter Windows und macOS behoben: Windows verfolgt nun die Fensterfamilie über einen D3D11-GPU-Zero-Copy-Mehrfenster-Compositor (Win11-Notepad-XAML-Menüs, klassische Menüs, modale Dialoge und Dateiauswahl bei null Zusatzaufwand im Normalbetrieb); macOS erfasst nun dynamisch zugehörige Menüs, Sheets und Dateipanels.",
     "Interaktions- und Viewport-Probleme bei Popups behoben: Kein Fokus-Entzug mehr, der offene Menüs schließt, kein versehentliches Titelleisten-Ziehen über Dialogen, atomare Frame-Grenzen-Synchronisierung sowie Verankerung ohne unerwünschtes Vergrößern des entfernten Hauptfensters.",
     "Früher in 1.7.13-37",
@@ -1008,7 +1036,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-38",
+    "Nouveautés de la 1.7.13-39",
+    "Renforcement complet de la sécurité : isolation directionnelle du transfert de fichiers, validation LAN avant authentification, chiffrement SRTCP et authentification PMTU/Punch V2 ; épinglage de certificat de mise à jour, coffre chiffré par Keychain et vérification du déverrouillage sur macOS ; durcissement du service Windows, des tubes nommés, du pilote d'écran virtuel et de l'écran de confidentialité ; vérification Ed25519 des versions portables, certificats système Android et bac à sable MCP/CLI.",
+    "Corrections majeures de stabilité multiplateforme : résolution des problèmes de capture/mise à l'échelle RemoteApp sur macOS, du pacing et des courses MiniRTC, du décodage logiciel AV1 et du HEVC 10 bits ; correctifs pour l'écran de confidentialité et les écrans virtuels Windows/Linux, la capture Wayland/DRM/PipeWire et le repli micro involontaire sous Linux ; synchronisation D3D11/Metal ainsi que Surface, service au premier plan, PiP et bascule Wi-Fi sur Android.",
+    "Audio et expérience par défaut améliorés : passage de l'audio système en stéréo 48 kHz sans bridage bas débit sur toutes les plateformes (compatible avec les anciennes versions) ; fréquence par défaut portée à 60 FPS sur Android avec barre de souris virtuelle masquée à la première connexion ; optimisation du HUD plein écran et des réglages d'accès sans surveillance sur ordinateur.",
+    "Précédemment dans 1.7.13-38",
     "Correction des menus, invites d’enregistrement et boîtes de dialogue Ouvrir/Enregistrer invisibles en mode application unique (RemoteApp) sur Windows et macOS : Windows suit désormais la famille de fenêtres avec un compositeur GPU D3D11 zéro-copie (menus XAML du Bloc-notes Win11, menus classiques, boîtes modales et sélecteurs de fichiers, avec zéro surcoût sans popup) ; macOS capture dynamiquement les menus, feuilles et panneaux de fichiers associés.",
     "Suppression des bugs d’interaction et de décalage lors des popups : fin du vol de focus refermant les menus, fin des faux glissements de barre de titre sur les dialogues, synchronisation atomique des limites par image et ancrage du client sans redimensionnement intempestif.",
     "Précédemment dans 1.7.13-37",
@@ -1152,7 +1184,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-38",
+    "Novedades de la versión 1.7.13-39",
+    "Refuerzo integral de seguridad: aislamiento direccional en transferencia de archivos, validación LAN previa a la autenticación, cifrado SRTCP y protección autenticada PMTU/Punch V2; fijación de certificados, bóveda cifrada con Keychain y validación de desbloqueo en macOS; endurecimiento del servicio Windows, tuberías con nombre, controlador de pantalla virtual y pantalla de privacidad; verificación Ed25519 en versiones portables, confianza estricta de certificados en Android y sandbox de archivos en MCP/CLI.",
+    "Correcciones clave de estabilidad multiplataforma: solucionados fallos de RemoteApp en macOS, condiciones de carrera y pacing en MiniRTC, decodificación AV1 por software y HEVC de 10 bits; corregidos pantalla de privacidad y pantallas virtuales en Windows/Linux, captura Wayland/DRM/PipeWire y captura accidental de micrófono en Linux; mejorada la sincronización D3D11/Metal y la estabilidad de Surface, servicio en primer plano, PiP y cambio de red Wi-Fi en Android.",
+    "Mejoras de audio y valores predeterminados: audio del sistema actualizado a estéreo de 48 kHz con mayor tasa de bits en todas las plataformas (compatible con versiones anteriores); Android sube a 60 FPS por defecto y oculta la barra de ratón virtual al conectar por primera vez; perfeccionados el HUD de rendimiento en pantalla completa y los ajustes predeterminados de acceso desatendido.",
+    "Anteriormente en 1.7.13-38",
     "Solucionados los menús, avisos de guardado y diálogos Abrir/Guardar invisibles en modo aplicación única (RemoteApp) en Windows y macOS: Windows ahora rastrea la familia de ventanas con un compositor GPU D3D11 zero-copy (menús XAML del Bloc de notas en Win11, menús clásicos, diálogos modales y selectores de archivos, con coste cero sin ventanas emergentes); macOS captura dinámicamente menús, hojas y paneles de archivos asociados.",
     "Corregidos el robo de foco que cerraba menús al hacer clic y la detección errónea de arrastre en la barra de título sobre diálogos; sincronización atómica de límites por fotograma y anclaje de ventana sin redimensionar por error la aplicación remota.",
     "Anteriormente en 1.7.13-37",
@@ -1296,7 +1332,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-38",
+    "Novidades da versão 1.7.13-39",
+    "Reforço completo de segurança: isolamento direcional na transferência de arquivos, validação LAN pré-autenticação, criptografia SRTCP e autenticação PMTU/Punch V2; fixação de certificado do atualizador, cofre criptografado no Keychain e verificação segura de desbloqueio no macOS; endurecimento de serviço, pipes nomeados, driver de tela virtual e tela de privacidade no Windows; verificação Ed25519 em versões portáteis, restrição de certificados no Android e sandbox de arquivos em MCP/CLI.",
+    "Correções críticas de estabilidade multiplataforma: corrigidos captura/escala do RemoteApp no macOS, pacing e corridas do MiniRTC, decodificação AV1 por software e HEVC 10 bits; corrigidos tela de privacidade e monitores virtuais no Windows/Linux, captura Wayland/DRM/PipeWire e gravação acidental de microfone no Linux; reforçada a sincronização D3D11/Metal e a estabilidade de Surface, serviço em primeiro plano, PiP e troca de Wi-Fi no Android.",
+    "Atualização de áudio e padrões de uso: áudio do sistema atualizado para estéreo 48 kHz sem limite baixo de taxa de bits em todas as plataformas (compatível com versões anteriores); Android agora usa 60 FPS por padrão com barra de mouse virtual oculta na primeira conexão; refinados o HUD de desempenho em tela cheia e os padrões de acesso autônomo no desktop.",
+    "Anteriormente na versão 1.7.13-38",
     "Corrigidos menus, avisos de salvamento e caixas de diálogo Abrir/Salvar invisíveis no modo aplicativo único (RemoteApp) no Windows e macOS: o Windows agora acompanha toda a família de janelas com um compositor GPU D3D11 zero-copy (menus XAML do Bloco de Notas no Win11, menus clássicos, modais e seletores de arquivos, com sobrecarga zero sem popups); o macOS captura dinamicamente menus, sheets e painéis de arquivos associados.",
     "Eliminados roubo de foco que fechava menus ao clicar e arrasto acidental da barra de título sobre diálogos; sincronização atômica dos limites por quadro e ancoragem no cliente sem redimensionar indevidamente a janela remota.",
     "Anteriormente na versão 1.7.13-37",
@@ -1440,7 +1480,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-38 sürümündeki yenilikler",
+    "1.7.13-39 sürümündeki yenilikler",
+    "Uçtan uca güvenlik güçlendirmesi: dosya aktarım yön yalıtımı, kimlik doğrulama öncesi LAN paket denetimi, SRTCP şifrelemesi ve doğrulanmış PMTU/Punch V2 koruması eklendi; macOS güncelleyici sertifika sabitleme, Keychain tabanlı şifreli kasa ve kilit açma güvenliği, Windows hizmet/adlandırılmış kanal/sanal ekran/gizlilik ekranı koruması, taşınabilir sürüm Ed25519 doğrulaması, Android sistem sertifikası kısıtlaması ve MCP/CLI dosya koruması güçlendirildi.",
+    "Kararlılık ve çapraz platform düzeltmeleri: macOS RemoteApp yakalama/ölçekleme, MiniRTC zamanlama/bağlantı yarışları, AV1 yazılım çözme ve 10-bit HEVC sorunları giderildi; Windows/Linux gizlilik ve sanal ekran temizliği, Linux Wayland/DRM/PipeWire yakalama ile yanlışlıkla mikrofon kaydı engellendi; D3D11/Metal senkronizasyonu ve Android Surface, ön plan hizmeti, PiP ve Wi-Fi geçiş kararlılığı iyileştirildi.",
+    "Ses ve varsayılan deneyim yükseltmesi: tüm platformlarda sistem sesi düşük bit hızı sınırı kaldırılarak 48 kHz stereoya yükseltildi (eski sürümlerle uyumlu); Android varsayılan kare hızı 60 FPS'ye çıkarıldı ve ilk bağlantıda sanal fare çubuğu varsayılan olarak gizlendi; masaüstü tam ekran performans HUD'u ve gözetimsiz erişim varsayılanları iyileştirildi.",
+    "1.7.13-38 önceki değişiklikler",
     "Windows ve macOS'ta tek uygulama (RemoteApp) modunda görünmeyen menüler, kaydetme onayları ve Dosya Aç/Kaydet iletişim kutuları düzeltildi: Windows artık pencere ailesini aynı cihaz D3D11 GPU sıfır kopya birleştiriciyle yakalıyor (Win11 Not Defteri XAML menüleri, klasik menüler, modal pencereler ve dosya seçiciler; açılır pencere yokken sıfır ek yük); macOS ise ilişkili menü, sayfa ve dosya panellerini dinamik olarak yakalıyor.",
     "Açılır pencere tıklamalarında menüyü kapatan odak çalma ve başlık çubuğu sürükleme çakışması giderildi; kare başına atomik sınır senkronizasyonu ile istemci penceresi sabitlenerek uzak uygulamanın istenmeden yeniden boyutlandırılması önlendi.",
     "1.7.13-37 önceki değişiklikler",
@@ -1584,7 +1628,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-38",
+    "מה חדש בגרסה 1.7.13-39",
+    "הקשחת אבטחה מקצה לקצה: בידוד כיוון העברת קבצים, אימות חבילות LAN לפני הזדהות, הצפנת SRTCP והגנת PMTU/Punch V2 מאומתת; חיזוק אימות התעודה בעדכון macOS, כספת סיסמאות מוצפנת מבוססת Keychain ואימות שחרור נעילה; חיזוק שירותי Windows, צינורות בעלי שם, מנהל תצוגה וירטואלית ומסך פרטיות; אימות Ed25519 לגרסאות ניידות, הגבלת תעודות אמון ב-Android ובידוד תיקיות ב-MCP/CLI.",
+    "תיקוני יציבות קריטיים בכל הפלטפורמות: תוקנו לכידה ושינוי גודל ב-RemoteApp ב-macOS, תזמון ומרוצי חיבור ב-MiniRTC, פענוח AV1 תוכנתי ו-HEVC 10-bit; תוקנו מסך פרטיות ותצוגות וירטואליות ב-Windows/Linux, לכידת Wayland/DRM/PipeWire ומניעת הקלטת מיקרופון בשוגג ב-Linux; שופרו סנכרון רינדור D3D11/Metal ויציבות Surface, שירות קדמה, PiP ומעבר Wi-Fi ב-Android.",
+    "שדרוג שמע וברירות מחדל: שמע המערכת בכל הפלטפורמות שודרג לסטריאו 48 kHz ללא הגבלת קצב נמוכה (תואם לאחור לגרסאות קודמות); ברירת המחדל ב-Android עלתה ל-60 FPS עם הסתרת סרגל העכבר הווירטואלי בחיבור ראשון; שופרו תצוגת הביצועים במסך מלא והגדרות ברירת המחדל לגישה ללא השגחה.",
+    "קודם בגרסה 1.7.13-38",
     "תוקנה הבעיה שבה תפריטים, חלונות אישור שמירה ותיבות פתיחה/שמירת קבצים לא הופיעו במצב יישום יחיד (RemoteApp) ב-Windows וב-macOS: נוספו ב-Windows מעקב משפחת חלונות ומרכיב GPU D3D11 zero-copy לתפריטי XAML, תפריטים קלאסיים ותיבות דו-שיח (ללא תקורה כשאין חלון קופץ), וב-macOS נוסף לכידה דינמית של תפריטים וחלונות קבצים.",
     "תוקנו גניבת מיקוד שסגרה תפריטים בלחיצה וזיהוי שגוי של גרירת כותרת על חלונות קופצים, ונוספו סנכרון גבולות אטומי לכל פריים ועיגון חלון למניעת שינוי גודל שגוי.",
     "קודם בגרסה 1.7.13-37",
@@ -1728,7 +1776,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-38",
+    "Có gì mới trong phiên bản 1.7.13-39",
+    "Tăng cường bảo mật toàn diện: cô lập chiều truyền tệp, kiểm tra gói LAN trước xác thực, mã hóa SRTCP và xác thực PMTU/Punch V2; ghim chứng chỉ cập nhật, kho thông tin mã hóa bằng Keychain và xác minh mở khóa màn hình trên macOS; tăng cường bảo vệ dịch vụ Windows, đường ống đặt tên, trình điều khiển màn hình ảo và màn hình riêng tư; xác minh Ed25519 cho bản di động, siết tin cậy chứng chỉ hệ thống Android và hộp cát tệp cho MCP/CLI.",
+    "Sửa lỗi ổn định trọng yếu đa nền tảng: khắc phục lỗi chụp và tỉ lệ RemoteApp trên macOS, xung đột kết nối/điều nhịp MiniRTC, giải mã phần mềm AV1 và phân tích HEVC 10-bit; sửa lỗi màn hình riêng tư và màn hình ảo Windows/Linux, cải thiện chụp Wayland/DRM/PipeWire và chặn thu nhầm micro trên Linux; tăng đồng bộ hiển thị D3D11/Metal cùng độ ổn định Surface, dịch vụ nền trước, PiP và chuyển mạng Wi-Fi trên Android.",
+    "Nâng cấp âm thanh và trải nghiệm mặc định: nâng âm thanh hệ thống trên mọi nền tảng lên stereo 48 kHz không bị giới hạn tốc độ bit thấp (tương thích ngược với bản cũ); Android mặc định 60 FPS, ưu tiên giải mã phần cứng HEVC và ẩn gọn thanh chuột ảo khi kết nối lần đầu; tinh chỉnh HUD hiệu năng toàn màn hình và thiết lập truy cập không giám sát mặc định trên máy tính.",
+    "Trước đó trong bản 1.7.13-38",
     "Khắc phục triệt để lỗi menu, hộp thoại xác nhận lưu và cửa sổ Mở/Lưu tệp không hiển thị trong chế độ điều khiển ứng dụng đơn lẻ (RemoteApp) trên cả Windows và macOS: Windows bổ sung theo dõi họ cửa sổ và bộ ghép đa cửa sổ GPU D3D11 zero-copy (hỗ trợ menu XAML của Notepad Win11, menu cổ điển, hộp thoại lưu và trình chọn tệp, giữ 0 chi phí phụ khi không có popup); macOS hỗ trợ chụp động menu, sheet và bảng chọn tệp liên quan.",
     "Sửa lỗi cướp tiêu điểm khiến menu tự đóng khi nhấp và lỗi nhận nhầm kéo thanh tiêu đề khi bấm lên hộp thoại; đồng bộ khung hình nguyên tử theo từng khung cùng cơ chế neo cửa sổ tránh làm biến dạng kích thước ứng dụng từ xa.",
     "Trước đó trong bản 1.7.13-37",
