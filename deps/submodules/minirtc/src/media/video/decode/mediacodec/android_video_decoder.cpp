@@ -40,7 +40,15 @@ int AndroidVideoDecoder::Fallback(const char* reason) {
 
 void AndroidVideoDecoder::RecoverAtKeyFrame() {
   std::lock_guard lock(mutex_);
-  if (!software_) Fallback("hardware decoder stopped producing frames");
+  if (software_) return;
+  if (hardware_.StopAndTryDegrade(/*force_failure=*/true)) {
+    LOG_WARN(
+        "MediaCodec decoder ({}) stalled; degraded hardware mode for next "
+        "keyframe",
+        VideoCodecMime(type_));
+    return;
+  }
+  Fallback("hardware decoder stopped producing frames");
 }
 
 int AndroidVideoDecoder::Decode(
@@ -54,9 +62,23 @@ int AndroidVideoDecoder::Decode(
     return software_->Decode(std::move(frame), std::move(callback));
   const auto result = hardware_.Decode(*frame, callback);
   if (result == AndroidMediaCodec::Result::Ok) return 0;
+  if (result == AndroidMediaCodec::Result::TryAgain) {
+    // Non-fatal input queue backpressure: keep the active hardware decoder
+    // alive instead of calling Fallback()/Stop(). Returning -1 requests a
+    // sync keyframe because this access unit was not fed into MediaCodec.
+    return -1;
+  }
   if (result == AndroidMediaCodec::Result::InvalidInput ||
       result == AndroidMediaCodec::Result::NeedKeyFrame)
     return -1;
+  if (result == AndroidMediaCodec::Result::CodecError &&
+      hardware_.StopAndTryDegrade()) {
+    LOG_WARN(
+        "MediaCodec decoder ({}) degraded hardware runtime tier; requesting "
+        "keyframe",
+        VideoCodecMime(type_));
+    return -1;
+  }
   if (Fallback(result == AndroidMediaCodec::Result::ConfigureFailed
                    ? "unsupported stream size or configure failure"
                    : "input/output/Surface error or stalled component") != 0)

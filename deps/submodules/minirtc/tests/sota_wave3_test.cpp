@@ -21,17 +21,22 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -45,6 +50,7 @@
 #include <ws2tcpip.h>
 #endif
 
+#include "android_low_latency_policy.h"
 #include "api/transport/network_types.h"
 #include "api/units/data_rate.h"
 #include "api/units/data_size.h"
@@ -2023,6 +2029,334 @@ void TestClientDiagnosticsNoHardLinkFallback() {
 }
 #endif
 
+// ============================================================================
+// 8. Android MediaCodec Low-Latency Policy, 4-Level Runtime Degrade,
+//    H.265 2s First-Frame Watchdog, Lock-Order & Cold-Start TryAgain Harness
+// ============================================================================
+
+void TestAndroidMediaCodecPolicyWatchdogAndLockOrder() {
+  std::printf(
+      "[Test 8] Android MediaCodec Policy, 4-Level Degrade, H.265 Watchdog & "
+      "Lock-Order Harness...\n");
+
+  // 8a. Safe operating-rate & vendor keys (never 32767, never QTI picture-order).
+  EXPECT_EQ(kAndroidHighOperatingRate, 240);
+  EXPECT_EQ(kAndroidFallbackOperatingRate, 120);
+  EXPECT_LT(kAndroidHighOperatingRate, 32767);
+
+  const std::vector<std::string> codecs = {
+      "c2.qti.hevc.decoder",       "c2.qti.avc.decoder",
+      "OMX.qcom.video.decoder.hevc", "c2.mtk.hevc.decoder",
+      "c2.exynos.hevc.decoder",    "c2.hisi.hevc.decoder",
+      "c2.amlogic.hevc.decoder",   "c2.unknown.hevc.decoder",
+  };
+  for (const auto& name : codecs) {
+    for (const auto& kv : GetAndroidVendorLowLatencyKeys(name)) {
+      EXPECT_TRUE(kv.key != nullptr);
+      EXPECT_TRUE(std::string(kv.key) !=
+                  "vendor.qti-ext-dec-picture-order.enable");
+    }
+    for (bool has_std_ll : {true, false}) {
+      const auto tiers = BuildAndroidDecoderLowLatencyWaterfall(name, has_std_ll);
+      EXPECT_TRUE(!tiers.empty());
+      for (const auto& tier : tiers) {
+        EXPECT_TRUE(tier.operating_rate != 32767);
+        EXPECT_TRUE(tier.operating_rate <= 240);
+        for (const auto& kv : tier.vendor_keys) {
+          EXPECT_TRUE(kv.key != nullptr);
+          EXPECT_TRUE(std::string(kv.key) !=
+                      "vendor.qti-ext-dec-picture-order.enable");
+        }
+      }
+      if (has_std_ll) {
+        // Standard public low-latency API must lead Tier 0 with zero vendor keys.
+        EXPECT_TRUE(tiers[0].enable_standard_low_latency);
+        EXPECT_EQ(tiers[0].operating_rate, kAndroidHighOperatingRate);
+        EXPECT_TRUE(tiers[0].vendor_keys.empty());
+      }
+    }
+    const auto baseline =
+        BuildAndroidDecoderConfigureTiers(name, true, /*allow_low_latency=*/false);
+    EXPECT_EQ(baseline.size(), 1u);
+    EXPECT_TRUE(!baseline[0].enable_standard_low_latency);
+    EXPECT_EQ(baseline[0].operating_rate, 0);
+    EXPECT_TRUE(baseline[0].vendor_keys.empty());
+  }
+
+  // 8b. 4-level runtime degradation state machine (0->1->2->3 + skips + Surface reject).
+  {
+    auto lvl = AndroidDecoderRuntimeDegradeLevel::kAsyncLowLatency;
+    auto plan = ResolveAndroidDecoderRuntimePlan(lvl);
+    EXPECT_TRUE(plan.allow_async && plan.allow_low_latency &&
+                !plan.prefer_buffer_output);
+    EXPECT_TRUE(CanAdvanceAndroidDecoderRuntimeDegradeLevel(lvl));
+
+    lvl = AdvanceAndroidDecoderRuntimeDegradeLevel(lvl, true, true, true, false);
+    EXPECT_EQ(lvl, AndroidDecoderRuntimeDegradeLevel::kSyncLowLatency);
+    plan = ResolveAndroidDecoderRuntimePlan(lvl);
+    EXPECT_TRUE(!plan.allow_async && plan.allow_low_latency &&
+                !plan.prefer_buffer_output);
+
+    lvl = AdvanceAndroidDecoderRuntimeDegradeLevel(lvl, false, true, true, false);
+    EXPECT_EQ(lvl, AndroidDecoderRuntimeDegradeLevel::kSyncBaseline);
+    plan = ResolveAndroidDecoderRuntimePlan(lvl);
+    EXPECT_TRUE(!plan.allow_async && !plan.allow_low_latency &&
+                !plan.prefer_buffer_output);
+
+    lvl = AdvanceAndroidDecoderRuntimeDegradeLevel(lvl, false, false, true, false);
+    EXPECT_EQ(lvl, AndroidDecoderRuntimeDegradeLevel::kByteBufferSync);
+    plan = ResolveAndroidDecoderRuntimePlan(lvl);
+    EXPECT_TRUE(!plan.allow_async && !plan.allow_low_latency &&
+                plan.prefer_buffer_output);
+    EXPECT_TRUE(!CanAdvanceAndroidDecoderRuntimeDegradeLevel(lvl));
+
+    // Exhausted level stays at kByteBufferSync.
+    EXPECT_EQ(
+        AdvanceAndroidDecoderRuntimeDegradeLevel(lvl, false, false, false, false),
+        AndroidDecoderRuntimeDegradeLevel::kByteBufferSync);
+
+    // Surface rejection jumps directly from level 0 to ByteBuffer sync.
+    EXPECT_EQ(AdvanceAndroidDecoderRuntimeDegradeLevel(
+                  AndroidDecoderRuntimeDegradeLevel::kAsyncLowLatency, true,
+                  true, true, true),
+              AndroidDecoderRuntimeDegradeLevel::kByteBufferSync);
+
+    // When async was already inactive at level 0, skip level 1 straight to baseline.
+    EXPECT_EQ(AdvanceAndroidDecoderRuntimeDegradeLevel(
+                  AndroidDecoderRuntimeDegradeLevel::kAsyncLowLatency, false,
+                  true, true, false),
+              AndroidDecoderRuntimeDegradeLevel::kSyncBaseline);
+  }
+
+  // 8c. Cold-start (200 ms) vs steady-state (40 ms) input wait & H.265 2s first-frame watchdog.
+  EXPECT_EQ(ComputeAndroidInputWaitMs(/*first_output_seen=*/false), 200);
+  EXPECT_EQ(ComputeAndroidInputWaitMs(/*first_output_seen=*/true), 40);
+  EXPECT_GT(kAndroidMaxConsecutiveInputTimeouts, 1);
+
+  // HEVC (may_reorder=true) MUST trip 2s watchdog before first frame is seen.
+  EXPECT_TRUE(!IsAndroidOutputWatchdogTripped(0, true, false, 5'000'000));
+  EXPECT_TRUE(!IsAndroidOutputWatchdogTripped(1, true, false, 1'500'000));
+  EXPECT_TRUE(!IsAndroidOutputWatchdogTripped(1, true, false, 2'000'000));
+  EXPECT_TRUE(IsAndroidOutputWatchdogTripped(1, true, false, 2'000'001));
+  // After first output is seen, HEVC tolerates reorder gaps up to queue cap 120.
+  EXPECT_TRUE(!IsAndroidOutputWatchdogTripped(1, true, true, 5'000'000));
+  EXPECT_TRUE(IsAndroidOutputWatchdogTripped(121, true, true, 100'000));
+  // Non-reordering codecs (H.264/AV1) enforce 2s watchdog both before & after first frame.
+  EXPECT_TRUE(IsAndroidOutputWatchdogTripped(1, false, true, 2'000'001));
+
+  // 8d. Source contracts verifying no raw [this], no mutex_ inside on_async_event,
+  //     and TryAgain non-destructive backpressure in AndroidVideoDecoder.
+  {
+    auto read_text = [](const std::filesystem::path& path) -> std::string {
+      std::ifstream in(path, std::ios::binary);
+      if (!in.is_open()) return {};
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      return ss.str();
+    };
+    const auto minirtc_root =
+        std::filesystem::path(__FILE__).parent_path().parent_path();
+    const std::string mc_cpp =
+        read_text(minirtc_root / "src/media/mediacodec/android_media_codec.cpp");
+    const std::string dec_cpp = read_text(
+        minirtc_root / "src/media/video/decode/mediacodec/android_video_decoder.cpp");
+
+    const size_t async_cb_pos = mc_cpp.find("s->on_async_event =");
+    EXPECT_TRUE(async_cb_pos != std::string::npos);
+    if (async_cb_pos != std::string::npos) {
+      const std::string async_cb_snippet = mc_cpp.substr(async_cb_pos, 260);
+      EXPECT_TRUE(async_cb_snippet.find("[this]") == std::string::npos);
+      EXPECT_TRUE(async_cb_snippet.find("mutex_") == std::string::npos);
+      EXPECT_TRUE(async_cb_snippet.find("weak_wake") != std::string::npos);
+    }
+    EXPECT_TRUE(mc_cpp.find("ComputeAndroidInputWaitMs(") != std::string::npos);
+    EXPECT_TRUE(mc_cpp.find("Result::TryAgain") != std::string::npos);
+    EXPECT_TRUE(dec_cpp.find("Result::TryAgain") != std::string::npos);
+    EXPECT_TRUE(dec_cpp.find("StopAndTryDegrade(") != std::string::npos);
+  }
+
+  // 8e. Multithreaded lock-order / AB-BA deadlock-freedom & cold-start TryAgain
+  //     simulation mirroring AndroidDrainWakeSignal + NDK MediaCodec_looper.
+  {
+    struct LeafWakeSignal {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool stopping = false;
+      std::atomic<uint64_t> input_seq{0};
+      std::atomic<uint64_t> async_seq{0};
+      void NotifyInput() {
+        input_seq.fetch_add(1, std::memory_order_release);
+        { std::lock_guard<std::mutex> l(mutex); }
+        cv.notify_one();
+      }
+      void NotifyAsync() {
+        async_seq.fetch_add(1, std::memory_order_release);
+        { std::lock_guard<std::mutex> l(mutex); }
+        cv.notify_one();
+      }
+      void RequestStop() {
+        {
+          std::lock_guard<std::mutex> l(mutex);
+          stopping = true;
+        }
+        cv.notify_all();
+      }
+    };
+
+    struct SimCodecState {
+      std::mutex mutex;
+      std::condition_variable input_cv;
+      bool started = false;
+      bool failed = false;
+      bool stopping = false;
+      bool first_output_seen = false;
+      std::deque<int32_t> async_inputs;
+      std::deque<int32_t> async_outputs;
+      std::function<void()> on_async_event;
+      std::thread looper;
+      std::atomic<bool> looper_quit{false};
+
+      void Stop() {
+        std::thread to_join;
+        {
+          std::lock_guard<std::mutex> l(mutex);
+          stopping = true;
+          started = false;
+          looper_quit.store(true, std::memory_order_release);
+          input_cv.notify_all();
+          to_join = std::move(looper);
+        }
+        // Mirror AOSP AMediaCodec_delete(): synchronously joins looper outside mutex.
+        if (to_join.joinable()) to_join.join();
+        std::lock_guard<std::mutex> l(mutex);
+        async_inputs.clear();
+        async_outputs.clear();
+        on_async_event = {};
+      }
+      ~SimCodecState() { Stop(); }
+    };
+
+    // Stress 60 rapid create -> async callback storm -> concurrent Stop/Decode
+    // cycles; AB-BA deadlock would hang forever, while clean lock ordering
+    // finishes in milliseconds.
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int iter = 0; iter < 60; ++iter) {
+      std::mutex owner_mutex;
+      auto wake = std::make_shared<LeafWakeSignal>();
+      auto state = std::make_shared<SimCodecState>();
+      std::weak_ptr<LeafWakeSignal> weak_wake = wake;
+      state->on_async_event = [weak_wake]() {
+        if (auto w = weak_wake.lock()) w->NotifyAsync();
+      };
+      {
+        std::lock_guard<std::mutex> l(state->mutex);
+        state->started = true;
+      }
+      state->looper = std::thread([s = state.get(), iter]() {
+        // Hammer output/error/input callbacks on simulated NDK looper thread.
+        for (int k = 0; k < 20 && !s->looper_quit.load(std::memory_order_acquire);
+             ++k) {
+          std::function<void()> notify;
+          {
+            std::lock_guard<std::mutex> l(s->mutex);
+            if (s->stopping) break;
+            if (k == 10 && (iter % 3 == 0)) {
+              s->failed = true;
+              s->input_cv.notify_all();
+            } else {
+              s->async_inputs.push_back(k);
+              s->async_outputs.push_back(k);
+              s->input_cv.notify_one();
+            }
+            notify = s->on_async_event;
+          }
+          if (notify) notify();
+        }
+      });
+
+      std::thread drainer([&owner_mutex, wake, &state]() {
+        for (int spin = 0; spin < 5; ++spin) {
+          const uint64_t aseq = wake->async_seq.load(std::memory_order_acquire);
+          std::shared_ptr<SimCodecState> s;
+          {
+            std::lock_guard<std::mutex> l(owner_mutex);
+            s = state;
+          }
+          if (s) {
+            std::lock_guard<std::mutex> cl(s->mutex);
+            if (!s->async_outputs.empty()) {
+              s->async_outputs.pop_front();
+              s->first_output_seen = true;
+            }
+          }
+          std::unique_lock<std::mutex> wl(wake->mutex);
+          wake->cv.wait_for(wl, std::chrono::milliseconds(1), [&] {
+            return wake->stopping ||
+                   aseq != wake->async_seq.load(std::memory_order_acquire);
+          });
+          if (wake->stopping) break;
+        }
+      });
+
+      // Extract state under owner_mutex, UNLOCK owner_mutex, then call Stop().
+      std::shared_ptr<SimCodecState> old;
+      {
+        std::lock_guard<std::mutex> l(owner_mutex);
+        old = std::move(state);
+      }
+      wake->RequestStop();
+      if (drainer.joinable()) drainer.join();
+      if (old) old->Stop();
+
+      // Verify weak_ptr callback after wake destruction is a safe no-op (zero UAF).
+      std::function<void()> dangling_cb = [weak_wake]() {
+        if (auto w = weak_wake.lock()) w->NotifyAsync();
+      };
+      wake.reset();
+      dangling_cb();
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 5000);
+
+    // Cold-start >10ms (35ms) input arrival must succeed under 200ms cold-start wait,
+    // and empty-queue steady-state wait must yield TryAgain without marking failed.
+    SimCodecState cold;
+    cold.started = true;
+    std::thread delayed_input([&cold]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(35));
+      std::lock_guard<std::mutex> l(cold.mutex);
+      cold.async_inputs.push_back(7);
+      cold.input_cv.notify_one();
+    });
+    {
+      std::unique_lock<std::mutex> l(cold.mutex);
+      const int64_t wait_ms = ComputeAndroidInputWaitMs(cold.first_output_seen);
+      EXPECT_EQ(wait_ms, 200);
+      cold.input_cv.wait_for(l, std::chrono::milliseconds(wait_ms), [&] {
+        return !cold.async_inputs.empty() || cold.failed || cold.stopping;
+      });
+      EXPECT_TRUE(!cold.async_inputs.empty());
+      EXPECT_EQ(cold.async_inputs.front(), 7);
+      EXPECT_TRUE(!cold.failed);
+      cold.async_inputs.pop_front();
+      cold.first_output_seen = true;
+
+      // Steady-state empty queue times out cleanly at 40 ms without setting failed.
+      const int64_t steady_ms = ComputeAndroidInputWaitMs(cold.first_output_seen);
+      EXPECT_EQ(steady_ms, 40);
+      cold.input_cv.wait_for(l, std::chrono::milliseconds(steady_ms), [&] {
+        return !cold.async_inputs.empty() || cold.failed || cold.stopping;
+      });
+      EXPECT_TRUE(cold.async_inputs.empty());
+      EXPECT_TRUE(!cold.failed);
+    }
+    delayed_input.join();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2037,6 +2371,7 @@ int main() {
   TestLtrRpiStateMachine();
   TestDirtyRectsRoiQpMap();
   TestVaapiDynamicProbeAndFallback();
+  TestAndroidMediaCodecPolicyWatchdogAndLockOrder();
 
   if (g_failures == 0) {
     std::printf("\nALL Wave 3 SOTA MiniRTC tests PASSED!\n");

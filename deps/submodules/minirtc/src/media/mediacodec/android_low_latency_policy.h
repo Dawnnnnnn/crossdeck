@@ -115,9 +115,11 @@ inline std::vector<AndroidVendorIntKey> GetAndroidVendorLowLatencyKeys(
     const std::string& component_name) {
   switch (DetectAndroidSocVendor(component_name)) {
     case AndroidSocVendor::kQualcomm:
+      // Avoid vendor.qti-ext-dec-picture-order.enable by default: on newer
+      // Android 16/17 QTI Codec2 drivers it can stall frame output without
+      // failing AMediaCodec_configure().
       return {
           {"vendor.qti-ext-dec-low-latency.enable", 1},
-          {"vendor.qti-ext-dec-picture-order.enable", 1},
       };
     case AndroidSocVendor::kMediaTek:
       return {
@@ -145,31 +147,134 @@ inline std::vector<AndroidVendorIntKey> GetAndroidVendorLowLatencyKeys(
   }
 }
 
-inline constexpr int32_t kAndroidHighOperatingRate = 32767;
+// Conservative operating-rate ceiling: avoids Short.MAX_VALUE (32767) which
+// triggers resource rejection or stalls on some Qualcomm Codec2 drivers.
+inline constexpr int32_t kAndroidHighOperatingRate = 240;
 inline constexpr int32_t kAndroidFallbackOperatingRate = 120;
 
-// Build an ordered fallback waterfall for AMediaCodec_configure so vendor
-// low-latency hints and max operating-rate are attempted first while OEM
-// driver rejections gracefully degrade without crashing or falling back to SW.
+// Build an ordered fallback waterfall for AMediaCodec_configure.
+// When the component advertises standard FEATURE_LowLatency (Android 11+),
+// Tier 0 uses ONLY the official public API ("low-latency"=1 + "priority"=0 +
+// safe operating-rate) without pushing private vendor keys. Private vendor
+// keys are reserved for legacy components lacking standard low-latency.
 inline std::vector<AndroidDecoderConfigureTier>
 BuildAndroidDecoderLowLatencyWaterfall(const std::string& component_name,
                                        bool has_standard_low_latency) {
-  const auto vendor_keys = GetAndroidVendorLowLatencyKeys(component_name);
   std::vector<AndroidDecoderConfigureTier> tiers;
-  if (!vendor_keys.empty()) {
-    tiers.push_back(
-        {has_standard_low_latency, kAndroidHighOperatingRate, vendor_keys});
-    tiers.push_back(
-        {has_standard_low_latency, kAndroidFallbackOperatingRate, vendor_keys});
-  } else {
-    tiers.push_back({has_standard_low_latency, kAndroidHighOperatingRate, {}});
-  }
-  tiers.push_back({has_standard_low_latency, kAndroidFallbackOperatingRate, {}});
-  tiers.push_back({has_standard_low_latency, 0, {}});
   if (has_standard_low_latency) {
+    tiers.push_back({true, kAndroidHighOperatingRate, {}});
+    tiers.push_back({true, kAndroidFallbackOperatingRate, {}});
+    tiers.push_back({true, 0, {}});
     tiers.push_back({false, 0, {}});
+    return tiers;
   }
+  const auto vendor_keys = GetAndroidVendorLowLatencyKeys(component_name);
+  if (!vendor_keys.empty()) {
+    tiers.push_back({false, kAndroidHighOperatingRate, vendor_keys});
+    tiers.push_back({false, kAndroidFallbackOperatingRate, vendor_keys});
+  } else {
+    tiers.push_back({false, kAndroidHighOperatingRate, {}});
+  }
+  tiers.push_back({false, kAndroidFallbackOperatingRate, {}});
+  tiers.push_back({false, 0, {}});
   return tiers;
+}
+
+inline std::vector<AndroidDecoderConfigureTier>
+BuildAndroidDecoderConfigureTiers(const std::string& component_name,
+                                  bool has_standard_low_latency,
+                                  bool allow_low_latency) {
+  if (!allow_low_latency) {
+    return {{false, 0, {}}};
+  }
+  return BuildAndroidDecoderLowLatencyWaterfall(component_name,
+                                                has_standard_low_latency);
+}
+
+// Per-instance 4-level runtime degradation state machine for hardware decoders.
+// Recovers automatically when a codec accepts AMediaCodec_configure/start
+// synchronously but subsequently emits OnAsyncError or stalls before first frame.
+enum class AndroidDecoderRuntimeDegradeLevel : uint8_t {
+  kAsyncLowLatency = 0,  // Surface + async callbacks + low-latency waterfall
+  kSyncLowLatency = 1,   // Surface + sync dequeue + low-latency waterfall
+  kSyncBaseline = 2,     // Surface + sync dequeue + baseline format keys
+  kByteBufferSync = 3,   // ByteBuffer (NV12/I420) + sync dequeue + baseline
+};
+
+struct AndroidDecoderRuntimePlan {
+  bool allow_async = true;
+  bool allow_low_latency = true;
+  bool prefer_buffer_output = false;
+};
+
+inline AndroidDecoderRuntimePlan ResolveAndroidDecoderRuntimePlan(
+    AndroidDecoderRuntimeDegradeLevel level) noexcept {
+  switch (level) {
+    case AndroidDecoderRuntimeDegradeLevel::kAsyncLowLatency:
+      return {true, true, false};
+    case AndroidDecoderRuntimeDegradeLevel::kSyncLowLatency:
+      return {false, true, false};
+    case AndroidDecoderRuntimeDegradeLevel::kSyncBaseline:
+      return {false, false, false};
+    case AndroidDecoderRuntimeDegradeLevel::kByteBufferSync:
+    default:
+      return {false, false, true};
+  }
+}
+
+inline bool CanAdvanceAndroidDecoderRuntimeDegradeLevel(
+    AndroidDecoderRuntimeDegradeLevel current) noexcept {
+  return current != AndroidDecoderRuntimeDegradeLevel::kByteBufferSync;
+}
+
+inline AndroidDecoderRuntimeDegradeLevel AdvanceAndroidDecoderRuntimeDegradeLevel(
+    AndroidDecoderRuntimeDegradeLevel current, bool actual_async,
+    bool actual_low_latency, bool actual_surface,
+    bool surface_rejected) noexcept {
+  if (surface_rejected || !actual_surface) {
+    return AndroidDecoderRuntimeDegradeLevel::kByteBufferSync;
+  }
+  if (current == AndroidDecoderRuntimeDegradeLevel::kAsyncLowLatency) {
+    if (actual_async) {
+      return AndroidDecoderRuntimeDegradeLevel::kSyncLowLatency;
+    }
+    return actual_low_latency
+               ? AndroidDecoderRuntimeDegradeLevel::kSyncBaseline
+               : AndroidDecoderRuntimeDegradeLevel::kByteBufferSync;
+  }
+  if (current == AndroidDecoderRuntimeDegradeLevel::kSyncLowLatency) {
+    return actual_low_latency
+               ? AndroidDecoderRuntimeDegradeLevel::kSyncBaseline
+               : AndroidDecoderRuntimeDegradeLevel::kByteBufferSync;
+  }
+  return AndroidDecoderRuntimeDegradeLevel::kByteBufferSync;
+}
+
+// Cold-start input dequeue wait (before first decoded frame) is relaxed to
+// 200 ms so hardware codec bring-up never falsely trips backpressure; steady
+// state uses 40 ms and returns TryAgain before escalating to runtime degrade.
+inline constexpr int64_t kAndroidColdStartInputWaitMs = 200;
+inline constexpr int64_t kAndroidSteadyStateInputWaitMs = 40;
+inline constexpr int kAndroidMaxConsecutiveInputTimeouts = 6;
+inline constexpr int64_t kAndroidOutputWatchdogTimeoutUs = 2'000'000;
+
+inline int64_t ComputeAndroidInputWaitMs(bool first_output_seen) noexcept {
+  return first_output_seen ? kAndroidSteadyStateInputWaitMs
+                           : kAndroidColdStartInputWaitMs;
+}
+
+// Output stall watchdog: even for codecs that may reorder pictures (HEVC),
+// enforce the 2-second watchdog until the first decoded frame is observed so
+// a wedged driver degrades promptly instead of spinning forever on black.
+inline bool IsAndroidOutputWatchdogTripped(size_t pending_count,
+                                           bool may_reorder_pictures,
+                                           bool first_output_seen,
+                                           int64_t oldest_pending_age_us) noexcept {
+  if (pending_count == 0) return false;
+  if (pending_count > 120) return true;
+  const bool enforce_timeout = !may_reorder_pictures || !first_output_seen;
+  return enforce_timeout &&
+         oldest_pending_age_us > kAndroidOutputWatchdogTimeoutUs;
 }
 
 }  // namespace minirtc

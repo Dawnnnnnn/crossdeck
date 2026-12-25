@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -21,7 +22,7 @@
 
 namespace minirtc {
 namespace {
-constexpr int64_t kOutputTimeoutUs = 2'000'000;
+constexpr int64_t kOutputTimeoutUs = kAndroidOutputWatchdogTimeoutUs;
 using Format = std::unique_ptr<AMediaFormat, decltype(&AMediaFormat_delete)>;
 Format NewFormat() { return {AMediaFormat_new(), AMediaFormat_delete}; }
 int Field(AMediaFormat* f, const char* key, int fallback) {
@@ -101,6 +102,40 @@ SetAsyncNotifyCallbackFn ResolveSetAsyncNotifyCallback() {
 void ApplyOutputFormatFromMediaFormat(AndroidCodecState& s, AMediaFormat* f);
 }  // namespace
 
+struct AndroidDrainWakeSignal {
+  // Strict leaf lock: never call into NDK or acquire AndroidMediaCodec::mutex_
+  // or AndroidCodecState::mutex while holding this lock.
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool stopping = false;
+  std::atomic<uint64_t> input_sequence{0};
+  std::atomic<uint64_t> async_event_sequence{0};
+
+  void NotifyInput() {
+    input_sequence.fetch_add(1, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+    }
+    cv.notify_one();
+  }
+
+  void NotifyAsyncEvent() {
+    async_event_sequence.fetch_add(1, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+    }
+    cv.notify_one();
+  }
+
+  void RequestStop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stopping = true;
+    }
+    cv.notify_all();
+  }
+};
+
 struct AndroidOutputWindowSlot {
   mutable std::mutex mutex;
   ANativeWindow* window = nullptr;
@@ -130,7 +165,9 @@ struct AndroidCodecState {
   std::condition_variable input_cv;
   AMediaCodec* codec = nullptr;
   bool started = false, failed = false, stopping = false;
+  bool first_output_seen = false;
   bool async_mode = false;
+  bool low_latency_applied = false;
   bool encoder = false, surface_output = false;
   bool surface_rejected = false;
   bool direct_surface_bound = false;
@@ -382,15 +419,28 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
   }
   if (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) return [] {};
   if (index < 0) {
-    if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER) s.failed = true;
-    // An HEVC decoder may need more input before releasing the oldest PTS.
-    // The transport still resets a full, stalled decoder at a fresh keyframe.
-    if (!s.pending.empty() &&
-        (s.pending.size() > 120 ||
-         (!s.MayReorderPictures() &&
-          clock->CurrentTimeUs() - s.pending.begin()->second.submitted >
-              kOutputTimeoutUs)))
+    if (index != AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
       s.failed = true;
+      s.input_cv.notify_all();
+    }
+    // Enforce the 2-second stall watchdog on all non-reordering streams AND on
+    // HEVC until its first decoded frame is observed, so a broken driver cannot
+    // spin forever on a black screen.
+    if (!s.pending.empty()) {
+      const int64_t oldest_age_us =
+          clock->CurrentTimeUs() - s.pending.begin()->second.submitted;
+      if (IsAndroidOutputWatchdogTripped(s.pending.size(),
+                                         s.MayReorderPictures(),
+                                         s.first_output_seen, oldest_age_us)) {
+        LOG_WARN(
+            "MediaCodec [{}] output watchdog tripped (pending={}, "
+            "first_output={}, oldest_age_ms={}, async={})",
+            s.name, s.pending.size(), s.first_output_seen,
+            oldest_age_us / 1000, s.async_mode);
+        s.failed = true;
+        s.input_cv.notify_all();
+      }
+    }
     return {};
   }
   auto discard = [&] {
@@ -469,6 +519,7 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
         return {};
       }
     }
+    s.first_output_seen = true;
     EncodedFrame frame(bytes.data(), bytes.size(), s.width, s.height);
     frame.SetCapturedTimestamp(metadata.captured);
     frame.SetEncodedTimestamp(clock->CurrentTimeUs());
@@ -498,6 +549,7 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
   frame.SetDecodedTimestamp(clock->CurrentTimeUs());
   frame.SetSize(size_t(w) * h * 3 / 2);
   if (s.surface_output) {
+    s.first_output_seen = true;
     auto* token = new SurfaceBuffer(state, index, w, h);
     std::shared_ptr<SurfaceBuffer> owner(
         token, [](SurfaceBuffer* b) { b->descriptor.release(b); });
@@ -537,6 +589,7 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
     s.failed = true;
     return {};
   }
+  s.first_output_seen = true;
   frame.UpdateBuffer(nv12.data(), nv12.size());
   return [metadata = std::move(metadata), frame = std::move(frame)] {
     if (metadata.decoded) metadata.decoded(&frame);
@@ -552,19 +605,25 @@ AndroidMediaCodec::AndroidMediaCodec(std::shared_ptr<SystemClock> clock,
       type_(type),
       encoder_(mode == Mode::Encoder),
       native_output_(native_output),
+      wake_signal_(std::make_shared<AndroidDrainWakeSignal>()),
       output_window_slot_(std::make_shared<AndroidOutputWindowSlot>()) {
   if (output_window) {
     output_window_slot_->Set(output_window);
   }
 }
 AndroidMediaCodec::~AndroidMediaCodec() {
+  std::shared_ptr<AndroidCodecState> old_state;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
+    ++stop_generation_;
+    old_state = std::move(state_);
   }
-  wake_.notify_all();
+  if (wake_signal_) wake_signal_->RequestStop();
   if (drain_thread_.joinable()) drain_thread_.join();
-  StopCodec();
+  if (old_state) {
+    old_state->Stop();
+  }
   if (output_window_slot_) {
     output_window_slot_->Set(nullptr);
     output_window_slot_.reset();
@@ -586,21 +645,103 @@ ANativeWindow* AndroidMediaCodec::AcquireBoundOutputWindowLocked() const {
   }
   return android::AcquirePreferredOutputWindow();
 }
-void AndroidMediaCodec::StopCodec() {
-  if (!state_) return;
-  state_->Stop();
-  // Stop invalidates all retained tokens under the codec lock. Remember a
-  // rejected display Surface across keyframe recovery for this decoder only.
-  if (type_ == VideoCodecType::H265 && state_->surface_rejected) {
+int64_t AndroidMediaCodec::NextPts() {
+  const int64_t now = clock_->CurrentTimeUs();
+  int64_t prev = next_pts_.load(std::memory_order_relaxed);
+  for (;;) {
+    const int64_t candidate = std::max(prev + 1, now);
+    if (next_pts_.compare_exchange_weak(prev, candidate,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_relaxed)) {
+      return candidate;
+    }
+  }
+}
+bool AndroidMediaCodec::FinalizeStoppedState(
+    std::shared_ptr<AndroidCodecState> old_state,
+    bool count_failure_for_degrade, bool force_failure) {
+  if (!old_state) return false;
+  // Always invoke AMediaCodec_stop()/AMediaCodec_delete() outside mutex_ so
+  // NDK's MediaCodec_looper thread can never deadlock against AndroidMediaCodec.
+  old_state->Stop();
+  bool surface_rejected = false;
+  bool failed = false;
+  bool first_output_seen = false;
+  bool actual_async = false;
+  bool actual_low_latency = false;
+  bool actual_surface = false;
+  std::string name;
+  {
+    std::lock_guard<std::mutex> codec_lock(old_state->mutex);
+    surface_rejected = old_state->surface_rejected;
+    failed = old_state->failed;
+    first_output_seen = old_state->first_output_seen;
+    actual_async = old_state->async_mode;
+    actual_low_latency = old_state->low_latency_applied;
+    actual_surface = old_state->surface_output;
+    name = old_state->name;
+  }
+  if (encoder_) return false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (surface_rejected && type_ == VideoCodecType::H265) {
     prefer_buffer_output_ = true;
     LOG_WARN("MediaCodec [{}] rejected display Surface, trying HEVC buffer output",
-             state_->name);
+             name);
   }
-  state_.reset();
+  if (!count_failure_for_degrade ||
+      (!failed && !surface_rejected && !force_failure)) {
+    return false;
+  }
+  const auto prev_level = runtime_degrade_level_;
+  const auto next_level = AdvanceAndroidDecoderRuntimeDegradeLevel(
+      prev_level, actual_async, actual_low_latency, actual_surface,
+      surface_rejected);
+  if (next_level == prev_level) return false;
+  runtime_degrade_level_ = next_level;
+  if (next_level == AndroidDecoderRuntimeDegradeLevel::kByteBufferSync) {
+    prefer_buffer_output_ = true;
+  }
+  LOG_WARN(
+      "MediaCodec [{}] runtime failure (first_output={}, async={}, "
+      "low_latency={}, surface={}, surface_rejected={}); degrading decoder "
+      "level {} -> {}",
+      name, first_output_seen, actual_async, actual_low_latency, actual_surface,
+      surface_rejected, static_cast<int>(prev_level),
+      static_cast<int>(next_level));
+  return true;
+}
+void AndroidMediaCodec::StopCodecLocked(std::unique_lock<std::mutex>& lock,
+                                        bool count_failure_for_degrade) {
+  auto old_state = std::move(state_);
+  consecutive_input_timeouts_ = 0;
+  if (!old_state) return;
+  lock.unlock();
+  FinalizeStoppedState(std::move(old_state), count_failure_for_degrade,
+                       /*force_failure=*/false);
+  lock.lock();
 }
 void AndroidMediaCodec::Stop() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  StopCodec();
+  std::shared_ptr<AndroidCodecState> old_state;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stop_generation_;
+    consecutive_input_timeouts_ = 0;
+    old_state = std::move(state_);
+  }
+  FinalizeStoppedState(std::move(old_state), /*count_failure_for_degrade=*/true,
+                       /*force_failure=*/false);
+}
+bool AndroidMediaCodec::StopAndTryDegrade(bool force_failure) {
+  std::shared_ptr<AndroidCodecState> old_state;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stop_generation_;
+    consecutive_input_timeouts_ = 0;
+    old_state = std::move(state_);
+  }
+  return FinalizeStoppedState(std::move(old_state),
+                              /*count_failure_for_degrade=*/true,
+                              force_failure);
 }
 bool AndroidMediaCodec::IsValidSize(int w, int h) {
   return w > 0 && h > 0 && w <= 8192 && h <= 8192 && !(w & 1) && !(h & 1) &&
@@ -614,26 +755,43 @@ int AndroidMediaCodec::InitDecoder() {
   return 0;
 }
 int AndroidMediaCodec::InitEncoder(const MediaCodecConfig& config) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   if (!encoder_) return -1;
   config_ = config;
   config_.init_bitrate =
       ClampEncoderTargetBitrate(config.init_bitrate, config.max_bitrate);
   if ((!state_ || width_ != config.init_width || height_ != config.init_height) &&
-      !Configure(config.init_width, config.init_height)) return -1;
+      !ConfigureLocked(lock, config.init_width, config.init_height))
+    return -1;
   if (!drain_thread_.joinable())
     drain_thread_ = std::thread(&AndroidMediaCodec::DrainLoop, this);
   return 0;
 }
-bool AndroidMediaCodec::Configure(int w, int h) {
-  StopCodec();
-  width_ = w;
-  height_ = h;
-  if (!AndroidMediaCodec::IsValidSize(w, h)) return false;
+bool AndroidMediaCodec::ConfigureLocked(std::unique_lock<std::mutex>& lock,
+                                        int w, int h) {
+  StopCodecLocked(lock, /*count_failure_for_degrade=*/true);
+  if (stopping_ || !AndroidMediaCodec::IsValidSize(w, h)) return false;
+
+  const uint64_t gen = stop_generation_;
+  const MediaCodecConfig config_snapshot = config_;
+  const bool want_10bit =
+      !encoder_ && type_ == VideoCodecType::H265 && hevc_config_.bit_depth > 8;
+  const std::vector<uint8_t> hevc_csd =
+      (!encoder_ && type_ == VideoCodecType::H265) ? hevc_config_.CodecData()
+                                                   : std::vector<uint8_t>{};
+  const auto degrade_level = runtime_degrade_level_;
+  const auto runtime_plan = ResolveAndroidDecoderRuntimePlan(degrade_level);
+  const bool prefer_buffer =
+      prefer_buffer_output_ || runtime_plan.prefer_buffer_output;
+
+  // Release mutex_ across MediaCodecList JNI probing and AMediaCodec
+  // create/configure/start/stop so NDK threads and DrainLoop are never blocked.
+  lock.unlock();
+
+  std::shared_ptr<AndroidCodecState> selected;
+  bool selected_surface = false;
   auto codecs = FindAndroidCodecs(type_, encoder_, w, h);
   if (!encoder_ && codecs.size() > 1) {
-    const bool want_10bit =
-        type_ == VideoCodecType::H265 && hevc_config_.bit_depth > 8;
     std::stable_sort(
         codecs.begin(), codecs.end(),
         [want_10bit](const AndroidCodecInfo& a, const AndroidCodecInfo& b) {
@@ -643,26 +801,71 @@ bool AndroidMediaCodec::Configure(int w, int h) {
                      b.name, b.low_latency, b.supports_10bit, want_10bit);
         });
   }
-  auto try_output = [&](bool surface) {
+  auto try_output = [&](bool surface) -> bool {
     for (const auto& info : codecs) {
       if (!encoder_ && !surface && !info.color) continue;
-      if (encoder_ && config_.UseDesktopRealtimeRateControl() &&
-          ConfigureCandidate(info, w, h, true, false)) return true;
+      if (encoder_ && config_snapshot.UseDesktopRealtimeRateControl()) {
+        if (auto s = ConfigureCandidateUnlocked(info, w, h, true, false,
+                                                config_snapshot, hevc_csd,
+                                                runtime_plan)) {
+          selected = std::move(s);
+          selected_surface = false;
+          return true;
+        }
+      }
       // A vendor codec can reject CBR for a particular profile or size.
-      if (ConfigureCandidate(info, w, h, false, surface)) return true;
+      if (auto s = ConfigureCandidateUnlocked(info, w, h, false, surface,
+                                              config_snapshot, hevc_csd,
+                                              runtime_plan)) {
+        selected = std::move(s);
+        selected_surface = surface;
+        return true;
+      }
     }
     return false;
   };
   const bool native = !encoder_ && native_output_;
-  const bool surface_first = native && !prefer_buffer_output_;
-  if (try_output(surface_first)) return true;
-  // HEVC has no software decoder. The same hardware component may still
-  // expose usable I420/NV12 buffers when its Surface path is unavailable.
-  return native && type_ == VideoCodecType::H265 && try_output(!surface_first);
+  const bool surface_first = native && !prefer_buffer;
+  bool ok = try_output(surface_first);
+  if (!ok && native && type_ == VideoCodecType::H265) {
+    // HEVC has no software decoder. The same hardware component may still
+    // expose usable I420/NV12 buffers when its Surface path is unavailable.
+    ok = try_output(!surface_first);
+  }
+
+  lock.lock();
+  if (!ok || !selected) return false;
+  if (stopping_ || stop_generation_ != gen) {
+    lock.unlock();
+    selected->Stop();
+    lock.lock();
+    return false;
+  }
+
+  [[maybe_unused]] const std::string selected_name = selected->name;
+  [[maybe_unused]] const bool async_active = selected->async_mode;
+  [[maybe_unused]] const bool low_latency_active =
+      selected->low_latency_applied;
+  [[maybe_unused]] const bool direct_surface = selected->direct_surface_bound;
+  width_ = w;
+  height_ = h;
+  consecutive_input_timeouts_ = 0;
+  state_ = std::move(selected);
+  (void)selected_surface;
+  LOG_INFO(
+      "Using MediaCodec [{}] {}x{}{} (async={}, low_latency={}, "
+      "direct_surface={}, degrade_level={})",
+      selected_name, w, h,
+      selected_surface ? " Surface output" : " ByteBuffer output", async_active,
+      low_latency_active, direct_surface, static_cast<int>(degrade_level));
+  return true;
 }
 
-bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, int h,
-                                           bool request_cbr, bool surface_output) {
+std::shared_ptr<AndroidCodecState> AndroidMediaCodec::ConfigureCandidateUnlocked(
+    const AndroidCodecInfo& info, int w, int h, bool request_cbr,
+    bool surface_output, const MediaCodecConfig& config_snapshot,
+    const std::vector<uint8_t>& hevc_csd,
+    const AndroidDecoderRuntimePlan& runtime_plan) {
   auto make_state = [&](ANativeWindow* direct_window)
       -> std::shared_ptr<AndroidCodecState> {
     auto s = std::make_shared<AndroidCodecState>();
@@ -685,12 +888,13 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
         slot->Set(bound);
       }
     };
-    s->on_async_event = [this]() {
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++async_event_sequence_;
+    // Never capture raw `this` or acquire AndroidMediaCodec::mutex_ on NDK's
+    // MediaCodec_looper thread. Wake DrainLoop via the leaf wake signal only.
+    std::weak_ptr<AndroidDrainWakeSignal> weak_wake = wake_signal_;
+    s->on_async_event = [weak_wake = std::move(weak_wake)]() {
+      if (auto wake = weak_wake.lock()) {
+        wake->NotifyAsyncEvent();
       }
-      wake_.notify_one();
     };
     if (!encoder_ && surface_output) {
       if (direct_window) {
@@ -712,6 +916,11 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
     s->codec = AMediaCodec_createCodecByName(info.name.c_str());
     if (!s->codec) return false;
     s->async_mode = false;
+    s->low_latency_applied =
+        decoder_tier != nullptr &&
+        (decoder_tier->enable_standard_low_latency ||
+         decoder_tier->operating_rate > 0 ||
+         !decoder_tier->vendor_keys.empty());
     if (enable_async) {
       if (auto set_async = ResolveSetAsyncNotifyCallback()) {
         AsyncNotifyCallbackAbi cb{
@@ -732,17 +941,17 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
     AMediaFormat_setInt32(f.get(), "priority", 0);  // Real-time.
     if (encoder_) {
       AMediaFormat_setInt32(f.get(), "color-format", info.color);
-      AMediaFormat_setInt32(f.get(), "bitrate", config_.init_bitrate);
+      AMediaFormat_setInt32(f.get(), "bitrate", config_snapshot.init_bitrate);
       if (request_cbr) {
         // MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR (API 21).
         AMediaFormat_setInt32(f.get(), "bitrate-mode", 2);
       }
       AMediaFormat_setInt32(f.get(), "frame-rate",
-                            std::max(1, config_.max_frame_rate));
+                            std::max(1, config_snapshot.max_frame_rate));
       AMediaFormat_setInt32(
           f.get(), "i-frame-interval",
-          std::max(1, config_.key_frame_interval /
-                          std::max(1, config_.max_frame_rate)));
+          std::max(1, config_snapshot.key_frame_interval /
+                          std::max(1, config_snapshot.max_frame_rate)));
       AMediaFormat_setInt32(f.get(), "max-bframes", 0);
       if (type_ == VideoCodecType::H264) {
         AMediaFormat_setInt32(f.get(), "profile", 1);  // Baseline, no B frames.
@@ -751,9 +960,9 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
       AMediaFormat_setInt32(f.get(), "stride", w);
       AMediaFormat_setInt32(f.get(), "slice-height", h);
     } else {
-      if (type_ == VideoCodecType::H265) {
-        const auto csd = hevc_config_.CodecData();
-        AMediaFormat_setBuffer(f.get(), "csd-0", csd.data(), csd.size());
+      if (type_ == VideoCodecType::H265 && !hevc_csd.empty()) {
+        AMediaFormat_setBuffer(f.get(), "csd-0", hevc_csd.data(),
+                               hevc_csd.size());
       }
       AMediaFormat_setInt32(f.get(), "max-input-size", 8 * 1024 * 1024);
       if (decoder_tier) {
@@ -784,7 +993,16 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
       s->Stop();
       return false;
     }
-    s->started = true;
+    bool early_failed = false;
+    {
+      std::lock_guard<std::mutex> codec_lock(s->mutex);
+      s->started = true;
+      early_failed = s->failed || s->stopping;
+    }
+    if (early_failed) {
+      s->Stop();
+      return false;
+    }
     return true;
   };
 
@@ -793,26 +1011,34 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
     auto s = make_state(nullptr);
     if (!s || !try_open_and_start(s, nullptr, true)) {
       s = make_state(nullptr);
-      if (!s || !try_open_and_start(s, nullptr, false)) return false;
+      if (!s || !try_open_and_start(s, nullptr, false)) return nullptr;
     }
     selected = std::move(s);
   } else {
     ANativeWindow* direct_window =
         surface_output ? AcquireBoundOutputWindowLocked() : nullptr;
     const auto tiers =
-        BuildAndroidDecoderLowLatencyWaterfall(info.name, info.low_latency);
+        runtime_plan.allow_low_latency
+            ? BuildAndroidDecoderLowLatencyWaterfall(info.name,
+                                                     info.low_latency)
+            : std::vector<AndroidDecoderConfigureTier>{{false, 0, {}}};
     auto attempt_with_window = [&](ANativeWindow* win) -> bool {
       for (const auto& tier : tiers) {
-        // Prefer API>=28 async callbacks to eliminate 1ms polling lag; fall
-        // back to sync mode if a vendor codec rejects async setup.
-        for (bool use_async : {true, false}) {
-          if (use_async && !ResolveSetAsyncNotifyCallback()) continue;
+        // Prefer API>=28 async callbacks when runtime_plan allows it; fall back
+        // to sync mode if a vendor codec rejects async setup or degraded.
+        if (runtime_plan.allow_async && ResolveSetAsyncNotifyCallback()) {
           auto s = make_state(win);
           if (!s) return false;
-          if (try_open_and_start(s, &tier, use_async)) {
+          if (try_open_and_start(s, &tier, true)) {
             selected = std::move(s);
             return true;
           }
+        }
+        auto s = make_state(win);
+        if (!s) return false;
+        if (try_open_and_start(s, &tier, false)) {
+          selected = std::move(s);
+          return true;
         }
       }
       return false;
@@ -832,49 +1058,51 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
     if (!ok) {
       ok = attempt_with_window(nullptr);
     }
-    if (!ok || !selected) return false;
+    if (!ok || !selected) return nullptr;
   }
 
-  auto& s = selected;
   if (encoder_) {
     using GetInputFormat = AMediaFormat* (*)(AMediaCodec*);
     static const auto get_input_format = reinterpret_cast<GetInputFormat>(
         dlsym(RTLD_DEFAULT, "AMediaCodec_getInputFormat"));
     if (get_input_format) {
-      Format input(get_input_format(s->codec), AMediaFormat_delete);
+      Format input(get_input_format(selected->codec), AMediaFormat_delete);
       if (input) {
-        s->stride = Field(input.get(), "stride", w);
-        s->slice_height = Field(input.get(), "slice-height", h);
-        if (!s->slice_height) s->slice_height = h;
-        s->color = Field(input.get(), "color-format", info.color);
+        std::lock_guard<std::mutex> codec_lock(selected->mutex);
+        selected->stride = Field(input.get(), "stride", w);
+        selected->slice_height = Field(input.get(), "slice-height", h);
+        if (!selected->slice_height) selected->slice_height = h;
+        selected->color = Field(input.get(), "color-format", info.color);
       }
     }
-    if ((s->color != 19 && s->color != 21) || s->stride < w ||
-        s->slice_height < h || s->stride > 16384 || s->slice_height > 16384 ||
-        (s->stride & 1) || (s->slice_height & 1))
-      return false;
+    bool valid_encoder_layout = false;
+    {
+      std::lock_guard<std::mutex> codec_lock(selected->mutex);
+      valid_encoder_layout =
+          (selected->color == 19 || selected->color == 21) &&
+          selected->stride >= w && selected->slice_height >= h &&
+          selected->stride <= 16384 && selected->slice_height <= 16384 &&
+          !(selected->stride & 1) && !(selected->slice_height & 1);
+    }
+    if (!valid_encoder_layout) {
+      selected->Stop();
+      return nullptr;
+    }
   }
-  const bool async_active = s->async_mode;
-  const bool direct_surface = s->direct_surface_bound;
-  state_ = std::move(s);
-  LOG_INFO("Using MediaCodec [{}] {}x{}{} (async={}, direct_surface={})",
-           info.name, w, h,
-           surface_output ? " Surface output" : " ByteBuffer output",
-           async_active, direct_surface);
-  return true;
+  return selected;
 }
 
 void AndroidMediaCodec::DrainLoop() {
   for (;;) {
+    const uint64_t sequence =
+        wake_signal_->input_sequence.load(std::memory_order_acquire);
+    const uint64_t async_sequence =
+        wake_signal_->async_event_sequence.load(std::memory_order_acquire);
     std::shared_ptr<AndroidCodecState> state;
-    uint64_t sequence;
-    uint64_t async_sequence;
     {
-      std::unique_lock<std::mutex> lock(mutex_);
+      std::lock_guard<std::mutex> lock(mutex_);
       if (stopping_) return;
       state = state_;
-      sequence = input_sequence_;
-      async_sequence = async_event_sequence_;
     }
     if (state) {
       for (int i = 0; i < 32; ++i) {
@@ -883,74 +1111,108 @@ void AndroidMediaCodec::DrainLoop() {
         callback();
       }
     }
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (stopping_) return;
     // In API>=28 async mode, onAsyncOutputAvailable wakes this loop immediately
-    // with zero polling delay; only use a coarse 100ms timeout while frames are
-    // pending to enforce the 2s stall watchdog. In legacy sync mode, keep 1ms.
+    // with zero polling delay; use a coarse 100ms timeout while frames are
+    // pending to enforce the 2s stall watchdog. In sync mode, keep 1ms.
     bool pending = false;
     bool async_mode = false;
     bool has_async_output = false;
-    if (state_) {
-      std::lock_guard<std::mutex> codec_lock(state_->mutex);
-      async_mode = state_->async_mode;
-      has_async_output = !state_->async_outputs.empty();
-      pending = !state_->failed && !state_->pending.empty();
-      // Stop polling an idle reorder queue without losing its references.
-      // The next successful input wakes this thread immediately.
-      if (pending && state_->MayReorderPictures() &&
-          clock_->CurrentTimeUs() - state_->pending.rbegin()->second.submitted >
-              kOutputTimeoutUs)
-        pending = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_) return;
+      if (state_) {
+        std::lock_guard<std::mutex> codec_lock(state_->mutex);
+        async_mode = state_->async_mode;
+        has_async_output = !state_->async_outputs.empty();
+        pending = !state_->failed && !state_->pending.empty();
+        // Keep polling an HEVC decoder until its first decoded frame arrives so
+        // the 2s cold-start output watchdog fires promptly if the driver stalls.
+        if (pending && state_->MayReorderPictures() &&
+            state_->first_output_seen &&
+            clock_->CurrentTimeUs() -
+                    state_->pending.rbegin()->second.submitted >
+                kOutputTimeoutUs)
+          pending = false;
+      }
     }
     if (has_async_output) continue;
+    std::unique_lock<std::mutex> wake_lock(wake_signal_->mutex);
     auto changed = [&] {
-      return stopping_ || sequence != input_sequence_ ||
-             async_sequence != async_event_sequence_;
+      return wake_signal_->stopping ||
+             sequence !=
+                 wake_signal_->input_sequence.load(std::memory_order_acquire) ||
+             async_sequence !=
+                 wake_signal_->async_event_sequence.load(
+                     std::memory_order_acquire);
     };
     if (pending) {
-      wake_.wait_for(
-          lock,
+      wake_signal_->cv.wait_for(
+          wake_lock,
           async_mode ? std::chrono::milliseconds(100)
                      : std::chrono::milliseconds(1),
           changed);
     } else {
-      wake_.wait(lock, changed);
+      wake_signal_->cv.wait(wake_lock, changed);
     }
   }
 }
 
 AndroidMediaCodec::Result AndroidMediaCodec::Encode(
     const RawFrame& frame, std::function<int(const EncodedFrame&)> callback) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!encoder_ || !IsValidSize(frame.Width(), frame.Height()))
-    return Result::InvalidInput;
-  if ((!state_ || width_ != int(frame.Width()) ||
-       height_ != int(frame.Height())) &&
-      !Configure(frame.Width(), frame.Height())) {
-    return Result::ConfigureFailed;
-  }
-  bool success = false;
+  std::shared_ptr<AndroidCodecState> active_state;
+  int active_w = 0, active_h = 0;
   {
-    std::unique_lock<std::mutex> codec_lock(state_->mutex);
-    auto& s = *state_;
-    const size_t size = size_t(width_) * height_ * 3 / 2;
-    if (!frame.Buffer() || frame.Size() < size) return Result::InvalidInput;
-    if (!s.failed && !s.stopping && s.codec) {
-      ssize_t index = -1;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!encoder_ || !IsValidSize(frame.Width(), frame.Height()))
+      return Result::InvalidInput;
+    if ((!state_ || width_ != int(frame.Width()) ||
+         height_ != int(frame.Height())) &&
+        !ConfigureLocked(lock, frame.Width(), frame.Height())) {
+      return Result::ConfigureFailed;
+    }
+    active_state = state_;
+    active_w = width_;
+    active_h = height_;
+  }
+  if (!active_state) return Result::CodecError;
+  const size_t size = size_t(active_w) * active_h * 3 / 2;
+  if (!frame.Buffer() || frame.Size() < size) return Result::InvalidInput;
+
+  bool success = false;
+  bool timed_out = false;
+  bool codec_failed = false;
+  {
+    std::unique_lock<std::mutex> codec_lock(active_state->mutex);
+    auto& s = *active_state;
+    if (s.failed || s.stopping || !s.codec) {
+      codec_failed = s.failed;
+    } else {
+      const int64_t wait_ms = ComputeAndroidInputWaitMs(s.first_output_seen);
+      ssize_t index = AMEDIACODEC_INFO_TRY_AGAIN_LATER;
       if (s.async_mode) {
         if (s.async_inputs.empty()) {
-          s.input_cv.wait_for(codec_lock, std::chrono::milliseconds(10), [&] {
-            return !s.async_inputs.empty() || s.failed || s.stopping ||
-                   !s.codec;
-          });
+          s.input_cv.wait_for(
+              codec_lock, std::chrono::milliseconds(wait_ms), [&] {
+                return !s.async_inputs.empty() || s.failed || s.stopping ||
+                       !s.codec;
+              });
         }
-        if (!s.failed && !s.stopping && s.codec && !s.async_inputs.empty()) {
+        if (s.failed || s.stopping || !s.codec) {
+          codec_failed = s.failed;
+        } else if (!s.async_inputs.empty()) {
           index = s.async_inputs.front();
           s.async_inputs.pop_front();
+        } else {
+          timed_out = true;
         }
       } else {
-        index = AMediaCodec_dequeueInputBuffer(s.codec, 10000);
+        index = AMediaCodec_dequeueInputBuffer(s.codec, wait_ms * 1000);
+        if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+          timed_out = true;
+        } else if (index < 0) {
+          s.failed = true;
+          codec_failed = true;
+        }
       }
       if (index >= 0) {
         size_t capacity = 0;
@@ -961,96 +1223,148 @@ AndroidMediaCodec::Result AndroidMediaCodec::Encode(
           std::memset(input, 16, luma);
           std::memset(input + luma, 128, padded - luma);
           if (s.color == 21)
-            libyuv::NV12Copy(frame.Buffer(), width_,
-                             frame.Buffer() + size_t(width_) * height_, width_,
-                             input, s.stride, input + luma, s.stride, width_,
-                             height_);
+            libyuv::NV12Copy(frame.Buffer(), active_w,
+                             frame.Buffer() + size_t(active_w) * active_h,
+                             active_w, input, s.stride, input + luma, s.stride,
+                             active_w, active_h);
           else
-            libyuv::NV12ToI420(frame.Buffer(), width_,
-                               frame.Buffer() + size_t(width_) * height_,
-                               width_, input, s.stride, input + luma,
-                               s.stride / 2, input + luma * 5 / 4, s.stride / 2,
-                               width_, height_);
-          const int64_t pts = next_pts_ =
-              std::max(next_pts_ + 1, clock_->CurrentTimeUs());
+            libyuv::NV12ToI420(frame.Buffer(), active_w,
+                               frame.Buffer() + size_t(active_w) * active_h,
+                               active_w, input, s.stride, input + luma,
+                               s.stride / 2, input + luma * 5 / 4,
+                               s.stride / 2, active_w, active_h);
+          const int64_t pts = NextPts();
           success = AMediaCodec_queueInputBuffer(s.codec, index, 0, padded, pts,
                                                  0) == AMEDIA_OK;
-          if (success)
+          if (success) {
             s.pending.emplace(pts, Pending{frame.CapturedTimestamp(),
                                            0,
                                            clock_->CurrentTimeUs(),
                                            callback,
                                            {}});
+          } else {
+            s.failed = true;
+            codec_failed = true;
+          }
+        } else {
+          s.failed = true;
+          codec_failed = true;
         }
       }
     }
   }
   if (success) {
-    ++input_sequence_;
-    wake_.notify_one();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      consecutive_input_timeouts_ = 0;
+    }
+    wake_signal_->NotifyInput();
     return Result::Ok;
+  }
+  if (timed_out && !codec_failed) {
+    int timeouts = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      timeouts = ++consecutive_input_timeouts_;
+    }
+    if (timeouts < kAndroidMaxConsecutiveInputTimeouts) {
+      return Result::TryAgain;
+    }
+    std::lock_guard<std::mutex> codec_lock(active_state->mutex);
+    active_state->failed = true;
+    active_state->input_cv.notify_all();
   }
   return Result::CodecError;
 }
 AndroidMediaCodec::Result AndroidMediaCodec::Decode(
     const ReceivedFrame& frame,
     std::function<void(const DecodedFrame*)> callback) {
-  std::lock_guard<std::mutex> lock(mutex_);
   if (encoder_ || !frame.Buffer() || !frame.Size() ||
       frame.Size() > 8 * 1024 * 1024)
     return Result::InvalidInput;
-  int w = width_, h = height_;
-  bool reconfigure = false;
+
   size_t picture_offset = 0;
-  if (type_ == VideoCodecType::H264) {
-    parser_.ParseBitstream(frame.Buffer(), frame.Size());
-    parser_.GetResolution(&w, &h);
-  } else if (type_ == VideoCodecType::H265) {
-    const auto action = hevc_config_.ReadAccessUnit(frame.Buffer(), frame.Size(), state_ != nullptr);
-    if (action == H265DecoderConfig::Action::NoPicture) return Result::Ok;
-    if (action == H265DecoderConfig::Action::RequestKeyFrame) return Result::NeedKeyFrame;
-    reconfigure = action == H265DecoderConfig::Action::Configure;
-    // A Surface error can arrive asynchronously just before the recovery IDR.
-    // Reuse that IDR instead of dropping it to request yet another one.
-    if (state_ && hevc_config_.random_access) {
-      std::lock_guard<std::mutex> codec_lock(state_->mutex);
-      reconfigure = reconfigure || state_->failed;
-    }
-    // MediaCodec receives VPS/SPS/PPS through csd-0 at configure time.
-    picture_offset = hevc_config_.picture_offset;
-    w = hevc_config_.width;
-    h = hevc_config_.height;
-  } else {
-    Dav1dSequenceHeader header{};
-    if (dav1d_parse_sequence_header(&header, frame.Buffer(), frame.Size()) ==
-        0) {
-      w = header.max_width;
-      h = header.max_height;
-    }
-  }
-  if (!IsValidSize(w, h)) return Result::NeedKeyFrame;
-  if ((reconfigure || !state_ || width_ != w || height_ != h) && !Configure(w, h)) {
-    return Result::ConfigureFailed;
-  }
-  bool success = false;
+  std::shared_ptr<AndroidCodecState> active_state;
   {
-    std::unique_lock<std::mutex> codec_lock(state_->mutex);
-    auto& s = *state_;
-    if (!s.failed && !s.stopping && s.codec) {
-      ssize_t index = -1;
+    std::unique_lock<std::mutex> lock(mutex_);
+    int w = width_, h = height_;
+    bool reconfigure = false;
+    if (type_ == VideoCodecType::H264) {
+      parser_.ParseBitstream(frame.Buffer(), frame.Size());
+      parser_.GetResolution(&w, &h);
+    } else if (type_ == VideoCodecType::H265) {
+      const auto action = hevc_config_.ReadAccessUnit(
+          frame.Buffer(), frame.Size(), state_ != nullptr);
+      if (action == H265DecoderConfig::Action::NoPicture) return Result::Ok;
+      if (action == H265DecoderConfig::Action::RequestKeyFrame)
+        return Result::NeedKeyFrame;
+      reconfigure = action == H265DecoderConfig::Action::Configure;
+      // A Surface or runtime error can arrive asynchronously right before a
+      // recovery IDR. Reuse that IDR to degrade/reconfigure immediately.
+      if (state_ && hevc_config_.random_access) {
+        std::lock_guard<std::mutex> codec_lock(state_->mutex);
+        reconfigure = reconfigure || state_->failed;
+      }
+      // MediaCodec receives VPS/SPS/PPS through csd-0 at configure time.
+      picture_offset = hevc_config_.picture_offset;
+      w = hevc_config_.width;
+      h = hevc_config_.height;
+    } else {
+      Dav1dSequenceHeader header{};
+      if (dav1d_parse_sequence_header(&header, frame.Buffer(), frame.Size()) ==
+          0) {
+        w = header.max_width;
+        h = header.max_height;
+      }
+    }
+    if (!IsValidSize(w, h)) return Result::NeedKeyFrame;
+    if ((reconfigure || !state_ || width_ != w || height_ != h) &&
+        !ConfigureLocked(lock, w, h)) {
+      return Result::ConfigureFailed;
+    }
+    active_state = state_;
+  }
+  if (!active_state) return Result::CodecError;
+
+  bool success = false;
+  bool timed_out = false;
+  bool codec_failed = false;
+  bool first_output = false;
+  std::string codec_name;
+  {
+    std::unique_lock<std::mutex> codec_lock(active_state->mutex);
+    auto& s = *active_state;
+    first_output = s.first_output_seen;
+    codec_name = s.name;
+    if (s.failed || s.stopping || !s.codec) {
+      codec_failed = s.failed;
+    } else {
+      const int64_t wait_ms = ComputeAndroidInputWaitMs(s.first_output_seen);
+      ssize_t index = AMEDIACODEC_INFO_TRY_AGAIN_LATER;
       if (s.async_mode) {
         if (s.async_inputs.empty()) {
-          s.input_cv.wait_for(codec_lock, std::chrono::milliseconds(10), [&] {
-            return !s.async_inputs.empty() || s.failed || s.stopping ||
-                   !s.codec;
-          });
+          s.input_cv.wait_for(
+              codec_lock, std::chrono::milliseconds(wait_ms), [&] {
+                return !s.async_inputs.empty() || s.failed || s.stopping ||
+                       !s.codec;
+              });
         }
-        if (!s.failed && !s.stopping && s.codec && !s.async_inputs.empty()) {
+        if (s.failed || s.stopping || !s.codec) {
+          codec_failed = s.failed;
+        } else if (!s.async_inputs.empty()) {
           index = s.async_inputs.front();
           s.async_inputs.pop_front();
+        } else {
+          timed_out = true;
         }
       } else {
-        index = AMediaCodec_dequeueInputBuffer(s.codec, 10000);
+        index = AMediaCodec_dequeueInputBuffer(s.codec, wait_ms * 1000);
+        if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+          timed_out = true;
+        } else if (index < 0) {
+          s.failed = true;
+          codec_failed = true;
+        }
       }
       if (index >= 0) {
         size_t capacity = 0;
@@ -1058,46 +1372,97 @@ AndroidMediaCodec::Result AndroidMediaCodec::Decode(
         const size_t picture_size = frame.Size() - picture_offset;
         if (input && capacity >= picture_size) {
           std::memcpy(input, frame.Buffer() + picture_offset, picture_size);
-          const int64_t pts = next_pts_ =
-              std::max(next_pts_ + 1, clock_->CurrentTimeUs());
+          const int64_t pts = NextPts();
           success = AMediaCodec_queueInputBuffer(
                         s.codec, index, 0, picture_size, pts, 0) == AMEDIA_OK;
-          if (success)
+          if (success) {
             s.pending.emplace(pts, Pending{frame.CapturedTimestamp(),
                                            frame.ReceivedTimestamp(),
                                            clock_->CurrentTimeUs(),
                                            {},
                                            callback});
+          } else {
+            s.failed = true;
+            codec_failed = true;
+          }
+        } else {
+          s.failed = true;
+          codec_failed = true;
         }
       }
     }
   }
   if (success) {
-    ++input_sequence_;
-    wake_.notify_one();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      consecutive_input_timeouts_ = 0;
+    }
+    wake_signal_->NotifyInput();
     return Result::Ok;
+  }
+  if (timed_out && !codec_failed) {
+    int timeouts = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      timeouts = ++consecutive_input_timeouts_;
+    }
+    if (timeouts < kAndroidMaxConsecutiveInputTimeouts) {
+      if (timeouts == 1 || timeouts == 3) {
+        LOG_WARN(
+            "MediaCodec [{}] input buffer wait timed out (count={}/{}, "
+            "first_output={}); returning TryAgain",
+            codec_name, timeouts, kAndroidMaxConsecutiveInputTimeouts,
+            first_output);
+      }
+      return Result::TryAgain;
+    }
+    LOG_WARN(
+        "MediaCodec [{}] exhausted {} consecutive input buffer timeouts "
+        "(first_output={}); escalating to runtime degrade",
+        codec_name, timeouts, first_output);
+    std::lock_guard<std::mutex> codec_lock(active_state->mutex);
+    active_state->failed = true;
+    active_state->input_cv.notify_all();
   }
   return Result::CodecError;
 }
 int AndroidMediaCodec::ForceIdr() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!encoder_ || !state_) return -1;
-  std::lock_guard<std::mutex> codec_lock(state_->mutex);
+  std::shared_ptr<AndroidCodecState> active_state;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!encoder_ || !state_) return -1;
+    active_state = state_;
+  }
+  std::lock_guard<std::mutex> codec_lock(active_state->mutex);
+  if (!active_state->codec || !active_state->started || active_state->failed ||
+      active_state->stopping)
+    return -1;
   auto f = NewFormat();
   AMediaFormat_setInt32(f.get(), "request-sync", 0);
-  return AMediaCodec_setParameters(state_->codec, f.get()) == AMEDIA_OK ? 0
-                                                                        : -1;
+  return AMediaCodec_setParameters(active_state->codec, f.get()) == AMEDIA_OK
+             ? 0
+             : -1;
 }
 int AndroidMediaCodec::SetTargetBitrate(int bitrate) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  config_.init_bitrate =
-      ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
-  if (!encoder_ || !state_) return -1;
-  std::lock_guard<std::mutex> codec_lock(state_->mutex);
+  std::shared_ptr<AndroidCodecState> active_state;
+  int clamped_bitrate = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.init_bitrate =
+        ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
+    clamped_bitrate = config_.init_bitrate;
+    if (!encoder_ || !state_) return -1;
+    active_state = state_;
+  }
+  std::lock_guard<std::mutex> codec_lock(active_state->mutex);
+  if (!active_state->codec || !active_state->started || active_state->failed ||
+      active_state->stopping)
+    return -1;
   auto f = NewFormat();
-  AMediaFormat_setInt32(f.get(), "video-bitrate", config_.init_bitrate);
-  return AMediaCodec_setParameters(state_->codec, f.get()) == AMEDIA_OK ? 0
-                                                                        : -1;
+  AMediaFormat_setInt32(f.get(), "video-bitrate", clamped_bitrate);
+  return AMediaCodec_setParameters(active_state->codec, f.get()) == AMEDIA_OK
+             ? 0
+             : -1;
 }
 int AndroidMediaCodec::GetResolution(int* w, int* h) const {
   std::lock_guard<std::mutex> lock(mutex_);

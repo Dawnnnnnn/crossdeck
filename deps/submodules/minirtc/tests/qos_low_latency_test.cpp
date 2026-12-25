@@ -3014,25 +3014,44 @@ bool TestWave2Hevc444HdrAndroidAndMedFixes() {
                  "MED-09: ResetHdrColorToSdr must preserve existing 8-bit SDR colorimetry");
   }
 
-  // 4. Android MediaCodec vendor low-latency waterfall & Exynos C2 ranking.
+  // 4. Android MediaCodec safe low-latency waterfall & Exynos C2 ranking.
   {
+    ok &= Expect(kAndroidHighOperatingRate == 240 &&
+                     kAndroidFallbackOperatingRate == 120,
+                 "Android operating-rate ceiling must stay conservative (240/120, never 32767)");
+
     const auto qti_tiers =
         BuildAndroidDecoderLowLatencyWaterfall("c2.qti.hevc.decoder", true);
-    ok &= Expect(qti_tiers.size() >= 4 &&
+    ok &= Expect(qti_tiers.size() == 4 &&
                      qti_tiers[0].enable_standard_low_latency &&
                      qti_tiers[0].operating_rate == kAndroidHighOperatingRate &&
-                     qti_tiers[0].vendor_keys.size() == 2 &&
-                     std::string(qti_tiers[0].vendor_keys[0].key) ==
-                         "vendor.qti-ext-dec-low-latency.enable" &&
-                     qti_tiers[0].vendor_keys[0].value == 1 &&
-                     std::string(qti_tiers[0].vendor_keys[1].key) ==
-                         "vendor.qti-ext-dec-picture-order.enable" &&
-                     qti_tiers[0].vendor_keys[1].value == 1 &&
+                     qti_tiers[0].vendor_keys.empty() &&
+                     qti_tiers[1].enable_standard_low_latency &&
                      qti_tiers[1].operating_rate ==
                          kAndroidFallbackOperatingRate &&
-                     qti_tiers[2].vendor_keys.empty() &&
+                     qti_tiers[1].vendor_keys.empty() &&
+                     qti_tiers[2].enable_standard_low_latency &&
+                     qti_tiers[2].operating_rate == 0 &&
+                     !qti_tiers[3].enable_standard_low_latency &&
                      qti_tiers[3].operating_rate == 0,
-                 "Android Qualcomm waterfall must include QTI low-latency + picture-order keys and 32767->120->omit fallback");
+                 "Android Qualcomm standard-low-latency waterfall must use public low-latency API only (240->120->0->baseline)");
+
+    const auto qti_legacy_tiers =
+        BuildAndroidDecoderLowLatencyWaterfall("OMX.qcom.video.decoder.hevc", false);
+    bool has_picture_order = false;
+    for (const auto& t : qti_legacy_tiers) {
+      for (const auto& kv : t.vendor_keys) {
+        if (kv.key && std::string(kv.key) == "vendor.qti-ext-dec-picture-order.enable") {
+          has_picture_order = true;
+        }
+      }
+    }
+    ok &= Expect(!has_picture_order && !qti_legacy_tiers.empty() &&
+                     qti_legacy_tiers[0].vendor_keys.size() == 1 &&
+                     std::string(qti_legacy_tiers[0].vendor_keys[0].key) ==
+                         "vendor.qti-ext-dec-low-latency.enable" &&
+                     qti_legacy_tiers[0].vendor_keys[0].value == 1,
+                 "Android Qualcomm legacy waterfall must include only qti low-latency key and never picture-order");
 
     const auto mtk_tiers =
         BuildAndroidDecoderLowLatencyWaterfall("c2.mtk.hevc.decoder", false);
@@ -3042,7 +3061,7 @@ bool TestWave2Hevc444HdrAndroidAndMedFixes() {
                      std::string(mtk_tiers[0].vendor_keys[0].key) ==
                          "vdec-lowlatency" &&
                      mtk_tiers[0].vendor_keys[0].value == 1,
-                 "Android MediaTek waterfall must emit vdec-lowlatency=1");
+                 "Android MediaTek legacy waterfall must emit vdec-lowlatency=1");
 
     const int exynos_c2_score = ComputeAndroidDecoderPriorityScore(
         "c2.exynos.hevc.decoder", false, false, false);
@@ -3248,8 +3267,12 @@ bool TestWave2Hevc444HdrAndroidAndMedFixes() {
           android_mc.find("BuildAndroidDecoderLowLatencyWaterfall(") !=
               std::string::npos &&
           android_mc.find("AcquireBoundOutputWindowLocked()") !=
+              std::string::npos &&
+          android_mc.find("AndroidDrainWakeSignal") != std::string::npos &&
+          android_mc.find("Result::TryAgain") != std::string::npos &&
+          android_mc.find("IsAndroidOutputWatchdogTripped(") !=
               std::string::npos,
-      "AndroidMediaCodec must use vendor waterfall, direct Surface bind, and async notify callback");
+      "AndroidMediaCodec must use safe waterfall, direct Surface bind, leaf wake signal, TryAgain backpressure, and output watchdog");
 
   return ok;
 }
