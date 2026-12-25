@@ -33,6 +33,7 @@ public:
   void UpgradeHistory();
   bool SelectHistoryServer();
   void ApplyPreviewPreference();
+  bool ClearSavedPreviews();
   const std::filesystem::path& HistoryDirectory() const { return history_directory_; }
   int SaveRecentConnectionAliases() const;
   std::string RecentConnectionDisplayName(
@@ -89,7 +90,7 @@ private:
   bool BindLocked(const std::string& key, const std::string& identity, bool reuse);
   std::string IdentityLocked(const std::string& key) const;
   ServerIdentities identities_;
-  bool ReadV3Locked();
+  bool ReadV3Locked(bool* upgraded_from_legacy = nullptr);
   bool ReadV2Locked();
   void ActivateIdentity(const char *identity, bool self_hosted);
 

@@ -1955,10 +1955,22 @@ void GuiRuntime::HideDeviceIdentity() {
 #endif
 }
 
+MiniRtcVideoCodec GuiRuntime::ResolvedPreferredVideoCodec() const {
+  if (!config_center_) return MiniRtcVideoCodecH265;
+  MiniRtcVideoCapabilities caps{};
+  caps.struct_size = sizeof(caps);
+  if (MiniRtcQueryVideoCapabilities(&caps) == 0) {
+    return config_center_->ResolvePreferredVideoCodec(caps);
+  }
+  return config_center_->GetPreferredVideoCodec();
+}
+
 bool GuiRuntime::UpdateNetworkTime() {
   // A local host pipe must remain available even without internet access.
   // Never send independent UDP queries in IP-only mode or through a proxy policy.
-  const bool enabled = config_center_->IsRoughtimeEnabled() && IdConnectionsAllowed() &&
+  const bool want_roughtime =
+      config_center_->IsRoughtimeEnabled() || roughtime_auto_triggered_;
+  const bool enabled = want_roughtime && IdConnectionsAllowed() &&
                        config_center_->GetProxySettings().mode == ProxyMode::Off;
   network_time_ = roughtime_.Poll(enabled);
   return !enabled || network_time_ == NetworkTimeStatus::Ready;
@@ -2079,7 +2091,7 @@ int GuiRuntime::CreateConnectionPeer() {
 #else
   params_.native_video_output = false;
 #endif
-  preferred_video_codec_ = config_center_->GetPreferredVideoCodec();
+  preferred_video_codec_ = ResolvedPreferredVideoCodec();
   params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
   params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
   params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();

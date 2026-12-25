@@ -100,6 +100,28 @@ inline int ApplyMainWindowStrings(
       std::vector{Text(localization::Literal("跟随系统主题", language)),
                   Text(localization::Literal("亮色", language)),
                   Text(localization::Literal("暗色", language))}));
+  window->set_codec_options(std::make_shared<slint::VectorModel<slint::SharedString>>(
+      std::vector{Text(localization::Literal("自动（推荐）", language)),
+                  Text("H.265"),
+                  Text("H.264"),
+                  Text("AV1")}));
+  window->set_update_mode_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector{
+          Text(localization::Literal("后台下载并提醒", language)),
+          Text(localization::Literal("空闲时自动安装", language)),
+          Text(localization::Literal("仅手动检查", language))}));
+  window->set_turn_mode_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector{
+          Text(localization::Literal("自动（优先 P2P 直连）", language)),
+          Text(localization::Literal("仅 P2P 直连", language)),
+          Text(localization::Literal("强制中继（自动协议）", language)),
+          Text(localization::Literal("强制 UDP 中继", language)),
+          Text(localization::Literal("强制 TCP 中继", language))}));
+  window->set_key_mapping_preset_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector{
+          Text(localization::Literal("原始按键", language)),
+          Text(localization::Literal("快捷键习惯", language)),
+          Text(localization::Literal("物理位置", language))}));
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   std::vector<slint::SharedString> backends{
       Text(localization::Literal("自动", language)),
@@ -339,17 +361,25 @@ inline int ApplyMainWindowStrings(
   strings.set_privacy_mode(Text(localization::Literal("隐私屏模式", language)));
   std::vector<slint::SharedString> privacy_modes;
   std::vector<bool> privacy_modes_enabled;
+  std::vector<slint::SharedString> privacy_unified{
+      Text(localization::Literal("关闭", language))};
+  std::vector<bool> privacy_unified_enabled{true};
   for (auto mode : kPrivacyScreenModes) {
-    privacy_modes_enabled.push_back(IsPrivacyScreenModeSupported(mode));
+    const bool supported = IsPrivacyScreenModeSupported(mode);
+    privacy_modes_enabled.push_back(supported);
+    privacy_unified_enabled.push_back(supported);
     switch (mode) {
       case PrivacyScreenMode::cover:
         privacy_modes.emplace_back(localization::Literal("隐私提示画面", language));
+        privacy_unified.emplace_back(localization::Literal("隐私提示画面", language));
         break;
       case PrivacyScreenMode::black:
         privacy_modes.emplace_back(localization::Literal("纯黑画面", language));
+        privacy_unified.emplace_back(localization::Literal("纯黑画面", language));
         break;
       case PrivacyScreenMode::display_off:
         privacy_modes.emplace_back(localization::Literal("关闭实体显示器", language));
+        privacy_unified.emplace_back(localization::Literal("关闭实体显示器", language));
         break;
     }
   }
@@ -357,6 +387,17 @@ inline int ApplyMainWindowStrings(
       std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(privacy_modes)));
   window->set_privacy_modes_enabled(
       std::make_shared<slint::VectorModel<bool>>(std::move(privacy_modes_enabled)));
+  window->set_privacy_unified_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(privacy_unified)));
+  window->set_privacy_unified_enabled(
+      std::make_shared<slint::VectorModel<bool>>(std::move(privacy_unified_enabled)));
+#else
+  window->set_privacy_unified_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector{
+          Text(localization::Literal("关闭", language)),
+          Text(localization::Literal("隐私提示画面", language))}));
+  window->set_privacy_unified_enabled(
+      std::make_shared<slint::VectorModel<bool>>(std::vector{true, true}));
 #endif
   strings.set_mute_local_audio(Text(localization::mute_local_audio[language]));
   strings.set_capture_all_audio_outputs(Text(localization::capture_all_audio_outputs[language]));
@@ -457,6 +498,44 @@ inline int ApplyMainWindowStrings(
   strings.set_access_website(Text(localization::access_website[language]));
   strings.set_release_date_label(Text(localization::release_date[language]));
   strings.set_later(Text(localization::cancel[language]));
+  strings.set_settings_nav_general(Text(localization::Literal("常规", language)));
+  strings.set_settings_nav_host_security(Text(localization::Literal("被控与安全", language)));
+  strings.set_settings_nav_control_shortcuts(Text(localization::Literal("操控与快捷键", language)));
+  strings.set_settings_nav_advanced(Text(localization::Literal("高级设置", language)));
+  strings.set_settings_group_appearance(Text(localization::Literal("外观与语言", language)));
+  strings.set_settings_group_daily(Text(localization::Literal("常规协作与系统", language)));
+  strings.set_settings_group_host_protection(Text(localization::Literal("被控端行为与隐私", language)));
+  strings.set_settings_group_host_access(Text(localization::Literal("预览与可信访问", language)));
+  strings.set_settings_group_key_mapping(Text(localization::Literal("跨端键位映射", language)));
+  strings.set_settings_group_shortcuts(Text(localization::Literal("功能快捷键", language)));
+  strings.set_settings_group_adv_video(Text(localization::Literal("视频与编码", language)));
+  strings.set_settings_group_adv_network(Text(localization::Literal("网络与自建服务器", language)));
+  strings.set_settings_group_adv_tunnel(Text(localization::Literal("安全隧道与外设", language)));
+  strings.set_settings_group_adv_diagnostics(Text(localization::Literal("更新源与诊断", language)));
+  strings.set_update_mode_label(Text(localization::Literal("软件更新方式", language)));
+  strings.set_update_mode_hint(Text(localization::Literal("选择检测到新版本时的自动下载与安装策略。", language)));
+  strings.set_privacy_unified_label(Text(localization::Literal("被控隐私屏", language)));
+  strings.set_privacy_unified_hint(Text(localization::Literal("设备被远程控制时自动遮蔽本地屏幕，防止旁人窥视。", language)));
+  strings.set_clear_previews(Text(localization::Literal("清除预览图", language)));
+  strings.set_clear_previews_done(Text(localization::Literal("已清除全部连接预览图", language)));
+  strings.set_key_mapping_default_label(Text(localization::Literal("默认映射方案", language)));
+  strings.set_key_mapping_default_hint(Text(localization::Literal("用于新建跨平台远程连接；单台设备仍可在会话内单独覆盖。", language)));
+  strings.set_shortcuts_hint(Text(localization::Literal("点击右侧按键框后按下组合键即可修改（按 Esc 取消，按 Backspace 清除）。老板键可一键隐藏或恢复全部窗口。", language)));
+  strings.set_shortcut_recording_prompt(Text(localization::Literal("请按下组合键…", language)));
+  strings.set_shortcut_unbound(Text(localization::Literal("未设置", language)));
+  strings.set_shortcut_clear(Text(localization::Literal("清除", language)));
+  strings.set_shortcut_reset_all(Text(localization::Literal("恢复默认快捷键", language)));
+  strings.set_shortcut_conflict_hint(Text(localization::Literal("该快捷键与其他动作冲突", language)));
+  strings.set_codec_auto(Text(localization::Literal("自动（推荐）", language)));
+  strings.set_turn_mode_label(Text(localization::Literal("中继转发策略", language)));
+  strings.set_turn_mode_hint(Text(localization::Literal("默认自动优先 P2P 直连并在失败时自动回退中继；仅在严苛防火墙或排障时手动切换。", language)));
+  strings.set_roughtime_auto_hint(Text(localization::Literal("日常保持关闭即可；仅在检测到 TLS 证书时间异常时会自动校验，可在此手动常开。", language)));
+  strings.set_allow_remote_update_label(Text(localization::Literal("允许控制端发起远程升级", language)));
+  strings.set_allow_remote_update_hint(Text(localization::Literal("允许已通过身份校验的控制端检查并触发本机客户端更新。", language)));
+  strings.set_reset_device_memories_label(Text(localization::Literal("重置所有设备显示与操控记忆", language)));
+  strings.set_reset_device_memories_action(Text(localization::Literal("一键重置", language)));
+  strings.set_reset_device_memories_done(Text(localization::Literal("已重置所有设备的画质、分辨率、窗口与操控记忆", language)));
+  strings.set_gallery_settings_title(Text(localization::Literal("桌面墙画质与带宽设置", language)));
   return language;
 }
 
@@ -687,6 +766,43 @@ inline int ApplyStreamWindowStrings(
   strings.set_extended_display_install_driver(Text(localization::Literal("一键在宿主机安装虚拟屏驱动", language)));
   strings.set_extended_display_retry(Text(localization::Literal("重试", language)));
   strings.set_extended_display_disconnect(Text(localization::Literal("断开拓展屏", language)));
+  strings.set_bar_display(Text(localization::Literal("显示 / 多屏", language)));
+  strings.set_bar_picture(Text(localization::Literal("画面与画质", language)));
+  strings.set_bar_control(Text(localization::Literal("操控与快捷键", language)));
+  strings.set_bar_more(Text(localization::Literal("更多", language)));
+  strings.set_tab_picture(Text(localization::Literal("画面", language)));
+  strings.set_tab_control(Text(localization::Literal("操控", language)));
+  strings.set_tab_connection(Text(localization::Literal("连接与诊断", language)));
+  strings.set_quality_preset_title(Text(localization::Literal("画质场景", language)));
+  strings.set_quality_preset_custom(Text(localization::Literal("自定义", language)));
+  strings.set_preset_smart_title(Text(localization::Literal("智能均衡", language)));
+  strings.set_preset_smart_desc(Text(localization::Literal("推荐 · 清晰流畅平衡", language)));
+  strings.set_preset_office_title(Text(localization::Literal("办公文字", language)));
+  strings.set_preset_office_desc(Text(localization::Literal("4:4:4 · 锐利文字", language)));
+  strings.set_preset_cinema_title(Text(localization::Literal("影视原画", language)));
+  strings.set_preset_cinema_desc(Text(localization::Literal("高码率 · HDR", language)));
+  strings.set_preset_esports_title(Text(localization::Literal("极速电竞", language)));
+  strings.set_preset_esports_desc(Text(localization::Literal("高帧率 · 低延迟", language)));
+  strings.set_preset_lowbw_title(Text(localization::Literal("省流弱网", language)));
+  strings.set_preset_lowbw_desc(Text(localization::Literal("30fps · 稳定省流", language)));
+  strings.set_advanced_video_section(Text(localization::Literal("高级画质参数", language)));
+  strings.set_quick_shortcuts_section(Text(localization::Literal("快捷组合键", language)));
+  strings.set_gaming_peripherals_section(Text(localization::Literal("游戏与外设", language)));
+  strings.set_sensitivity_section(Text(localization::Literal("灵敏度微调", language)));
+  strings.set_network_diag_section(Text(localization::Literal("专业链路诊断与路由切换", language)));
+  strings.set_floating_stats_card(Text(localization::Literal("浮动网络监控卡", language)));
+  strings.set_hide_floating_ball_fs(Text(localization::Literal("全屏时隐藏悬浮球", language)));
+  strings.set_hide_floating_ball_fs_hint(Text(localization::Literal("鼠标停靠边缘 0.6 秒或按快捷键即可唤出", language)));
+  strings.set_color_conflict_title(Text(localization::Literal("切换色彩模式？", language)));
+  strings.set_color_conflict_to_hdr(Text(localization::Literal("HDR 10-bit 与真彩模式 (4:4:4) 不可同时开启。是否立即关闭 4:4:4 并开启 HDR 10-bit？", language)));
+  strings.set_color_conflict_to_444(Text(localization::Literal("真彩模式 (4:4:4) 与 HDR 10-bit 不可同时开启。是否立即关闭 HDR 10-bit 并开启真彩模式 (4:4:4)？", language)));
+  strings.set_color_conflict_switch(Text(localization::Literal("一键切换", language)));
+  strings.set_reconnect_repunch(Text(localization::Literal("重新打洞", language)));
+  strings.set_reconnect_relay(Text(localization::Literal("切换中继", language)));
+  strings.set_reconnect_retry_now(Text(localization::Literal("立即重试", language)));
+  strings.set_stutter_dismiss(Text(localization::Literal("关闭", language)));
+  strings.set_stutter_dont_show(Text(localization::Literal("不再提示", language)));
+  strings.set_file_drop_hint(Text(localization::Literal("松开即可发送至远端窗口或默认接收目录", language)));
   return language;
 }
 

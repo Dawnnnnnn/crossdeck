@@ -157,6 +157,18 @@ export component SettingsGroup inherits Rectangle {
     }
 }
 
+export component SettingsCard inherits FlatSurface {
+    height: card-rows.preferred-height;
+    background: UiTheme.surface;
+    border-radius: UiRadius.surface;
+    outline-color: UiSurface.edge;
+    card-rows := VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+        @children
+    }
+}
+
 export component SettingsRow inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;

@@ -19,6 +19,7 @@
 #if defined(_WIN32)
 #include <io.h>
 #include <windows.h>
+#include <wincrypt.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -38,6 +39,86 @@
 
 namespace crossdesk {
 namespace {
+
+#if defined(_WIN32)
+constexpr char kDpapiCacheMagic[8] = {'C', 'D', 'D', 'P', 'A', 'P', 'I', '1'};
+
+bool ProtectCachePayloadWindows(const void *data, size_t size,
+                                std::string &encoded) {
+  DATA_BLOB input{static_cast<DWORD>(size),
+                  const_cast<BYTE *>(static_cast<const BYTE *>(data))};
+  DATA_BLOB output{};
+  if (!CryptProtectData(&input, L"CrossDeck credential cache", nullptr, nullptr,
+                        nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+    return false;
+  }
+  encoded.assign(kDpapiCacheMagic, sizeof(kDpapiCacheMagic));
+  encoded.append(reinterpret_cast<const char *>(output.pbData), output.cbData);
+  SecureZeroMemory(output.pbData, output.cbData);
+  LocalFree(output.pbData);
+  return true;
+}
+
+bool UnprotectCachePayloadWindows(const std::string &raw, void *out,
+                                  size_t expected_size, bool *was_dpapi) {
+  if (was_dpapi) *was_dpapi = false;
+  if (raw.size() > sizeof(kDpapiCacheMagic) &&
+      std::memcmp(raw.data(), kDpapiCacheMagic, sizeof(kDpapiCacheMagic)) == 0) {
+    if (was_dpapi) *was_dpapi = true;
+    const size_t cipher_size = raw.size() - sizeof(kDpapiCacheMagic);
+    DATA_BLOB input{
+        static_cast<DWORD>(cipher_size),
+        reinterpret_cast<BYTE *>(const_cast<char *>(raw.data() + sizeof(kDpapiCacheMagic)))};
+    DATA_BLOB output{};
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+      return false;
+    }
+    const bool ok = output.cbData == expected_size;
+    if (ok) {
+      std::memcpy(out, output.pbData, expected_size);
+    }
+    SecureZeroMemory(output.pbData, output.cbData);
+    LocalFree(output.pbData);
+    return ok;
+  }
+  if (raw.size() == expected_size) {
+    std::memcpy(out, raw.data(), expected_size);
+    return true;
+  }
+  return false;
+}
+
+bool ReadWindowsPrivateCache(const std::filesystem::path &path,
+                             std::string &content) {
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  if (!ec && status.type() == std::filesystem::file_type::not_found) {
+    return false;
+  }
+  content = private_file::Read(path);
+  return true;
+}
+
+bool WriteWindowsProtectedCache(const std::filesystem::path &target,
+                                const void *data, size_t size) {
+  try {
+    private_file::EnsureDirectory(target.parent_path(), true);
+    std::string payload;
+    if (!ProtectCachePayloadWindows(data, size, payload)) {
+      LOG_WARN("DPAPI CryptProtectData unavailable for credential cache; falling back to private_file ACL storage");
+      payload.assign(static_cast<const char *>(data), size);
+    }
+    private_file::Write(target, payload);
+    SecureZeroMemory(payload.data(), payload.size());
+    return true;
+  } catch (const std::exception &e) {
+    LOG_ERROR("Failed to write protected credential cache '{}': {}",
+              PathToUtf8(target), e.what());
+    return false;
+  }
+}
+#endif
 
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
 bool RestrictCachePermissions(const std::filesystem::path &path,
@@ -372,6 +453,18 @@ int SettingsManager::SaveLocked(bool publish) {
   cache_v3_.checksum =
       credential_cache::Checksum(&cache_v3_, offsetof(CacheV3, checksum));
 
+#if defined(_WIN32)
+  const auto cache_dir = PathFromUtf8(owner_.cache_path_);
+  if (!WriteWindowsProtectedCache(cache_dir / "secure_cache_v3.enc",
+                                  &cache_v3_, sizeof(cache_v3_))) {
+    return -1;
+  }
+  // Stop maintaining redundant plaintext v1/v2 copies once DPAPI/ACL-protected
+  // v3 cache is durably persisted; clean up obsolete legacy files.
+  std::error_code remove_ec;
+  std::filesystem::remove(cache_dir / "secure_cache_v2.enc", remove_ec);
+  std::filesystem::remove(cache_dir / "secure_cache.enc", remove_ec);
+#else
   if (!WriteFileAtomically(owner_.cache_path_ + "/secure_cache_v3.enc",
                            &cache_v3_, sizeof(cache_v3_))) {
     return -1;
@@ -391,13 +484,32 @@ int SettingsManager::SaveLocked(bool publish) {
                            &cache_v1_, sizeof(cache_v1_))) {
     LOG_WARN("Failed to update legacy v1 credential cache");
   }
+#endif
 
   return !publish || owner_.PublishSharedIdentity() ? 0 : -1;
 }
 
-bool SettingsManager::ReadV3Locked() {
+bool SettingsManager::ReadV3Locked(bool *upgraded_from_legacy) {
+  if (upgraded_from_legacy) *upgraded_from_legacy = false;
   CacheV3 loaded{};
-#if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32)
+  std::string raw;
+  const auto path = PathFromUtf8(owner_.cache_path_) / "secure_cache_v3.enc";
+  if (!ReadWindowsPrivateCache(path, raw)) {
+    return false;
+  }
+  bool was_dpapi = false;
+  const bool decoded =
+      UnprotectCachePayloadWindows(raw, &loaded, sizeof(loaded), &was_dpapi);
+  SecureZeroMemory(raw.data(), raw.size());
+  if (!decoded) {
+    LOG_WARN("Ignore invalid v3 credential cache");
+    return false;
+  }
+  if (upgraded_from_legacy && !was_dpapi) {
+    *upgraded_from_legacy = true;
+  }
+#elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   if (!ReadCredentialCache(owner_.cache_path_ + "/secure_cache_v3.enc",
                            &loaded, sizeof(loaded))) {
     return false;
@@ -432,7 +544,19 @@ bool SettingsManager::ReadV3Locked() {
 }
 
 bool SettingsManager::ReadV2Locked() {
-#if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32)
+  std::string raw;
+  const auto path = PathFromUtf8(owner_.cache_path_) / "secure_cache_v2.enc";
+  if (!ReadWindowsPrivateCache(path, raw)) {
+    return false;
+  }
+  const bool decoded =
+      UnprotectCachePayloadWindows(raw, &cache_v2_, sizeof(cache_v2_), nullptr);
+  SecureZeroMemory(raw.data(), raw.size());
+  if (!decoded) {
+    return false;
+  }
+#elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   if (!ReadCredentialCache(owner_.cache_path_ + "/secure_cache_v2.enc",
                            &cache_v2_, sizeof(cache_v2_))) {
     return false;
@@ -471,8 +595,13 @@ bool SettingsManager::LoadDeviceStatus() {
     if (!ReadV2Locked()) return false;
   } else if (std::filesystem::exists(cache / "secure_cache.enc")) {
 #ifdef _WIN32
-    std::ifstream file(cache / "secure_cache.enc", std::ios::binary);
-    if (!file.read(reinterpret_cast<char*>(&cache_v1_), sizeof(cache_v1_))) return false;
+    std::string raw;
+    if (!ReadWindowsPrivateCache(cache / "secure_cache.enc", raw) ||
+        !UnprotectCachePayloadWindows(raw, &cache_v1_, sizeof(cache_v1_), nullptr)) {
+      SecureZeroMemory(raw.data(), raw.size());
+      return false;
+    }
+    SecureZeroMemory(raw.data(), raw.size());
 #else
     if (!ReadCredentialCache(cache / "secure_cache.enc", &cache_v1_, sizeof(cache_v1_)))
       return false;
@@ -498,7 +627,8 @@ int SettingsManager::Load() {
     RestrictCachePermissions(std::filesystem::path(owner_.cache_path_) / name);
 #endif
 
-  const bool loaded_v3 = ReadV3Locked();
+  bool v3_needs_dpapi_upgrade = false;
+  const bool loaded_v3 = ReadV3Locked(&v3_needs_dpapi_upgrade);
   if (loaded_v3 || ReadV2Locked()) {
     CopyString(owner_.client_id_with_password_,
                cache_v2_.client_id_with_password);
@@ -506,7 +636,10 @@ int SettingsManager::Load() {
     std::memcpy(owner_.aes128_key_, cache_v2_.key, sizeof(cache_v2_.key));
     std::memcpy(owner_.aes128_iv_, cache_v2_.iv, sizeof(cache_v2_.iv));
     if (loaded_v3) {
-      if (!ServerIdentities::Migrated(cache_v2_.self_hosted_id) && SaveLocked(false) != 0)
+      const bool needs_upgrade =
+          !ServerIdentities::Migrated(cache_v2_.self_hosted_id) ||
+          v3_needs_dpapi_upgrade;
+      if (needs_upgrade && SaveLocked(false) != 0)
         throw std::runtime_error("Cannot finish identity migration");
       LOG_INFO("Load settings from v3 cache file");
     } else {
@@ -515,7 +648,30 @@ int SettingsManager::Load() {
       LOG_INFO("Migrated settings from v2 to v3 cache file");
     }
   } else {
-#if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32)
+    std::string raw_v1;
+    const auto cache_dir = PathFromUtf8(owner_.cache_path_);
+    bool loaded_v1 = false;
+    if (ReadWindowsPrivateCache(cache_dir / "secure_cache.enc", raw_v1)) {
+      loaded_v1 = UnprotectCachePayloadWindows(raw_v1, &cache_v1_,
+                                               sizeof(cache_v1_), nullptr);
+      SecureZeroMemory(raw_v1.data(), raw_v1.size());
+    }
+    if (!loaded_v1) {
+      std::error_code ec;
+      const bool any_existing =
+          std::filesystem::symlink_status(cache_dir / "secure_cache_v3.enc", ec)
+                  .type() != std::filesystem::file_type::not_found ||
+          std::filesystem::symlink_status(cache_dir / "secure_cache_v2.enc", ec)
+                  .type() != std::filesystem::file_type::not_found ||
+          std::filesystem::symlink_status(cache_dir / "secure_cache.enc", ec)
+                  .type() != std::filesystem::file_type::not_found;
+      if (any_existing) {
+        throw std::runtime_error(
+            "Cannot read existing Windows credential cache; existing data was kept");
+      }
+    }
+#elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     const bool loaded_v1 = ReadCredentialCache(
         owner_.cache_path_ + "/secure_cache.enc", &cache_v1_, sizeof(cache_v1_));
     // An unreadable or invalid cache must never trigger first-run identity generation.
@@ -583,7 +739,7 @@ void SettingsManager::LoadPreferences() {
   owner_.language_button_value_ =
       static_cast<int>(owner_.config_center_->GetLanguage());
   owner_.video_encode_format_button_value_ =
-      owner_.config_center_->GetVideoEncodeFormatIndex();
+      owner_.config_center_->GetUiVideoEncodeFormatIndex();
   owner_.enable_self_hosted_ = owner_.config_center_->IsSelfHosted();
   owner_.enable_autostart_ = owner_.config_center_->IsEnableAutostart();
   owner_.enable_daemon_ = owner_.config_center_->IsEnableDaemon();
@@ -934,6 +1090,44 @@ void SettingsManager::ApplyPreviewPreference() {
     save_previews_.reset();
     LOG_ERROR("Failed to clear saved remote previews");
   }
+}
+
+bool SettingsManager::ClearSavedPreviews() {
+  bool success = true;
+  const auto servers = history_directory_.parent_path();
+  std::error_code error;
+  if (!servers.empty()) {
+    for (std::filesystem::directory_iterator it(servers, error), end;
+         !error && it != end; it.increment(error)) {
+      std::error_code status;
+      const auto directory = it->path() / "thumbnails";
+      if (it->is_directory(status) &&
+          std::filesystem::is_directory(directory, status)) {
+        auto& store = history_stores_[it->path()];
+        if (!store) {
+          store = std::make_shared<Thumbnail>(
+              directory.string(), owner_.aes128_key_, owner_.aes128_iv_);
+        }
+      }
+    }
+    if (error) {
+      success = false;
+      LOG_WARN("Cannot scan history directory '{}': {}", PathToUtf8(servers),
+               error.message());
+    }
+  }
+  const bool keep_enabled = owner_.config_center_->IsSaveRemotePreviews();
+  for (const auto& [_, store] : history_stores_) {
+    success &= store->SetSavePreviews(false) == 0;
+    if (keep_enabled) {
+      success &= store->SetSavePreviews(true) == 0;
+    }
+  }
+  if (legacy_history_) {
+    success &= legacy_history_->SetSavePreviews(false) == 0;
+  }
+  save_previews_ = keep_enabled;
+  return success;
 }
 
 int SettingsManager::ReadAliases(const std::filesystem::path& path, Aliases& result) {

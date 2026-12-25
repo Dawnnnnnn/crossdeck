@@ -834,9 +834,17 @@ bool GuiRuntime::CanRegisterDevice() {
 }
 
 void GuiRuntime::TickSignalReconnect() {
-  if (network_time_ != NetworkTimeStatus::System || config_center_->IsRoughtimeEnabled())
-    UpdateNetworkTime();
   const auto status = signal_status_.load();
+  if (status == MiniRtcSignalTlsCertError && !roughtime_auto_triggered_ &&
+      IdConnectionsAllowed() &&
+      config_center_->GetProxySettings().mode == ProxyMode::Off) {
+    LOG_INFO("Signaling TLS certificate error detected; triggering automatic Roughtime clock check");
+    roughtime_auto_triggered_ = true;
+  }
+  if (network_time_ != NetworkTimeStatus::System ||
+      config_center_->IsRoughtimeEnabled() || roughtime_auto_triggered_) {
+    UpdateNetworkTime();
+  }
   // MiniRTC owns transport backoff (including server retry_after and TLS
   // failures). A stalled setup or login can remain offline with no retry queued.
   if (managed_host_frontend_ || !HasRegistration() || !IdConnectionsAllowed() ||

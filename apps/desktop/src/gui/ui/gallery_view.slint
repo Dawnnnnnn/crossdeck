@@ -93,9 +93,11 @@ export component GalleryView inherits Rectangle {
     in property <bool> fullscreen: false;
     callback toggle-simplified;
     callback toggle-fullscreen;
+    callback open-gallery-settings;
+    in property <string> settings-tooltip: "DeskHub settings";
     // Keep long localized actions and the selection summary visible at 640px.
     private property <length> toolbar-button-padding: root.width < 720px ? 8px : 12px;
-    private property <length> view-controls-width: compact-toggle.width + 30px;
+    private property <length> view-controls-width: compact-toggle.width + 60px;
     private property <length> view-controls-space: root.view-controls-width + 6px;
     in property <bool> window-active: true;
     in-out property <float> tile-width: 216;
@@ -883,6 +885,15 @@ export component GalleryView inherits Rectangle {
             text: root.simplified ? GalleryStrings.texts[182]
                 : GalleryStrings.texts[183];
             clicked => { root.toggle-simplified(); }
+        }
+        IconButton {
+            width: 24px; height: 24px;
+            border-radius: UiRadius.control;
+            normal-background: ControlStyle.surface;
+            icon: FontAwesomeIcons.gear;
+            icon-size: 13px;
+            tooltip: root.settings-tooltip;
+            clicked => { root.open-gallery-settings(); }
         }
         IconButton {
             width: 24px; height: 24px;

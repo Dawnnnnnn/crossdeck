@@ -130,7 +130,7 @@ void KeyboardController::TrackPressedKey(int key_code, bool is_down,
 bool KeyboardController::HasPressedKeys() {
   std::lock_guard lock(pressed_keys_mutex_);
   return !pressed_keys_.empty() || consumed_game_enter_.any() ||
-         consumed_game_hud_toggle_;
+         consumed_game_hud_toggle_ || !consumed_function_keys_.empty();
 }
 
 bool KeyboardController::IsKeyPressed(int key_code) {
@@ -147,6 +147,8 @@ bool KeyboardController::HasWindowPress(int key_code) {
   }
   return (key_code == kVkReturn && consumed_game_enter_[0]) ||
          (key_code == kVkH && consumed_game_hud_toggle_) ||
+         consumed_function_keys_.count({key_code, false}) != 0 ||
+         consumed_function_keys_.count({key_code, true}) != 0 ||
          key_code == suppressed_paste_key_ || IsKeyPressed(key_code);
 }
 
@@ -220,6 +222,7 @@ void KeyboardController::ForceReleasePressedKeys() {
   suppressed_paste_key_ = 0;
   consumed_game_enter_.reset();
   consumed_game_hud_toggle_ = false;
+  consumed_function_keys_.clear();
   for (const auto& event : cancelled) {
     const auto* pointer = std::get_if<DeferredPointer>(&event);
     if (pointer && IsMouseButtonUp(pointer->mouse.flag)) ReplayPointer(*pointer);
@@ -252,6 +255,11 @@ void KeyboardController::RecoverCapturedState(const CapturedKeyboardQueue::Batch
     if (!batch.pressed.count({kVkReturn, extended})) consumed_game_enter_[extended] = false;
   }
   if (!batch.pressed.count({kVkH, false})) consumed_game_hud_toggle_ = false;
+  for (auto it = consumed_function_keys_.begin();
+       it != consumed_function_keys_.end();) {
+    if (!batch.pressed.count(*it)) it = consumed_function_keys_.erase(it);
+    else ++it;
+  }
   std::vector<KeyboardInput> changes;
   {
     std::lock_guard lock(pressed_keys_mutex_);
@@ -416,6 +424,8 @@ int KeyboardController::SendKeyCommand(int key_code, bool is_down,
     if (!is_down) suppressed_paste_key_ = 0;
     return 0;
   }
+  if (!preserve_metadata && HandleFunctionShortcut(key_code, is_down, extended))
+    return 0;
   if (key_code == kVkReturn && !preserve_metadata && HandleGameModeEnter(is_down, extended))
     return 0;
   if (key_code == kVkH && !preserve_metadata && HandleGameModeHudToggle(is_down))
@@ -452,6 +462,38 @@ int KeyboardController::SendKeyCommand(int key_code, bool is_down,
 #endif
   ForwardKey(input);
   return 0;
+}
+
+bool KeyboardController::HandleFunctionShortcut(int key_code, bool down,
+                                                bool extended) {
+  const std::pair<int, bool> key_id{key_code, extended};
+  if (consumed_function_keys_.count(key_id) != 0) {
+    if (!down) consumed_function_keys_.erase(key_id);
+    return true;
+  }
+  if (!down || !function_shortcut_handler_ || !owner_.config_center_) {
+    return false;
+  }
+  bool ctrl = false;
+  bool alt = false;
+  bool shift = false;
+  bool meta = false;
+  {
+    std::lock_guard lock(pressed_keys_mutex_);
+    if (pressed_keys_.count({key_code, extended}) != 0) return false;
+    const auto held = [&](int vk) { return pressed_keys_.count({vk, false}) != 0; };
+    ctrl = held(0x11) || held(0xA2) || held(0xA3);
+    alt = held(0x12) || held(0xA4) || held(0xA5);
+    shift = held(0x10) || held(0xA0) || held(0xA1);
+    meta = held(0x5B) || held(0x5C);
+  }
+  const auto bindings = owner_.config_center_->GetFunctionShortcuts();
+  const auto matched =
+      MatchFunctionShortcutAction(bindings, key_code, ctrl, alt, shift, meta);
+  if (!matched) return false;
+  if (!function_shortcut_handler_(*matched)) return false;
+  consumed_function_keys_.insert(key_id);
+  return true;
 }
 
 bool KeyboardController::HandleGameModeEnter(bool down, bool extended) {

@@ -199,6 +199,44 @@ export global StreamStrings {
     in-out property <string> extended-display-install-driver: "Install virtual display driver on host";
     in-out property <string> extended-display-retry: "Retry";
     in-out property <string> extended-display-disconnect: "Disconnect";
+    // Compact 7-entry floating bar & 3-tab session settings
+    in-out property <string> bar-display: "Display & Screen";
+    in-out property <string> bar-picture: "Picture & Quality";
+    in-out property <string> bar-control: "Control & Shortcuts";
+    in-out property <string> bar-more: "More";
+    in-out property <string> tab-picture: "Picture";
+    in-out property <string> tab-control: "Control";
+    in-out property <string> tab-connection: "Connection";
+    in-out property <string> quality-preset-title: "Quality scene";
+    in-out property <string> quality-preset-custom: "Custom";
+    in-out property <string> preset-smart-title: "Smart Balanced";
+    in-out property <string> preset-smart-desc: "Recommended · Daily use";
+    in-out property <string> preset-office-title: "Office Text";
+    in-out property <string> preset-office-desc: "Crisp text · 4:4:4";
+    in-out property <string> preset-cinema-title: "Cinema Original";
+    in-out property <string> preset-cinema-desc: "High bitrate · HDR";
+    in-out property <string> preset-esports-title: "Esports Speed";
+    in-out property <string> preset-esports-desc: "High FPS · Low latency";
+    in-out property <string> preset-lowbw-title: "Weak Network";
+    in-out property <string> preset-lowbw-desc: "30 fps · Low bandwidth";
+    in-out property <string> advanced-video-section: "Advanced picture settings";
+    in-out property <string> quick-shortcuts-section: "Quick shortcuts";
+    in-out property <string> gaming-peripherals-section: "Gaming & peripherals";
+    in-out property <string> sensitivity-section: "Sensitivity fine-tuning";
+    in-out property <string> network-diag-section: "Link diagnostics & routing";
+    in-out property <string> floating-stats-card: "Floating stats card";
+    in-out property <string> hide-floating-ball-fs: "Hide floating ball in fullscreen";
+    in-out property <string> hide-floating-ball-fs-hint: "Move pointer to edge for 0.6s or press shortcut to reveal";
+    in-out property <string> color-conflict-title: "Switch color mode?";
+    in-out property <string> color-conflict-to-hdr: "HDR 10-bit cannot be enabled together with True Color (4:4:4). Turn off 4:4:4 and enable HDR 10-bit now?";
+    in-out property <string> color-conflict-to-444: "True Color (4:4:4) cannot be enabled together with HDR 10-bit. Turn off HDR 10-bit and enable 4:4:4 now?";
+    in-out property <string> color-conflict-switch: "Switch now";
+    in-out property <string> reconnect-repunch: "Re-punch";
+    in-out property <string> reconnect-relay: "Use relay";
+    in-out property <string> reconnect-retry-now: "Retry now";
+    in-out property <string> stutter-dismiss: "Dismiss";
+    in-out property <string> stutter-dont-show: "Don't show again";
+    in-out property <string> file-drop-hint: "Drop files to send to the remote window or default receive folder";
 }
 
 struct ControlBarTooltip {
@@ -523,6 +561,127 @@ component VideoSettingRow inherits StreamSettingRow {
                 scroll-event(event) => { accept }
             }
         }
+    }
+}
+
+component QualityPresetCard inherits FlatSurface {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 44px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: UiRadius.control;
+    background: !root.enabled ? ControlStyle.disabled
+        : root.selected ? ControlStyle.selected
+        : card-touch.pressed ? ButtonStyle.pressed
+        : card-touch.has-hover ? ButtonStyle.hover : ButtonStyle.surface;
+    outline-color: !root.enabled ? ButtonStyle.disabled-border
+        : root.selected ? UiSurface.focus
+        : card-touch.has-hover ? ButtonStyle.hover-border : ButtonStyle.border;
+    outline-focused: root.selected && root.enabled;
+    animate background, outline-color { duration: 100ms; }
+    VerticalLayout {
+        x: 8px; y: 5px;
+        width: max(0px, parent.width - 16px);
+        height: parent.height - 10px;
+        spacing: 2px;
+        Text {
+            text: root.title;
+            font-size: 11px; font-weight: 600;
+            color: !root.enabled ? UiTheme.disabled-text
+                : root.selected ? ControlStyle.selected-text : UiTheme.text;
+            overflow: elide;
+        }
+        Text {
+            text: root.subtitle;
+            font-size: 9.5px;
+            color: !root.enabled ? UiTheme.disabled-text
+                : root.selected ? ControlStyle.selected-text : UiTheme.secondary-text(#667085);
+            overflow: elide;
+        }
+    }
+    card-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        scroll-event(event) => { accept }
+    }
+}
+
+component CollapsibleSectionHeader inherits Rectangle {
+    in property <string> title;
+    in-out property <bool> expanded: false;
+    height: 28px;
+    border-radius: UiRadius.control;
+    background: hdr-touch.pressed ? ControlStyle.pressed
+        : hdr-touch.has-hover ? ControlStyle.hover : UiTheme.pick(#f3f6fa, #272a30);
+    Text {
+        x: 8px; width: 14px; height: parent.height;
+        text: root.expanded ? FontAwesomeIcons.angle-down : FontAwesomeIcons.angle-right;
+        font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 10px;
+        color: UiTheme.secondary-text(#5c626c);
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    Text {
+        x: 24px; width: max(0px, parent.width - 32px); height: parent.height;
+        text: root.title;
+        font-size: 11px; font-weight: 600;
+        color: UiTheme.primary-text(#303f55);
+        vertical-alignment: center; overflow: elide;
+    }
+    hdr-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.expanded = !root.expanded; }
+        scroll-event(event) => { accept }
+    }
+}
+
+component MoreMenuRow inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> show-toggle: false;
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <bool> accent: false;
+    callback clicked;
+    height: 30px;
+    border-radius: UiRadius.control;
+    background: !root.enabled ? transparent
+        : row-touch.pressed ? ControlStyle.pressed
+        : row-touch.has-hover ? ControlStyle.hover : transparent;
+    Text {
+        x: 8px; width: 18px; height: parent.height;
+        text: root.icon;
+        font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 12px;
+        color: !root.enabled ? UiTheme.inactive-text(#8a8f96)
+            : root.accent || root.checked ? ControlStyle.selected-text : ControlStyle.icon;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    Text {
+        x: 32px;
+        width: max(0px, parent.width - (root.show-toggle ? 76px : 40px));
+        height: parent.height;
+        text: root.label;
+        font-size: 11.5px;
+        color: !root.enabled ? UiTheme.inactive-text(#8a8f96) : UiTheme.text;
+        vertical-alignment: center; overflow: elide;
+    }
+    if root.show-toggle: ToggleSwitch {
+        x: parent.width - self.width - 8px;
+        y: (parent.height - self.height) / 2;
+        checked: root.checked;
+        enabled: root.enabled;
+        toggle-on-click: false;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+    row-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: self.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+        scroll-event(event) => { accept }
     }
 }
 
@@ -2081,9 +2240,14 @@ export component StreamWindow inherits Window {
     in property <bool> has-frame: false;
     in property <string> status-text: "";
     in property <string> recovery-text: "";
+    in property <string> recovery-detail: "";
+    in property <bool> recovery-can-retry: true;
+    in property <bool> recovery-can-route: true;
+    callback reconnect-now();
     in property <string> receiving-text: "";
-    // A disconnect can arrive while a minimized window still holds its last frame.
-    private property <bool> show-frame: root.has-frame && root.status-text == "" && root.recovery-text == "";
+    // Retain the last rendered frame underneath the translucent reconnect card
+    // when recovery-text is active instead of blanking to a solid black screen.
+    private property <bool> show-frame: root.has-frame && root.status-text == "";
     in property <string> service-warning: "";
     in property <string> video-warning: "";
     private property <string> drop-error;
@@ -2096,6 +2260,69 @@ export component StreamWindow inherits Window {
         interval: 5s;
         triggered => { root.drop-error = ""; }
     }
+    // Lightweight 1.8s centered confirmation toast for picture/preset changes.
+    private property <string> action-toast-text: "";
+    public function show-action-toast(message: string) {
+        root.action-toast-text = message;
+        action-toast-timer.running = message != "";
+        if message != "" { action-toast-timer.restart(); }
+    }
+    action-toast-timer := Timer {
+        running: false;
+        interval: 1800ms;
+        triggered => { self.running = false; root.action-toast-text = ""; }
+    }
+    // Proactive stutter attribution banner (shown after 5s sustained network/codec bottleneck).
+    in property <bool> stutter-banner-visible: false;
+    in property <string> stutter-banner-title: "";
+    in property <string> stutter-banner-detail: "";
+    in property <string> stutter-primary-label: "";
+    in property <string> stutter-primary-action: "";
+    in property <string> stutter-secondary-label: "";
+    in property <string> stutter-secondary-action: "";
+    callback stutter-action(string);
+    // Soft blue drag-over / file drop highlight border.
+    in-out property <bool> file-drag-hover: false;
+    public function pulse-file-drop-border() {
+        root.file-drag-hover = true;
+        file-drop-border-timer.running = true;
+        file-drop-border-timer.restart();
+    }
+    file-drop-border-timer := Timer {
+        running: false;
+        interval: 1200ms;
+        triggered => { self.running = false; root.file-drag-hover = false; }
+    }
+    // Fullscreen floating ball auto-hide setting + 600ms edge reveal.
+    in-out property <bool> hide-floating-ball-in-fullscreen: false;
+    callback toggle-hide-floating-ball-in-fullscreen(bool);
+    private property <bool> fullscreen-ball-revealed: false;
+    private property <bool> ball-hidden-in-fullscreen:
+        root.fullscreen-enabled && root.hide-floating-ball-in-fullscreen
+        && !root.control-visual-expanded && !root.control-dragging && !root.fullscreen-ball-revealed;
+    public function toggle-floating-ball-visibility() {
+        if root.fullscreen-enabled && root.hide-floating-ball-in-fullscreen {
+            if root.ball-hidden-in-fullscreen {
+                root.fullscreen-ball-revealed = true;
+                root.control-expanded = true;
+            } else {
+                root.control-expanded = false;
+                root.fullscreen-ball-revealed = false;
+            }
+        } else {
+            root.control-expanded = !root.control-expanded;
+        }
+    }
+    // 4+1 quality preset state & HDR <-> 4:4:4 one-click conflict resolution modal.
+    in-out property <int> quality-preset-index: 0;
+    callback select-quality-preset(int);
+    in-out property <int> settings-active-tab: 0;
+    private property <bool> advanced-video-expanded: false;
+    private property <bool> gaming-section-expanded: false;
+    private property <bool> sensitivity-section-expanded: false;
+    private property <bool> diag-section-expanded: false;
+    // 0=none, 1=switch to HDR (disable 4:4:4), 2=switch to 4:4:4 (disable HDR)
+    private property <int> color-conflict-target: 0;
     private property <bool> service-warning-expired: false;
     changed service-warning => {
         if root.service-warning == "" { root.service-warning-expired = false; }
@@ -2160,7 +2387,7 @@ export component StreamWindow inherits Window {
     in property <string> mapping-error;
     in property <string> mapping-platform;
     callback mapping-command(string, int);
-    out property <bool> modal-visible: root.unlock-dialog-visible || root.remote-update-visible || root.remote-update-confirm-open || root.mapping-open || root.remote-app-picker-open;
+    out property <bool> modal-visible: root.unlock-dialog-visible || root.remote-update-visible || root.remote-update-confirm-open || root.mapping-open || root.remote-app-picker-open || root.color-conflict-target != 0;
     changed unlock-dialog-visible => {
         if root.unlock-dialog-visible {
             root.mapping-open = false;
@@ -2630,16 +2857,10 @@ export component StreamWindow inherits Window {
     private property <length> control-edge-offset: root.control-idle ? root.control-toolbar-height * 0.28 : 0px;
     animate control-edge-offset { duration: 160ms; easing: ease-out; }
     private property <length> control-button-step: 32px;
-    private property <length> control-shortcut-width: root.shortcuts-visible ? root.control-button-step : 0px;
     private property <length> control-privacy-width: root.privacy-visible ? root.control-button-step : 0px;
-    private property <length> control-game-width: root.game-mouse-available ? root.control-button-step : 0px;
-    private property <length> control-microphone-width: root.microphone-visible ? root.control-button-step : 0px;
-    private property <length> control-port-forward-width: root.port-forward-visible ? root.control-button-step : 0px;
-    private property <length> control-remote-app-width: root.remote-app-supported ? root.control-button-step : 0px;
     private property <length> control-seamless-move-width: root.seamless-active ? root.control-button-step : 0px;
     private property <length> control-seamless-toggle-width: root.remote-app-active && !root.fullscreen-enabled ? root.control-button-step : 0px;
     private property <length> control-remote-app-exit-width: root.remote-app-active ? root.control-button-step : 0px;
-    private property <length> control-minimize-width: root.fullscreen-enabled ? root.control-button-step : 0px;
     private property <length> control-disconnect-gap: 8px;
     private property <length> control-buttons-x: root.control-docked-left ? 43px : 7px;
     private property <length> control-panel-gap: 8px;
@@ -2688,10 +2909,24 @@ export component StreamWindow inherits Window {
     private property <length> file-panel-width: min(430px, video.width * 0.6);
     private property <length> file-panel-height: min(190px, video.height * 0.32);
     private property <[string]> shortcuts: ["Ctrl+Alt+Del", "Win+L", "Win"];
+    private property <bool> display-menu-open: false;
+    private property <length> display-menu-width: min(240px, max(180px, video.width - 8px));
+    private property <length> display-menu-height: min(
+        max(52px, display-menu-content.preferred-height + 16px),
+        max(120px, max(control.y, video.height - control.y - root.control-toolbar-height) - root.control-panel-gap));
+    private property <length> display-menu-x: clamp(control.x + display-button.x, 4px, max(4px, video.width - root.display-menu-width - 4px));
+    private property <length> display-menu-y: root.control-panel-y(root.display-menu-height);
+    private property <bool> more-menu-open: false;
+    private property <length> more-menu-width: min(246px, max(196px, video.width - 8px));
+    private property <length> more-menu-height: min(
+        max(60px, more-menu-content.preferred-height + 16px),
+        max(160px, max(control.y, video.height - control.y - root.control-toolbar-height) - root.control-panel-gap));
+    private property <length> more-menu-x: clamp(control.x + more-button.x + more-button.width - root.more-menu-width, 4px, max(4px, video.width - root.more-menu-width - 4px));
+    private property <length> more-menu-y: root.control-panel-y(root.more-menu-height);
     private property <bool> shortcut-menu-open;
     private property <length> shortcut-menu-width: 180px;
     private property <length> shortcut-menu-height: root.shortcuts.length * 30px + 16px;
-    private property <length> shortcut-menu-x: clamp(control.x + shortcut-button.x, 4px, video.width - root.shortcut-menu-width - 4px);
+    private property <length> shortcut-menu-x: clamp(control.x + control-entry-button.x, 4px, max(4px, video.width - root.shortcut-menu-width - 4px));
     private property <length> shortcut-menu-y: root.control-panel-y(root.shortcut-menu-height);
     changed shortcuts-enabled => { if !root.shortcuts-enabled { root.shortcut-menu-open = false; } }
     private property <bool> audio-menu-open: false;
@@ -2709,33 +2944,13 @@ export component StreamWindow inherits Window {
     private property <length> audio-menu-y: root.control-panel-y(root.audio-menu-height);
     in-out property <bool> video-menu-open: false;
     changed video-menu-open => { if !self.video-menu-open { root.commit-input-sensitivity(); } }
-    private property <length> video-menu-width: min(320px, video.width - 8px);
-    private property <length> settings-content-height:
-        2 * 10px + StreamSettingsStyle.labeled-row-height
-        + (root.remote-resolution-visible ? 10 : 9) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
-        + (root.remote-dpi-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
-        + (root.remote-dpi-visible && root.remote-dpi-feedback != "" ? 32px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.remote-update-action-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
-        + (root.remote-update-action-visible && root.remote-update-progress >= 0 ? 10px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.remote-update-action-visible && root.remote-update-status-text != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.global-keyboard-hook-visible ? 8 : 7) * (28px + StreamSettingsStyle.row-spacing)
-        + (root.local-ime-visible ? 28px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.local-ime-visible && root.local-ime-feedback != "" ? 38px + StreamSettingsStyle.row-spacing : 0px)
-        + 46px + StreamSettingsStyle.row-spacing
-        + (root.gamepad-connected-text != "" ? 20px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.gamepad-status-hint != "" ? 72px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.auto-match-resolution-feedback != "" ? 50px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.video-quality-feedback != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.true-color-444-feedback != "" ? 48px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.hdr-10bit-feedback != "" ? 60px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.video-settings-enabled && root.video-settings-feedback == "" ? 0px : 38px)
-        + (root.sensitivity-error == "" ? 0px : 28px)
-        + (root.remote-resolution-visible && root.remote-resolution-feedback != "" ? 32px : 0px);
-    private property <length> video-menu-height: min(root.settings-content-height,
-        max(control.y, video.height - control.y - root.control-toolbar-height) - root.control-panel-gap);
-    private property <length> video-menu-inner-width:
-        max(0px, root.video-menu-width - (root.settings-content-height > root.video-menu-height ? 34px : 20px));
-    private property <length> video-menu-x: min(max(4px, control.x + video-button.x), video.width - root.video-menu-width - 4px);
+    private property <length> video-menu-width: min(336px, max(240px, video.width - 8px));
+    private property <length> video-menu-max-height:
+        max(180px, max(control.y, video.height - control.y - root.control-toolbar-height) - root.control-panel-gap);
+    private property <length> video-menu-height: min(
+        max(220px, settings-tab-body.preferred-height + 56px),
+        min(520px, root.video-menu-max-height));
+    private property <length> video-menu-x: clamp(control.x + video-button.x - 40px, 4px, max(4px, video.width - root.video-menu-width - 4px));
     private property <length> video-menu-y: root.control-panel-y(root.video-menu-height);
     private property <bool> disconnect-menu-open: false;
     private property <bool> lock-selected: root.manual-disconnect-lock && lock-option.checked;
@@ -2756,7 +2971,8 @@ export component StreamWindow inherits Window {
         video.width - root.disconnect-menu-width - 4px);
     private property <length> disconnect-menu-y: root.control-panel-y(root.disconnect-menu-height);
     private property <bool> control-menu-open:
-        root.shortcut-menu-open || root.audio-menu-open || root.video-menu-open || root.disconnect-menu-open;
+        root.display-menu-open || root.shortcut-menu-open || root.audio-menu-open
+        || root.video-menu-open || root.more-menu-open || root.disconnect-menu-open;
     out property <bool> local-input-active: root.modal-visible || root.control-menu-open;
     out property <bool> control-overlay-active:
         root.control-expanded || root.control-visual-expanded
@@ -2790,7 +3006,14 @@ export component StreamWindow inherits Window {
     changed control-docked-left => { root.presentation-overlay-changed(); }
     changed control-pos-y => { root.presentation-overlay-changed(); }
     changed immersive-control-pos-y => { root.presentation-overlay-changed(); }
-    changed fullscreen-enabled => { root.presentation-overlay-changed(); }
+    changed fullscreen-enabled => {
+        if !root.fullscreen-enabled { root.fullscreen-ball-revealed = false; }
+        root.presentation-overlay-changed();
+    }
+    changed hide-floating-ball-in-fullscreen => {
+        if !root.hide-floating-ball-in-fullscreen { root.fullscreen-ball-revealed = false; }
+        root.presentation-overlay-changed();
+    }
     changed immersive-fullscreen => { root.presentation-overlay-changed(); }
     changed extended-display-mode => { root.presentation-overlay-changed(); }
     changed seamless-active => {
@@ -2862,6 +3085,9 @@ export component StreamWindow inherits Window {
         root.control-animation-enabled = false;
         root.control-reveal-progress = 0;
         root.control-visual-expanded = false;
+        if root.fullscreen-enabled && root.hide-floating-ball-in-fullscreen {
+            root.fullscreen-ball-revealed = false;
+        }
     }
     changed window-active => {
         if !root.window-active {
@@ -2903,23 +3129,16 @@ export component StreamWindow inherits Window {
             && !root.control-menu-open && !root.fullscreen-transitioning {
             if logo-button.has-hover { return logo-button.tooltip-info; }
             if root.control-expanded && root.control-content-visible {
-                if view-only-button.has-hover { return view-only-button.tooltip-info; }
-                if root.shortcuts-visible && shortcut-button.has-hover { return shortcut-button.tooltip-info; }
-                if root.privacy-visible && privacy-button.has-hover { return privacy-button.tooltip-info; }
+                if display-button.has-hover { return display-button.tooltip-info; }
                 if video-button.has-hover { return video-button.tooltip-info; }
-                if root.game-mouse-available && game-button.has-hover { return game-button.tooltip-info; }
                 if audio-button.has-hover { return audio-button.tooltip-info; }
-                if root.microphone-visible && microphone-button.has-hover { return microphone-button.tooltip-info; }
-                if clipboard-button.has-hover { return clipboard-button.tooltip-info; }
+                if control-entry-button.has-hover { return control-entry-button.tooltip-info; }
                 if file-button.has-hover { return file-button.tooltip-info; }
-                if root.port-forward-visible && port-forward-button.has-hover { return port-forward-button.tooltip-info; }
-                if root.remote-app-supported && remote-app-button.has-hover { return remote-app-button.tooltip-info; }
+                if root.privacy-visible && privacy-button.has-hover { return privacy-button.tooltip-info; }
+                if more-button.has-hover { return more-button.tooltip-info; }
                 if root.seamless-active && seamless-move-grip.has-hover { return seamless-move-grip.tooltip-info; }
                 if root.remote-app-active && !root.fullscreen-enabled && seamless-toggle-button.has-hover { return seamless-toggle-button.tooltip-info; }
                 if root.remote-app-active && remote-app-exit-button.has-hover { return remote-app-exit-button.tooltip-info; }
-                if stats-button.has-hover { return stats-button.tooltip-info; }
-                if root.fullscreen-enabled && minimize-button.has-hover { return minimize-button.tooltip-info; }
-                if fullscreen-button.has-hover { return fullscreen-button.tooltip-info; }
                 if close-button.has-hover { return close-button.tooltip-info; }
             }
         }
@@ -2972,9 +3191,11 @@ export component StreamWindow inherits Window {
     }
 
     function close-control-menus() {
+        root.display-menu-open = false;
         root.shortcut-menu-open = false;
         root.audio-menu-open = false;
         root.video-menu-open = false;
+        root.more-menu-open = false;
         root.disconnect-menu-open = false;
     }
 
@@ -3180,9 +3401,10 @@ export component StreamWindow inherits Window {
     }
 
     is-local-control-area(pointer-x, pointer-y) => {
-        if root.modal-visible { return true; }
+        if root.modal-visible || root.recovery-text != "" { return true; }
         let over-control = !root.extended-display-mode
-            && ((pointer-x >= root.control-surface-x
+            && ((control.visible
+                && pointer-x >= root.control-surface-x
                 && pointer-x <= root.control-surface-x + root.control-surface-width
                 && pointer-y >= control.y
                 && pointer-y <= control.y + control.height)
@@ -3194,6 +3416,9 @@ export component StreamWindow inherits Window {
         let over-stats = root.stats-visible && root.control-content-visible
             && pointer-x >= stats-bounds.x && pointer-x <= stats-bounds.x + stats-bounds.width
             && pointer-y >= root.stats-panel-y && pointer-y <= root.stats-panel-y + root.stats-panel-height;
+        let over-display-menu = root.display-menu-open
+            && pointer-x >= root.display-menu-x && pointer-x <= root.display-menu-x + root.display-menu-width
+            && pointer-y >= root.display-menu-y && pointer-y <= root.display-menu-y + root.display-menu-height;
         let over-shortcut-menu = root.shortcut-menu-open
             && pointer-x >= root.shortcut-menu-x && pointer-x <= root.shortcut-menu-x + root.shortcut-menu-width
             && pointer-y >= root.shortcut-menu-y && pointer-y <= root.shortcut-menu-y + root.shortcut-menu-height;
@@ -3203,12 +3428,18 @@ export component StreamWindow inherits Window {
         let over-video-menu = root.video-menu-open
             && pointer-x >= root.video-menu-x && pointer-x <= root.video-menu-x + root.video-menu-width
             && pointer-y >= root.video-menu-y && pointer-y <= root.video-menu-y + root.video-menu-height;
+        let over-more-menu = root.more-menu-open
+            && pointer-x >= root.more-menu-x && pointer-x <= root.more-menu-x + root.more-menu-width
+            && pointer-y >= root.more-menu-y && pointer-y <= root.more-menu-y + root.more-menu-height;
         let over-disconnect-menu = root.disconnect-menu-open
             && pointer-x >= root.disconnect-menu-x && pointer-x <= root.disconnect-menu-x + root.disconnect-menu-width
             && pointer-y >= root.disconnect-menu-y && pointer-y <= root.disconnect-menu-y + root.disconnect-menu-height;
         let over-file-panel = root.file-transfer-visible
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
+        let over-stutter-banner = root.stutter-banner-visible && !root.modal-visible
+            && pointer-x >= stutter-banner.x && pointer-x <= stutter-banner.x + stutter-banner.width
+            && pointer-y >= stutter-banner.y && pointer-y <= stutter-banner.y + stutter-banner.height;
         let over-remote-app-status = root.remote-app-status-message != ""
             && !root.modal-visible
             && pointer-x >= remote-app-status-card.x
@@ -3231,8 +3462,9 @@ export component StreamWindow inherits Window {
             && pointer-x <= ext-status-card.x + ext-status-card.width
             && pointer-y >= ext-status-card.y
             && pointer-y <= ext-status-card.y + ext-status-card.height;
-        return over-control || over-stats || over-shortcut-menu
-            || over-audio-menu || over-video-menu || over-disconnect-menu || over-file-panel
+        return over-control || over-stats || over-display-menu || over-shortcut-menu
+            || over-audio-menu || over-video-menu || over-more-menu || over-disconnect-menu
+            || over-file-panel || over-stutter-banner
             || over-remote-app-status || over-remote-update-toast
             || over-ext-top-bar || over-ext-status;
     }
@@ -3381,7 +3613,9 @@ export component StreamWindow inherits Window {
                     if root.modal-visible {
                         // Dismiss on release so the same key cannot reach the peer.
                         if event.text == Key.Escape || event.text == Key.Return {
-                            if root.remote-app-picker-open {
+                            if root.color-conflict-target != 0 {
+                                if event.text == Key.Escape { root.color-conflict-target = 0; }
+                            } else if root.remote-app-picker-open {
                                 if event.text == Key.Escape {
                                     root.remote-app-picker-open = false;
                                     root.close-remote-app-picker();
@@ -3392,7 +3626,7 @@ export component StreamWindow inherits Window {
                                 if event.text == Key.Escape { root.remote-update-confirm-open = false; }
                             } else if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); } else { root.dismiss-remote-update(); }
                         }
-                    } else if (root.shortcut-menu-open || root.audio-menu-open) && event.text == Key.Escape {
+                    } else if (root.display-menu-open || root.shortcut-menu-open || root.audio-menu-open || root.more-menu-open || root.video-menu-open) && event.text == Key.Escape {
                         root.close-control-menus();
                     } else if !root.keyboard-pointer-inside() {
                         return reject;
@@ -3561,29 +3795,42 @@ export component StreamWindow inherits Window {
                 z: 16; shape: root.use-remote-cursor && root.remote-cursor-active ? root.remote-cursor-shape : 0;
             }
 
-            // Transparent 4px edge hover strip to wake the docked floating ball effortlessly.
+            // Transparent 4px edge hover strip to wake the docked floating ball effortlessly,
+            // including gentle 600ms dwell reveal when fullscreen ball auto-hide is enabled.
             control-edge-wake := TouchArea {
-                visible: control.visible && !root.control-visual-expanded && !root.control-dragging;
+                visible: !root.fullscreen-transitioning && !root.extended-display-mode
+                    && !root.control-visual-expanded && !root.control-dragging
+                    && (control.visible || root.ball-hidden-in-fullscreen);
                 x: root.control-docked-left ? 0px : max(0px, parent.width - 4px);
-                y: max(0px, control.y - 4px);
+                y: root.ball-hidden-in-fullscreen ? max(0px, control.y - 36px) : max(0px, control.y - 4px);
                 width: 4px;
-                height: root.control-toolbar-height + 8px;
+                height: root.ball-hidden-in-fullscreen ? root.control-toolbar-height + 72px : root.control-toolbar-height + 8px;
                 z: 9;
                 mouse-cursor: root.control-hand-cursor-supported ? MouseCursor.pointer : MouseCursor.default;
                 clicked => {
                     if !root.modal-visible {
+                        root.fullscreen-ball-revealed = true;
                         root.control-expanded = !root.control-expanded;
                     }
                 }
                 scroll-event(event) => { accept }
             }
+            edge-dwell-timer := Timer {
+                interval: 600ms;
+                running: root.ball-hidden-in-fullscreen && control-edge-wake.has-hover && !root.modal-visible;
+                triggered => {
+                    self.running = false;
+                    root.fullscreen-ball-revealed = true;
+                    root.control-expanded = true;
+                }
+            }
 
-            // Keep the toolbar anchor and hit area stable while the visual
-            // capsule grows from the logo's docked edge.
+            // Compact 7-entry floating toolbar capsule:
+            // Logo + [Display/Screen, Picture, Audio, Control/Shortcuts, File, Privacy, More ...]
+            // + (Seamless 3 keys when RemoteApp active) | Disconnect
             control := Rectangle {
-                // Preserve the dock position while moving between macOS Spaces.
-                // Reveal the controls once the window reaches its final position.
-                visible: !root.fullscreen-transitioning && !root.extended-display-mode;
+                visible: !root.fullscreen-transitioning && !root.extended-display-mode
+                    && !root.ball-hidden-in-fullscreen;
                 opacity: root.fullscreen-transitioning ? 0 : root.control-idle ? 0.5 : 1;
                 animate opacity {
                     duration: root.fullscreen-transitioning ? 0ms : 160ms;
@@ -3598,12 +3845,9 @@ export component StreamWindow inherits Window {
                         ? root.seamless-default-control-y : root.control-pos-y),
                         max(0px, parent.height - self.height));
                 width: root.control-visual-expanded
-                    ? min(80px + 7 * root.control-button-step + root.control-shortcut-width
-                        + root.control-privacy-width + root.control-game-width + root.control-microphone-width
-                        + root.control-port-forward-width + root.control-remote-app-width
+                    ? min(80px + 6 * root.control-button-step + root.control-privacy-width
                         + root.control-seamless-move-width + root.control-seamless-toggle-width
-                        + root.control-remote-app-exit-width
-                        + root.control-minimize-width + root.control-disconnect-gap, parent.width)
+                        + root.control-remote-app-exit-width + root.control-disconnect-gap, parent.width)
                     : root.control-toolbar-height;
                 height: root.control-toolbar-height;
                 z: 10;
@@ -3625,72 +3869,49 @@ export component StreamWindow inherits Window {
                     scroll-event(event) => { accept }
                 }
 
-                shortcut-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible && root.shortcuts-visible;
-                    muted: !root.shortcuts-enabled;
-                    action-enabled: root.control-expanded && self.visible && root.shortcuts-enabled;
-                    x: root.control-buttons-x;
-                    y: (parent.height - self.height) / 2;
-                    icon-image: @image-url("icons/windows-shortcuts.svg");
-                    icon-size: 24px;
-                    selected: root.shortcut-menu-open;
-                    tooltip: StreamStrings.send-shortcut + (root.service-warning != "" ? "\n" + root.service-warning
-                        : root.view-only ? "\n" + StreamStrings.view-only : "");
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-enabled: self.action-enabled;
-                    accessible-expanded: root.shortcut-menu-open;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => {
-                        let open = !root.shortcut-menu-open;
-                        root.close-control-menus();
-                        root.shortcut-menu-open = open;
-                    }
-                }
-                view-only-button := ControlBarButton {
+                // 1. Display / Multi-screen & Fullscreen
+                display-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible;
                     action-enabled: root.control-expanded;
-                    x: shortcut-button.x + root.control-shortcut-width;
+                    x: root.control-buttons-x;
                     y: (parent.height - self.height) / 2;
-                    icon-image: @image-url("icons/monitor-eye.svg");
-                    icon-size: 19.25px;
-                    selected: root.view-only;
-                    tooltip: root.mouse-control-enabled ? StreamStrings.enable-view-only : StreamStrings.resume-control;
-                    accessible-role: button;
-                    accessible-checkable: root.mouse-control-enabled || root.view-only;
-                    accessible-label: self.accessible-checkable ? StreamStrings.view-only : StreamStrings.resume-control;
-                    accessible-checked: root.view-only;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => { root.close-control-menus(); root.toggle-mouse-control(); }
-                }
-                game-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible && root.game-mouse-available;
-                    action-enabled: root.control-expanded && root.game-mouse-available;
-                    x: privacy-button.x + root.control-privacy-width;
-                    y: (parent.height - self.height) / 2;
-                    icon-image: @image-url("icons/gamepad.svg");
-                    icon-size: 21px;
-                    selected: root.game-mode-enabled;
-                    tooltip: root.game-mode-enabled ? StreamStrings.exit-game-mode : StreamStrings.game-mode;
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-checkable: true;
-                    accessible-checked: root.game-mode-enabled;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
+                    icon: FontAwesomeIcons.display;
+                    icon-size: 14px;
+                    selected: root.display-menu-open || root.fullscreen-enabled;
+                    tooltip: StreamStrings.bar-display
+                        + (root.fullscreen-shortcut-label == "" ? "" : " (" + root.fullscreen-shortcut-label + ")");
                     clicked => {
+                        let open = !root.display-menu-open;
                         root.close-control-menus();
-                        input-focus.focus();
-                        root.toggle-game-mode();
+                        root.display-menu-open = open;
                     }
                 }
+                // 2. Picture & Quality (opens 3-Tab Session Settings -> Tab 0 Picture)
+                video-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible;
+                    action-enabled: root.control-expanded;
+                    x: display-button.x + root.control-button-step;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.sliders;
+                    selected: root.video-menu-open && root.settings-active-tab == 0;
+                    tooltip: StreamStrings.bar-picture;
+                    clicked => {
+                        let should-open = !(root.video-menu-open && root.settings-active-tab == 0);
+                        root.close-control-menus();
+                        if should-open {
+                            root.settings-active-tab = 0;
+                            root.video-menu-open = true;
+                        }
+                    }
+                }
+                // 3. Audio (remote speaker & host speaker)
                 audio-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible;
                     action-enabled: root.control-expanded;
-                    x: game-button.x + root.control-game-width;
+                    x: video-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
                     icon: FontAwesomeIcons.volume-high;
                     slashed: !root.audio-enabled;
@@ -3715,76 +3936,74 @@ export component StreamWindow inherits Window {
                         }
                     }
                 }
-                microphone-button := ControlBarButton {
+                // 4. Control & Shortcuts (opens 3-Tab Session Settings -> Tab 1 Control)
+                control-entry-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible && root.microphone-visible;
-                    action-enabled: root.control-expanded && root.microphone-visible && !root.view-only;
-                    muted: root.view-only;
+                    visible: root.control-content-visible;
+                    action-enabled: root.control-expanded;
                     x: audio-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
-                    icon: root.microphone-pending ? FontAwesomeIcons.hourglass-half : FontAwesomeIcons.microphone;
-                    slashed: !root.microphone-active && !root.microphone-pending;
-                    selected: root.microphone-active;
-                    danger: root.microphone-error;
-                    tooltip: root.microphone-tooltip;
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-checkable: true;
-                    accessible-checked: root.microphone-active;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => { root.close-control-menus(); root.toggle-microphone(); }
+                    icon: FontAwesomeIcons.keyboard;
+                    icon-size: 15px;
+                    selected: (root.video-menu-open && root.settings-active-tab == 1) || root.game-mode-enabled;
+                    tooltip: StreamStrings.bar-control;
+                    clicked => {
+                        let should-open = !(root.video-menu-open && root.settings-active-tab == 1);
+                        root.close-control-menus();
+                        if should-open {
+                            root.settings-active-tab = 1;
+                            root.video-menu-open = true;
+                        }
+                    }
                 }
+                // 5. File Transfer
                 file-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible;
                     action-enabled: root.control-expanded && !root.view-only;
                     muted: root.view-only;
-                    x: microphone-button.x + root.control-microphone-width;
+                    x: control-entry-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.folder-open; tooltip: StreamStrings.select-file;
+                    icon: FontAwesomeIcons.folder-open;
+                    tooltip: StreamStrings.select-file;
                     clicked => { root.close-control-menus(); root.select-file(); }
                 }
-                port-forward-button := ControlBarButton {
+                // 6. Privacy Screen
+                privacy-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible && root.port-forward-visible;
-                    action-enabled: root.control-expanded && self.visible;
+                    visible: root.control-content-visible && root.privacy-visible;
                     x: file-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.right-left;
-                    icon-size: 14px;
-                    tooltip: StreamStrings.port-forwarding;
-                    accessible-role: button;
-                    accessible-label: StreamStrings.port-forwarding;
-                    accessible-enabled: self.action-enabled;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => { root.close-control-menus(); root.open-port-forward(); }
+                    icon: FontAwesomeIcons.user-secret;
+                    slashed: root.privacy-off && !root.privacy-unsupported;
+                    muted: root.privacy-unsupported || root.view-only;
+                    action-enabled: root.control-expanded && root.privacy-visible && root.privacy-can-toggle;
+                    tooltip: root.privacy-status-text
+                        + (root.privacy-can-toggle ? "\n" + (root.privacy-active
+                            ? StreamStrings.privacy-disable : StreamStrings.privacy-enable) : "");
+                    clicked => { root.close-control-menus(); root.toggle-privacy(); }
                 }
-                remote-app-button := ControlBarButton {
+                // 7. More (...) overflow menu (low-frequency tools)
+                more-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible && root.remote-app-supported;
-                    action-enabled: root.control-expanded && self.visible;
-                    x: port-forward-button.x + root.control-port-forward-width;
+                    visible: root.control-content-visible;
+                    action-enabled: root.control-expanded;
+                    x: privacy-button.x + root.control-privacy-width;
                     y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.layer-group;
-                    icon-size: 14px;
-                    selected: root.remote-app-active || root.remote-app-picker-open;
-                    tooltip: (root.remote-app-active ? StreamStrings.remote-app-switch : StreamStrings.remote-app-mode)
-                        + (root.remote-app-active && root.remote-app-title != "" ? "\n" + root.remote-app-title : "");
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-enabled: self.action-enabled;
-                    accessible-expanded: root.remote-app-picker-open;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
+                    icon: FontAwesomeIcons.ellipsis;
+                    selected: root.more-menu-open || root.view-only || root.microphone-active || root.remote-app-active || root.stats-visible;
+                    tooltip: StreamStrings.bar-more;
                     clicked => {
+                        let open = !root.more-menu-open;
                         root.close-control-menus();
-                        root.remote-app-picker-open = true;
-                        root.request-remote-app-list();
+                        root.more-menu-open = open;
                     }
                 }
+                // Dynamic seamless RemoteApp controls (only while RemoteApp is active)
                 seamless-move-grip := SeamlessMoveGrip {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible && root.seamless-active;
-                    x: remote-app-button.x + root.control-remote-app-width;
+                    x: more-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
                     tooltip: StreamStrings.remote-app-move-window;
                     hand-cursor-supported: root.control-hand-cursor-supported;
@@ -3800,14 +4019,7 @@ export component StreamWindow inherits Window {
                     icon-size: 13px;
                     selected: root.remote-app-seamless;
                     tooltip: root.remote-app-seamless ? StreamStrings.remote-app-show-titlebar : StreamStrings.remote-app-enter-seamless;
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-enabled: self.action-enabled;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => {
-                        root.close-control-menus();
-                        root.toggle-remote-app-seamless();
-                    }
+                    clicked => { root.close-control-menus(); root.toggle-remote-app-seamless(); }
                 }
                 remote-app-exit-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
@@ -3818,81 +4030,7 @@ export component StreamWindow inherits Window {
                     icon: FontAwesomeIcons.display;
                     icon-size: 13px;
                     tooltip: StreamStrings.remote-app-exit;
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-enabled: self.action-enabled;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => {
-                        root.close-control-menus();
-                        root.exit-remote-app();
-                    }
-                }
-                clipboard-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible;
-                    action-enabled: root.control-expanded && !root.view-only && root.clipboard-globally-enabled;
-                    muted: root.view-only || !root.clipboard-globally-enabled;
-                    x: remote-app-exit-button.x + root.control-remote-app-exit-width;
-                    y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.clipboard; slashed: !root.clipboard-globally-enabled || !root.clipboard-enabled;
-                    danger: root.clipboard-save-error != "";
-                    tooltip: !root.clipboard-globally-enabled ? StreamStrings.clipboard-global-off
-                        : root.clipboard-save-error != "" ? root.clipboard-save-error
-                        : root.clipboard-enabled ? StreamStrings.clipboard-disable : StreamStrings.clipboard-enable;
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-checkable: true;
-                    accessible-checked: root.clipboard-globally-enabled && root.clipboard-enabled;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => { root.close-control-menus(); root.toggle-clipboard(); }
-                }
-                video-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible;
-                    action-enabled: root.control-expanded;
-                    x: clipboard-button.x + root.control-button-step;
-                    y: (parent.height - self.height) / 2;
-                    icon: "\u{f1de}"; selected: root.video-menu-open;
-                    tooltip: StreamStrings.settings;
-                    clicked => {
-                        let open = !root.video-menu-open;
-                        root.close-control-menus();
-                        root.video-menu-open = open;
-                    }
-                }
-                stats-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible;
-                    action-enabled: root.control-expanded;
-                    x: video-button.x + root.control-button-step;
-                    y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.signal; selected: root.stats-visible;
-                    tooltip: root.stats-visible ? StreamStrings.hide-stats : StreamStrings.show-stats;
-                    clicked => { root.close-control-menus(); root.toggle-stats(); }
-                }
-                minimize-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible && root.fullscreen-enabled;
-                    action-enabled: root.control-expanded && root.fullscreen-enabled;
-                    x: stats-button.x + root.control-button-step;
-                    y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.minus;
-                    tooltip: StreamStrings.window-minimize;
-                    accessible-role: button;
-                    accessible-label: self.tooltip;
-                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
-                    clicked => { root.close-control-menus(); root.minimize-stream-window(); }
-                }
-                fullscreen-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible;
-                    action-enabled: root.control-expanded;
-                    x: minimize-button.x + root.control-minimize-width;
-                    y: (parent.height - self.height) / 2;
-                    icon: root.fullscreen-enabled ? FontAwesomeIcons.compress : FontAwesomeIcons.expand;
-                    tooltip: (root.fullscreen-enabled ? StreamStrings.exit-fullscreen : StreamStrings.fullscreen)
-                        + (root.fullscreen-shortcut-label == "" ? "" : " (" + root.fullscreen-shortcut-label + ")");
-                    clicked => { root.close-control-menus(); root.toggle-fullscreen(); }
+                    clicked => { root.close-control-menus(); root.exit-remote-app(); }
                 }
                 if root.control-content-visible: SurfaceSeparator {
                     opacity: root.control-content-progress;
@@ -3904,7 +4042,7 @@ export component StreamWindow inherits Window {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible;
                     action-enabled: root.control-expanded;
-                    x: fullscreen-button.x + root.control-button-step + root.control-disconnect-gap;
+                    x: remote-app-exit-button.x + root.control-remote-app-exit-width + root.control-disconnect-gap;
                     y: (parent.height - self.height) / 2;
                     icon: FontAwesomeIcons.xmark; tooltip: StreamStrings.disconnect;
                     danger: true;
@@ -3939,21 +4077,6 @@ export component StreamWindow inherits Window {
                             root.update-control-drag(button, kind, x, y);
                         }
                     }
-                }
-
-                privacy-button := ControlBarButton {
-                    reveal-progress: root.control-content-progress;
-                    visible: root.control-content-visible && root.privacy-visible;
-                    x: view-only-button.x + root.control-button-step;
-                    y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.user-secret;
-                    slashed: root.privacy-off && !root.privacy-unsupported;
-                    muted: root.privacy-unsupported || root.view-only;
-                    action-enabled: root.control-expanded && root.privacy-visible && root.privacy-can-toggle;
-                    tooltip: root.privacy-status-text
-                        + (root.privacy-can-toggle ? "\n" + (root.privacy-active
-                            ? StreamStrings.privacy-disable : StreamStrings.privacy-enable) : "");
-                    clicked => { root.close-control-menus(); root.toggle-privacy(); }
                 }
             }
 
@@ -4790,7 +4913,177 @@ export component StreamWindow inherits Window {
                     }
                 }
             }
-            if root.video-menu-open: StreamControlSurface {
+            // Display / Multi-screen & Fullscreen popover
+            StreamControlSurface {
+                visible: root.display-menu-open;
+                x: root.display-menu-x; y: root.display-menu-y;
+                width: root.display-menu-width; height: root.display-menu-height;
+                z: 11;
+                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                display-menu-content := VerticalLayout {
+                    x: 8px; y: 8px;
+                    width: parent.width - 16px;
+                    spacing: 2px;
+                    for disp[idx] in root.displays: disp-row := Rectangle {
+                        height: 30px;
+                        border-radius: UiRadius.control;
+                        background: idx == root.selected-display ? ControlStyle.selected
+                            : disp-touch.pressed ? ControlStyle.pressed
+                            : disp-touch.has-hover ? ControlStyle.hover : transparent;
+                        Text {
+                            x: 8px;
+                            width: max(0px, parent.width - (root.display-windows-supported && root.displays.length > 1 ? 42px : 26px));
+                            height: parent.height;
+                            text: disp; font-size: 11.5px;
+                            font-weight: idx == root.selected-display ? 600 : 400;
+                            color: idx == root.selected-display ? ControlStyle.selected-text : UiTheme.text;
+                            vertical-alignment: center; overflow: elide;
+                        }
+                        if idx == root.selected-display: Text {
+                            x: parent.width - (root.display-windows-supported && root.displays.length > 1 ? 42px : 22px);
+                            width: 14px; height: parent.height;
+                            text: FontAwesomeIcons.check;
+                            font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 10px;
+                            color: ControlStyle.selected-text;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                        disp-touch := TouchArea {
+                            x: 0px; width: root.display-windows-supported && root.displays.length > 1 ? parent.width - 28px : parent.width;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.display-menu-open = false;
+                                root.switch-display(idx);
+                            }
+                            scroll-event(event) => { accept }
+                        }
+                        if root.display-windows-supported && root.displays.length > 1: IconButton {
+                            x: parent.width - 26px; y: 2px; width: 24px; height: 24px;
+                            icon: FontAwesomeIcons.arrow-up-right-from-square; icon-size: 11px;
+                            tooltip: StreamStrings.open-display-window;
+                            clicked => {
+                                root.display-menu-open = false;
+                                root.open-display-window(idx);
+                            }
+                        }
+                    }
+                    if root.displays.length > 0: SurfaceSeparator {
+                        width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                    }
+                    MoreMenuRow {
+                        icon: root.fullscreen-enabled ? FontAwesomeIcons.compress : FontAwesomeIcons.expand;
+                        label: (root.fullscreen-enabled ? StreamStrings.exit-fullscreen : StreamStrings.fullscreen)
+                            + (root.fullscreen-shortcut-label == "" ? "" : " (" + root.fullscreen-shortcut-label + ")");
+                        accent: root.fullscreen-enabled;
+                        clicked => {
+                            root.display-menu-open = false;
+                            root.toggle-fullscreen();
+                        }
+                    }
+                }
+            }
+
+            // More (...) overflow popover for low-frequency session tools
+            StreamControlSurface {
+                visible: root.more-menu-open;
+                x: root.more-menu-x; y: root.more-menu-y;
+                width: root.more-menu-width; height: root.more-menu-height;
+                z: 11;
+                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                more-menu-content := VerticalLayout {
+                    x: 8px; y: 8px;
+                    width: parent.width - 16px;
+                    spacing: 2px;
+                    MoreMenuRow {
+                        icon: FontAwesomeIcons.eye;
+                        label: StreamStrings.view-only;
+                        show-toggle: true;
+                        checked: root.view-only;
+                        clicked => { root.toggle-mouse-control(); }
+                    }
+                    MoreMenuRow {
+                        icon: FontAwesomeIcons.clipboard;
+                        label: root.clipboard-globally-enabled
+                            ? (root.clipboard-enabled ? StreamStrings.clipboard-disable : StreamStrings.clipboard-enable)
+                            : StreamStrings.clipboard-global-off;
+                        show-toggle: true;
+                        checked: root.clipboard-globally-enabled && root.clipboard-enabled;
+                        enabled: !root.view-only && root.clipboard-globally-enabled;
+                        clicked => { root.toggle-clipboard(); }
+                    }
+                    if root.microphone-visible: MoreMenuRow {
+                        icon: root.microphone-pending ? FontAwesomeIcons.hourglass-half : FontAwesomeIcons.microphone;
+                        label: root.microphone-tooltip != "" ? root.microphone-tooltip : StreamStrings.receive-remote-audio;
+                        show-toggle: true;
+                        checked: root.microphone-active;
+                        enabled: !root.view-only;
+                        clicked => { root.toggle-microphone(); }
+                    }
+                    if root.game-mouse-available: MoreMenuRow {
+                        icon: FontAwesomeIcons.computer-mouse;
+                        label: root.game-mode-enabled ? StreamStrings.exit-game-mode : StreamStrings.game-mode;
+                        show-toggle: true;
+                        checked: root.game-mode-enabled;
+                        clicked => {
+                            root.more-menu-open = false;
+                            input-focus.focus();
+                            root.toggle-game-mode();
+                        }
+                    }
+                    if root.remote-app-supported: MoreMenuRow {
+                        icon: FontAwesomeIcons.layer-group;
+                        label: root.remote-app-active ? StreamStrings.remote-app-switch : StreamStrings.remote-app-mode;
+                        accent: root.remote-app-active;
+                        clicked => {
+                            root.more-menu-open = false;
+                            root.remote-app-picker-open = true;
+                            root.request-remote-app-list();
+                        }
+                    }
+                    if root.port-forward-visible: MoreMenuRow {
+                        icon: FontAwesomeIcons.right-left;
+                        label: StreamStrings.port-forwarding;
+                        clicked => {
+                            root.more-menu-open = false;
+                            root.open-port-forward();
+                        }
+                    }
+                    SurfaceSeparator {
+                        width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                    }
+                    MoreMenuRow {
+                        icon: FontAwesomeIcons.signal;
+                        label: StreamStrings.tab-connection;
+                        accent: root.stats-visible;
+                        clicked => {
+                            root.more-menu-open = false;
+                            root.settings-active-tab = 2;
+                            root.video-menu-open = true;
+                        }
+                    }
+                    MoreMenuRow {
+                        icon: FontAwesomeIcons.eye-slash;
+                        label: StreamStrings.hide-floating-ball-fs;
+                        show-toggle: true;
+                        checked: root.hide-floating-ball-in-fullscreen;
+                        clicked => {
+                            root.hide-floating-ball-in-fullscreen = !root.hide-floating-ball-in-fullscreen;
+                            root.toggle-hide-floating-ball-in-fullscreen(root.hide-floating-ball-in-fullscreen);
+                        }
+                    }
+                    if root.fullscreen-enabled: MoreMenuRow {
+                        icon: FontAwesomeIcons.minus;
+                        label: StreamStrings.window-minimize;
+                        clicked => {
+                            root.more-menu-open = false;
+                            root.minimize-stream-window();
+                        }
+                    }
+                }
+            }
+
+            // Structured 3-Tab Session Settings Card (Picture / Control / Connection)
+            StreamControlSurface {
+                visible: root.video-menu-open;
                 x: root.video-menu-x; y: root.video-menu-y;
                 width: root.video-menu-width; height: root.video-menu-height;
                 z: 11;
@@ -4798,283 +5091,741 @@ export component StreamWindow inherits Window {
                     mouse-cursor: default;
                     scroll-event(event) => { accept }
                 }
-                settings-scroll := ScrollView {
-                    width: root.video-menu-width; height: root.video-menu-height;
-                    content-width: root.video-menu-width;
-                    content-height: root.settings-content-height;
-                    horizontal-scrollbar-policy: always-off;
-                    vertical-scrollbar-policy: as-needed;
-                    VerticalLayout {
-                        width: root.video-menu-width;
-                        height: root.settings-content-height;
-                        padding: 10px; spacing: StreamSettingsStyle.row-spacing;
-                        padding-right: root.settings-content-height > root.video-menu-height ? 24px : 10px;
-                        if root.remote-resolution-visible: VerticalLayout {
-                            spacing: 4px;
-                            Text { text: StreamStrings.remote-resolution; color: UiTheme.secondary-text(#5c626c); font-size: 11px; height: 18px; }
-                            SettingsSelect {
-                                height: StreamSettingsStyle.control-height;
-                                width: parent.width;
-                                maximum-popup-height: 240px;
-                                model: root.remote-resolutions;
-                                current-index <=> root.resolution-selection;
-                                enabled: root.remote-resolution-enabled;
-                                selected(index) => {
-                                    root.change-remote-resolution(index);
-                                    // Restore the host-confirmed value after selection.
-                                    root.restore-confirmed-resolution();
-                                }
-                            }
-                        }
-                        if root.remote-resolution-visible && root.remote-resolution-feedback != "": Text {
-                            text: root.remote-resolution-feedback; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px; height: 24px;
-                        }
-                        if root.remote-dpi-visible: VerticalLayout {
-                            spacing: 4px;
-                            Text { text: StreamStrings.remote-dpi; color: UiTheme.secondary-text(#5c626c); font-size: 11px; height: 18px; }
-                            SettingsSelect {
-                                height: StreamSettingsStyle.control-height;
-                                width: parent.width;
-                                maximum-popup-height: 240px;
-                                model: root.remote-dpi-options;
-                                current-index <=> root.dpi-selection;
-                                enabled: root.remote-dpi-enabled;
-                                selected(index) => {
-                                    root.change-remote-dpi(index);
-                                    root.restore-confirmed-dpi();
-                                }
-                            }
-                        }
-                        if root.remote-dpi-visible && root.remote-dpi-feedback != "": Text {
-                            text: root.remote-dpi-feedback; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px; height: 24px;
-                        }
-                        StreamToggleRow {
-                            label: StreamStrings.auto-match-resolution;
-                            enabled: root.auto-match-resolution-available;
-                            checked <=> root.auto-match-resolution-enabled;
-                            toggled(enabled) => { root.toggle-auto-match-resolution(enabled); }
-                        }
-                        if root.auto-match-resolution-feedback != "": Text {
-                            text: root.auto-match-resolution-feedback; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px;
-                        }
-                        VerticalLayout {
-                            spacing: 4px;
+                // Top 3-Tab Segmented Switcher
+                FlatSurface {
+                    x: 10px; y: 10px;
+                    width: parent.width - 20px; height: 30px;
+                    background: UiTheme.pick(#eef2f7, #272a30);
+                    outline-color: UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    HorizontalLayout {
+                        padding: 2px; spacing: 2px;
+                        for tab-label[t-idx] in [StreamStrings.tab-picture, StreamStrings.tab-control, StreamStrings.tab-connection]: tab-btn := Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: UiRadius.control;
+                            background: root.settings-active-tab == t-idx ? ButtonStyle.selected
+                                : tab-touch.has-hover ? ControlStyle.hover : transparent;
                             Text {
-                                text: StreamStrings.video-quality;
-                                color: UiTheme.secondary-text(#5c626c);
-                                font-size: 11px;
-                                height: 18px;
+                                text: tab-label;
+                                font-size: 11.5px;
+                                font-weight: root.settings-active-tab == t-idx ? 600 : 500;
+                                color: root.settings-active-tab == t-idx ? white : UiTheme.secondary-text(#475467);
+                                horizontal-alignment: center; vertical-alignment: center;
                                 overflow: elide;
                             }
-                            SettingsSelect {
-                                height: StreamSettingsStyle.control-height;
-                                width: root.video-menu-inner-width;
-                                maximum-popup-height: 200px;
-                                model: [
-                                    StreamStrings.quality-low,
-                                    StreamStrings.quality-medium,
-                                    StreamStrings.quality-high,
-                                    StreamStrings.quality-ultra,
-                                    StreamStrings.quality-original,
-                                ];
-                                current-index <=> root.video-quality-index;
-                                enabled: root.video-settings-enabled;
-                                selected(index) => {
-                                    root.change-video-settings(index, root.frame-rate-index, root.adaptation-policy-index);
-                                }
+                            tab-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.settings-active-tab = t-idx; }
+                                scroll-event(event) => { accept }
                             }
                         }
-                        if root.video-quality-feedback != "": Text {
-                            text: root.video-quality-feedback; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px;
-                        }
-                        VideoSettingRow {
-                            label: StreamStrings.frame-rate; options: root.high-frame-rate-supported ? root.all-frame-rates : root.standard-frame-rates;
-                            selected: root.frame-rate-index; enabled: root.video-settings-enabled;
-                            choose(index) => { root.change-video-settings(root.video-quality-index, index, root.adaptation-policy-index); }
-                        }
-                        VideoSettingRow {
-                            label: StreamStrings.adaptation-policy;
-                            options: [StreamStrings.priority-frame-rate, StreamStrings.priority-quality, StreamStrings.priority-balanced];
-                            selected: root.adaptation-policy-index; enabled: root.video-settings-enabled;
-                            choose(index) => { root.change-video-settings(root.video-quality-index, root.frame-rate-index, index); }
-                        }
-                        StreamToggleRow {
-                            label: StreamStrings.true-color-444;
-                            enabled: root.true-color-444-available;
-                            checked <=> root.true-color-444-enabled;
-                            toggled(enabled) => { root.toggle-true-color-444(enabled); }
-                        }
-                        if root.true-color-444-feedback != "": Text {
-                            text: root.true-color-444-feedback; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px;
-                        }
-                        StreamToggleRow {
-                            label: StreamStrings.hdr-10bit;
-                            enabled: root.hdr-10bit-available;
-                            checked <=> root.hdr-10bit-enabled;
-                            toggled(enabled) => { root.toggle-hdr-10bit(enabled); }
-                        }
-                        if root.hdr-10bit-feedback != "": Text {
-                            text: root.hdr-10bit-feedback; wrap: word-wrap;
-                            color: root.hdr-10bit-active ? UiTheme.accent-text(#275188) : UiTheme.disabled-text;
-                            font-size: 11px;
-                        }
-                        if !root.video-settings-enabled || root.video-settings-feedback != "": Text {
-                            text: root.video-settings-enabled ? root.video-settings-feedback : StreamStrings.video-settings-unavailable; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px;
-                        }
-                        VideoSettingRow {
-                            label: StreamStrings.render-sharpness;
-                            options: [StreamStrings.sharpness-off, StreamStrings.sharpness-standard, StreamStrings.sharpness-text-enhance];
-                            selected: root.render-sharpness-mode;
-                            enabled: true;
-                            choose(index) => {
-                                root.render-sharpness-mode = index;
-                                root.change-render-sharpness-mode(index);
-                            }
-                        }
-                        VideoSettingRow {
-                            label: StreamStrings.render-scale-mode;
-                            options: [StreamStrings.scale-mode-fit, StreamStrings.scale-mode-integer, StreamStrings.scale-mode-original];
-                            selected: root.render-scale-mode;
-                            enabled: true;
-                            choose(index) => {
-                                root.render-scale-mode = index;
-                                root.change-render-scale-mode(index);
-                            }
-                        }
-                        StreamSettingRow {
-                            label: StreamStrings.keyboard;
-                            SettingsButton {
-                                width: parent.width; height: StreamSettingsStyle.control-height;
-                                text: MappingStrings.title;
-                                normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
-                                text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
-                                enabled: root.mapping-platform != "";
-                                clicked => { root.mapping-command("open", 0); }
+                    }
+                }
+                settings-scroll := ScrollView {
+                    x: 0px; y: 46px;
+                    width: parent.width;
+                    height: max(0px, parent.height - 46px);
+                    content-width: self.visible-width;
+                    content-height: settings-tab-body.preferred-height;
+                    horizontal-scrollbar-policy: always-off;
+                    vertical-scrollbar-policy: as-needed;
+                    settings-tab-body := VerticalLayout {
+                        width: settings-scroll.content-width;
+                        padding-left: 10px; padding-right: 16px;
+                        padding-top: 4px; padding-bottom: 10px;
+                        spacing: 8px;
+
+                        // ===== Session Tab 0: Picture =====
+                        if root.settings-active-tab == 0: VerticalLayout {
+                            spacing: 8px;
+                            // 4+1 Smart Quality Scene Presets
+                            HorizontalLayout {
+                                height: 18px;
                                 Text {
-                                    x: parent.width - 30px; width: 20px; height: parent.height;
-                                    text: FontAwesomeIcons.angle-right; font-family: "Font Awesome 6 Free";
-                                    font-weight: 900; font-size: 11px; color: parent.enabled ? UiTheme.secondary-text(#5c626c) : UiTheme.disabled-text;
-                                    horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                                    text: StreamStrings.quality-preset-title;
+                                    color: UiTheme.secondary-text(#5c626c);
+                                    font-size: 11px; font-weight: 600;
+                                    vertical-alignment: center; horizontal-stretch: 1;
+                                }
+                                if root.quality-preset-index == 5: Rectangle {
+                                    width: custom-badge-text.preferred-width + 10px; height: 16px;
+                                    border-radius: 8px; background: UiTheme.accent-fill(#e7f0fd);
+                                    custom-badge-text := Text {
+                                        text: StreamStrings.quality-preset-custom;
+                                        font-size: 9.5px; font-weight: 600;
+                                        color: ControlStyle.selected-text;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                QualityPresetCard {
+                                    title: StreamStrings.preset-smart-title;
+                                    subtitle: StreamStrings.preset-smart-desc;
+                                    selected: root.quality-preset-index == 0;
+                                    enabled: root.video-settings-enabled;
+                                    clicked => { root.select-quality-preset(0); }
+                                }
+                                QualityPresetCard {
+                                    title: StreamStrings.preset-office-title;
+                                    subtitle: StreamStrings.preset-office-desc;
+                                    selected: root.quality-preset-index == 1;
+                                    enabled: root.video-settings-enabled;
+                                    clicked => { root.select-quality-preset(1); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                QualityPresetCard {
+                                    title: StreamStrings.preset-cinema-title;
+                                    subtitle: StreamStrings.preset-cinema-desc;
+                                    selected: root.quality-preset-index == 2;
+                                    enabled: root.video-settings-enabled;
+                                    clicked => { root.select-quality-preset(2); }
+                                }
+                                QualityPresetCard {
+                                    title: StreamStrings.preset-esports-title;
+                                    subtitle: StreamStrings.preset-esports-desc;
+                                    selected: root.quality-preset-index == 3;
+                                    enabled: root.video-settings-enabled;
+                                    clicked => { root.select-quality-preset(3); }
+                                }
+                            }
+                            QualityPresetCard {
+                                height: 32px;
+                                title: StreamStrings.preset-lowbw-title + " · " + StreamStrings.preset-lowbw-desc;
+                                subtitle: "";
+                                selected: root.quality-preset-index == 4;
+                                enabled: root.video-settings-enabled;
+                                clicked => { root.select-quality-preset(4); }
+                            }
+                            if !root.video-settings-enabled || root.video-settings-feedback != "": Text {
+                                text: root.video-settings-enabled ? root.video-settings-feedback : StreamStrings.video-settings-unavailable;
+                                wrap: word-wrap; color: UiTheme.disabled-text; font-size: 11px;
+                            }
+                            StreamToggleRow {
+                                label: StreamStrings.auto-match-resolution;
+                                enabled: root.auto-match-resolution-available;
+                                checked <=> root.auto-match-resolution-enabled;
+                                toggled(enabled) => { root.toggle-auto-match-resolution(enabled); }
+                            }
+                            if root.auto-match-resolution-feedback != "": Text {
+                                text: root.auto-match-resolution-feedback; wrap: word-wrap;
+                                color: UiTheme.disabled-text; font-size: 11px;
+                            }
+                            // Compact Resolution + DPI side-by-side row (6:4)
+                            if root.remote-resolution-visible || root.remote-dpi-visible: HorizontalLayout {
+                                spacing: 6px;
+                                if root.remote-resolution-visible: VerticalLayout {
+                                    horizontal-stretch: 6; min-width: 0px; spacing: 4px;
+                                    Text { text: StreamStrings.remote-resolution; color: UiTheme.secondary-text(#5c626c); font-size: 11px; height: 16px; overflow: elide; }
+                                    SettingsSelect {
+                                        height: StreamSettingsStyle.control-height;
+                                        width: parent.width;
+                                        maximum-popup-height: 220px;
+                                        model: root.remote-resolutions;
+                                        current-index <=> root.resolution-selection;
+                                        enabled: root.remote-resolution-enabled;
+                                        selected(index) => {
+                                            root.change-remote-resolution(index);
+                                            root.restore-confirmed-resolution();
+                                        }
+                                    }
+                                }
+                                if root.remote-dpi-visible: VerticalLayout {
+                                    horizontal-stretch: 4; min-width: 0px; spacing: 4px;
+                                    Text { text: StreamStrings.remote-dpi; color: UiTheme.secondary-text(#5c626c); font-size: 11px; height: 16px; overflow: elide; }
+                                    SettingsSelect {
+                                        height: StreamSettingsStyle.control-height;
+                                        width: parent.width;
+                                        maximum-popup-height: 220px;
+                                        model: root.remote-dpi-options;
+                                        current-index <=> root.dpi-selection;
+                                        enabled: root.remote-dpi-enabled;
+                                        selected(index) => {
+                                            root.change-remote-dpi(index);
+                                            root.restore-confirmed-dpi();
+                                        }
+                                    }
+                                }
+                            }
+                            if root.remote-resolution-visible && root.remote-resolution-feedback != "": Text {
+                                text: root.remote-resolution-feedback; wrap: word-wrap;
+                                color: UiTheme.disabled-text; font-size: 11px;
+                            }
+                            if root.remote-dpi-visible && root.remote-dpi-feedback != "": Text {
+                                text: root.remote-dpi-feedback; wrap: word-wrap;
+                                color: UiTheme.disabled-text; font-size: 11px;
+                            }
+                            if root.remote-update-action-visible: StreamSettingRow {
+                                label: StreamStrings.remote-update-action;
+                                SettingsButton {
+                                    width: parent.width; height: StreamSettingsStyle.control-height;
+                                    text: root.remote-update-button-text != "" ? root.remote-update-button-text : StreamStrings.remote-update-check-button;
+                                    normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
+                                    text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
+                                    enabled: root.remote-update-action-enabled;
+                                    clicked => {
+                                        root.video-menu-open = false;
+                                        root.trigger-remote-update-button();
+                                    }
+                                }
+                            }
+                            if root.remote-update-action-visible && root.remote-update-progress >= 0: Rectangle {
+                                height: 6px; border-radius: 3px;
+                                background: UiTheme.neutral-fill(#e4e7ec); clip: true;
+                                Rectangle {
+                                    x: 0px; y: 0px;
+                                    width: parent.width * clamp(root.remote-update-progress, 0, 100) / 100;
+                                    height: parent.height; border-radius: 3px;
+                                    background: UiTheme.accent-text(#2563eb);
+                                }
+                            }
+                            if root.remote-update-action-visible && root.remote-update-status-text != "": Text {
+                                text: root.remote-update-status-text; wrap: word-wrap;
+                                color: root.remote-update-failed ? UiTheme.danger-text
+                                    : root.remote-update-succeeded ? UiTheme.accent-text(#1b7a46)
+                                    : UiTheme.secondary-text(#5c626c);
+                                font-size: 11px;
+                            }
+                            // Default-collapsed Advanced Picture Parameters (100% Pro controls retained)
+                            CollapsibleSectionHeader {
+                                title: StreamStrings.advanced-video-section;
+                                expanded <=> root.advanced-video-expanded;
+                            }
+                            if root.advanced-video-expanded: VerticalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: StreamStrings.video-quality;
+                                        color: UiTheme.secondary-text(#5c626c);
+                                        font-size: 11px; height: 16px; overflow: elide;
+                                    }
+                                    SettingsSelect {
+                                        height: StreamSettingsStyle.control-height;
+                                        width: parent.width;
+                                        maximum-popup-height: 200px;
+                                        model: [
+                                            StreamStrings.quality-low,
+                                            StreamStrings.quality-medium,
+                                            StreamStrings.quality-high,
+                                            StreamStrings.quality-ultra,
+                                            StreamStrings.quality-original,
+                                        ];
+                                        current-index <=> root.video-quality-index;
+                                        enabled: root.video-settings-enabled;
+                                        selected(index) => {
+                                            root.change-video-settings(index, root.frame-rate-index, root.adaptation-policy-index);
+                                        }
+                                    }
+                                }
+                                if root.video-quality-feedback != "": Text {
+                                    text: root.video-quality-feedback; wrap: word-wrap;
+                                    color: UiTheme.disabled-text; font-size: 11px;
+                                }
+                                VideoSettingRow {
+                                    label: StreamStrings.frame-rate;
+                                    options: root.high-frame-rate-supported ? root.all-frame-rates : root.standard-frame-rates;
+                                    selected: root.frame-rate-index; enabled: root.video-settings-enabled;
+                                    choose(index) => { root.change-video-settings(root.video-quality-index, index, root.adaptation-policy-index); }
+                                }
+                                VideoSettingRow {
+                                    label: StreamStrings.adaptation-policy;
+                                    options: [StreamStrings.priority-frame-rate, StreamStrings.priority-quality, StreamStrings.priority-balanced];
+                                    selected: root.adaptation-policy-index; enabled: root.video-settings-enabled;
+                                    choose(index) => { root.change-video-settings(root.video-quality-index, root.frame-rate-index, index); }
+                                }
+                                StreamToggleRow {
+                                    label: StreamStrings.true-color-444;
+                                    enabled: root.true-color-444-available;
+                                    checked <=> root.true-color-444-enabled;
+                                    toggled(enabled) => {
+                                        if enabled && root.hdr-10bit-enabled {
+                                            root.true-color-444-enabled = false;
+                                            root.color-conflict-target = 2;
+                                        } else {
+                                            root.toggle-true-color-444(enabled);
+                                        }
+                                    }
+                                }
+                                if root.true-color-444-feedback != "": Text {
+                                    text: root.true-color-444-feedback; wrap: word-wrap;
+                                    color: UiTheme.disabled-text; font-size: 11px;
+                                }
+                                StreamToggleRow {
+                                    label: StreamStrings.hdr-10bit;
+                                    enabled: root.hdr-10bit-available;
+                                    checked <=> root.hdr-10bit-enabled;
+                                    toggled(enabled) => {
+                                        if enabled && root.true-color-444-enabled {
+                                            root.hdr-10bit-enabled = false;
+                                            root.color-conflict-target = 1;
+                                        } else {
+                                            root.toggle-hdr-10bit(enabled);
+                                        }
+                                    }
+                                }
+                                if root.hdr-10bit-feedback != "": Text {
+                                    text: root.hdr-10bit-feedback; wrap: word-wrap;
+                                    color: root.hdr-10bit-active ? UiTheme.accent-text(#275188) : UiTheme.disabled-text;
+                                    font-size: 11px;
+                                }
+                                VideoSettingRow {
+                                    label: StreamStrings.render-sharpness;
+                                    options: [StreamStrings.sharpness-off, StreamStrings.sharpness-standard, StreamStrings.sharpness-text-enhance];
+                                    selected: root.render-sharpness-mode; enabled: true;
+                                    choose(index) => {
+                                        root.render-sharpness-mode = index;
+                                        root.change-render-sharpness-mode(index);
+                                    }
+                                }
+                                VideoSettingRow {
+                                    label: StreamStrings.render-scale-mode;
+                                    options: [StreamStrings.scale-mode-fit, StreamStrings.scale-mode-integer, StreamStrings.scale-mode-original];
+                                    selected: root.render-scale-mode; enabled: true;
+                                    choose(index) => {
+                                        root.render-scale-mode = index;
+                                        root.change-render-scale-mode(index);
+                                    }
                                 }
                             }
                         }
-                        if root.global-keyboard-hook-visible: StreamToggleRow {
-                            label: StreamStrings.global-keyboard-hook;
-                            checked <=> root.global-keyboard-hook;
-                            toggled(enabled) => { root.save-global-keyboard-hook(enabled); }
+
+                        // ===== Session Tab 1: Control =====
+                        if root.settings-active-tab == 1: VerticalLayout {
+                            spacing: 8px;
+                            if root.shortcuts-visible: VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: StreamStrings.quick-shortcuts-section;
+                                    color: UiTheme.secondary-text(#5c626c);
+                                    font-size: 11px; font-weight: 600;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    for sc in root.shortcuts: SettingsButton {
+                                        horizontal-stretch: 1; height: 28px;
+                                        text: sc; text-size: 11px;
+                                        enabled: root.shortcuts-enabled && (sc != "Ctrl+Alt+Del" || root.secure-attention-available);
+                                        clicked => {
+                                            root.video-menu-open = false;
+                                            input-focus.focus();
+                                            root.send-shortcut(sc);
+                                        }
+                                    }
+                                }
+                            }
+                            if root.local-ime-visible: StreamToggleRow {
+                                label: StreamStrings.local-ime;
+                                enabled: root.local-ime-available;
+                                checked <=> root.local-ime-enabled;
+                                toggled(enabled) => { root.save-local-ime(enabled); }
+                            }
+                            if root.local-ime-visible && root.local-ime-feedback != "": Text {
+                                text: root.local-ime-feedback; wrap: word-wrap;
+                                color: UiTheme.disabled-text; font-size: 11px;
+                            }
+                            StreamToggleRow {
+                                label: StreamStrings.invert-wheel;
+                                checked <=> root.invert-wheel;
+                                toggled(enabled) => { root.save-invert-wheel(enabled); }
+                            }
+                            if root.global-keyboard-hook-visible: StreamToggleRow {
+                                label: StreamStrings.global-keyboard-hook;
+                                checked <=> root.global-keyboard-hook;
+                                toggled(enabled) => { root.save-global-keyboard-hook(enabled); }
+                            }
+                            StreamSettingRow {
+                                label: StreamStrings.keyboard;
+                                SettingsButton {
+                                    width: parent.width; height: StreamSettingsStyle.control-height;
+                                    text: MappingStrings.title;
+                                    normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
+                                    text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
+                                    enabled: root.mapping-platform != "";
+                                    clicked => { root.mapping-command("open", 0); }
+                                    Text {
+                                        x: parent.width - 30px; width: 20px; height: parent.height;
+                                        text: FontAwesomeIcons.angle-right; font-family: "Font Awesome 6 Free";
+                                        font-weight: 900; font-size: 11px;
+                                        color: parent.enabled ? UiTheme.secondary-text(#5c626c) : UiTheme.disabled-text;
+                                        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                                    }
+                                }
+                            }
+                            // Context-aware Gaming & Peripherals section
+                            CollapsibleSectionHeader {
+                                title: StreamStrings.gaming-peripherals-section;
+                                expanded <=> root.gaming-section-expanded;
+                            }
+                            if root.gaming-section-expanded || root.game-mode-enabled || root.gamepad-connected-text != "": VerticalLayout {
+                                spacing: 8px;
+                                if root.game-mouse-available: StreamToggleRow {
+                                    label: StreamStrings.game-mode;
+                                    checked: root.game-mode-enabled;
+                                    toggled(enabled) => {
+                                        root.video-menu-open = false;
+                                        input-focus.focus();
+                                        root.toggle-game-mode();
+                                    }
+                                }
+                                StreamToggleRow {
+                                    label: StreamStrings.game-mouse-always-lock;
+                                    checked <=> root.game-mouse-always-lock;
+                                    toggled(enabled) => { root.save-game-mouse-always-lock(enabled); }
+                                }
+                                Text {
+                                    text: StreamStrings.game-mouse-always-lock-hint; wrap: word-wrap;
+                                    color: UiTheme.disabled-text; font-size: 10.5px;
+                                }
+                                StreamToggleRow {
+                                    label: StreamStrings.gamepad-passthrough;
+                                    enabled: root.gamepad-passthrough-available;
+                                    checked <=> root.gamepad-passthrough-enabled;
+                                    toggled(enabled) => { root.save-gamepad-passthrough(enabled); }
+                                }
+                                StreamToggleRow {
+                                    label: StreamStrings.gamepad-rumble;
+                                    enabled: root.gamepad-passthrough-available && root.gamepad-passthrough-enabled && root.gamepad-rumble-available;
+                                    checked <=> root.gamepad-rumble-enabled;
+                                    toggled(enabled) => { root.save-gamepad-rumble(enabled); }
+                                }
+                                if root.gamepad-connected-text != "": Text {
+                                    text: root.gamepad-connected-text; wrap: word-wrap;
+                                    color: UiTheme.secondary-text(#5c626c); font-size: 11px;
+                                }
+                                if root.gamepad-status-hint != "": Text {
+                                    text: root.gamepad-status-hint; wrap: word-wrap;
+                                    color: root.gamepad-status-warning ? UiTheme.danger-text : UiTheme.disabled-text;
+                                    font-size: 11px;
+                                }
+                                VideoSettingRow {
+                                    label: StreamStrings.game-hud-label;
+                                    options: [StreamStrings.game-hud-off, StreamStrings.game-hud-translucent, StreamStrings.game-hud-transparent];
+                                    selected: root.game-hud-style; enabled: true;
+                                    choose(index) => {
+                                        root.game-hud-style = index;
+                                        root.game-hud-style-changed(index);
+                                    }
+                                }
+                            }
+                            // Default-collapsed Sensitivity fine-tuning section
+                            CollapsibleSectionHeader {
+                                title: StreamStrings.sensitivity-section;
+                                expanded <=> root.sensitivity-section-expanded;
+                            }
+                            if root.sensitivity-section-expanded: VerticalLayout {
+                                spacing: 8px;
+                                SensitivityRow {
+                                    label: StreamStrings.mouse-sensitivity;
+                                    percent <=> root.mouse-sensitivity-percent;
+                                    commit => { root.commit-input-sensitivity(); }
+                                }
+                                SensitivityRow {
+                                    label: StreamStrings.game-mouse-sensitivity;
+                                    percent <=> root.game-mouse-sensitivity-percent;
+                                    commit => { root.commit-input-sensitivity(); }
+                                }
+                                SensitivityRow {
+                                    label: StreamStrings.wheel-sensitivity;
+                                    percent <=> root.wheel-sensitivity-percent;
+                                    commit => { root.commit-input-sensitivity(); }
+                                }
+                                if root.sensitivity-error != "": Text {
+                                    text: root.sensitivity-error; color: UiTheme.secondary-text(#59636d); font-size: 11px; wrap: word-wrap;
+                                }
+                            }
                         }
-                        if root.local-ime-visible: StreamToggleRow {
-                            label: StreamStrings.local-ime;
-                            enabled: root.local-ime-available;
-                            checked <=> root.local-ime-enabled;
-                            toggled(enabled) => { root.save-local-ime(enabled); }
+
+                        // ===== Session Tab 2: Connection & Diagnostics =====
+                        if root.settings-active-tab == 2: VerticalLayout {
+                            spacing: 8px;
+                            // Compact 4-metric summary grid (2x2)
+                            HorizontalLayout {
+                                spacing: 6px;
+                                FlatSurface {
+                                    horizontal-stretch: 1; height: 48px;
+                                    background: UiTheme.pick(#f7f9fc, #262930); border-radius: UiRadius.control; outline-color: UiSurface.edge;
+                                    VerticalLayout {
+                                        x: 8px; y: 6px; width: parent.width - 16px; spacing: 2px;
+                                        Text { text: StreamStrings.stats-connection-mode; font-size: 10px; color: UiTheme.secondary-text(#667085); overflow: elide; }
+                                        Text { text: root.stats-connection-mode == "" ? "—" : root.stats-connection-mode; font-size: 12px; font-weight: 600; color: UiTheme.text; overflow: elide; }
+                                    }
+                                }
+                                FlatSurface {
+                                    horizontal-stretch: 1; height: 48px;
+                                    background: UiTheme.pick(#f7f9fc, #262930); border-radius: UiRadius.control; outline-color: UiSurface.edge;
+                                    VerticalLayout {
+                                        x: 8px; y: 6px; width: parent.width - 16px; spacing: 2px;
+                                        Text { text: StreamStrings.display-fps-label + " / " + StreamStrings.stats-resolution; font-size: 10px; color: UiTheme.secondary-text(#667085); overflow: elide; }
+                                        Text { text: root.stats-fps + " · " + (root.stats-resolution == "" ? "—" : root.stats-resolution); font-size: 12px; font-weight: 600; color: UiTheme.text; overflow: elide; }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                FlatSurface {
+                                    horizontal-stretch: 1; height: 48px;
+                                    background: UiTheme.pick(#f7f9fc, #262930); border-radius: UiRadius.control; outline-color: UiSurface.edge;
+                                    VerticalLayout {
+                                        x: 8px; y: 6px; width: parent.width - 16px; spacing: 2px;
+                                        Text { text: StreamStrings.stats-connection-latency; font-size: 10px; color: UiTheme.secondary-text(#667085); overflow: elide; }
+                                        Text { text: root.stats-connection-latency; font-size: 12px; font-weight: 600; color: UiTheme.text; overflow: elide; }
+                                    }
+                                }
+                                FlatSurface {
+                                    horizontal-stretch: 1; height: 48px;
+                                    background: UiTheme.pick(#f7f9fc, #262930); border-radius: UiRadius.control; outline-color: UiSurface.edge;
+                                    VerticalLayout {
+                                        x: 8px; y: 6px; width: parent.width - 16px; spacing: 2px;
+                                        Text { text: StreamStrings.stats-video-latency; font-size: 10px; color: UiTheme.secondary-text(#667085); overflow: elide; }
+                                        Text { text: root.stats-video-latency; font-size: 12px; font-weight: 600; color: UiTheme.text; overflow: elide; }
+                                    }
+                                }
+                            }
+                            StreamToggleRow {
+                                label: StreamStrings.floating-stats-card;
+                                checked: root.stats-visible;
+                                toggled(enabled) => { root.toggle-stats(); }
+                            }
+                            // Default-collapsed Professional Diagnostics & Route Switching
+                            CollapsibleSectionHeader {
+                                title: StreamStrings.network-diag-section;
+                                expanded <=> root.diag-section-expanded;
+                            }
+                            if root.diag-section-expanded: VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-encoder; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text { text: root.stats-encoder; font-size: 10.5px; font-weight: 500; color: UiTheme.text; overflow: elide; }
+                                }
+                                HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-decoder; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text { text: root.stats-decoder; font-size: 10.5px; font-weight: 500; color: UiTheme.text; overflow: elide; }
+                                }
+                                HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-capture; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text { text: root.stats-capture; font-size: 10.5px; font-weight: 500; color: UiTheme.text; overflow: elide; }
+                                }
+                                HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-encryption; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text {
+                                        text: root.stats-encryption-enabled ? StreamStrings.stats-encryption-enabled : StreamStrings.stats-encryption-disabled;
+                                        font-size: 10.5px; font-weight: 600;
+                                        color: root.stats-encryption-enabled ? UiTheme.accent-text(#1b7a46) : UiTheme.secondary-text(#667085);
+                                    }
+                                }
+                                if root.stats-has-nat: HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-nat; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text { text: root.stats-nat-summary; font-size: 10.5px; color: UiTheme.text; overflow: elide; }
+                                }
+                                if root.stats-has-punch: HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-punch; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text {
+                                        text: root.stats-punch-firewall-blocked ? StreamStrings.stats-firewall-blocked : root.stats-punch-summary;
+                                        font-size: 10.5px;
+                                        color: root.stats-punch-firewall-blocked ? UiTheme.danger-text : UiTheme.text;
+                                        overflow: elide;
+                                    }
+                                }
+                                if root.stats-show-route-bar: HorizontalLayout {
+                                    spacing: 4px;
+                                    StatsRouteButton {
+                                        label: StreamStrings.stats-route-auto;
+                                        selected: root.stats-route-preference == 0;
+                                        clicked => { root.switch-network-route(0); }
+                                    }
+                                    StatsRouteButton {
+                                        label: StreamStrings.stats-route-relay-udp;
+                                        selected: root.stats-route-preference == 1;
+                                        clicked => { root.switch-network-route(1); }
+                                    }
+                                    StatsRouteButton {
+                                        label: StreamStrings.stats-route-relay-tcp;
+                                        selected: root.stats-route-preference == 2;
+                                        clicked => { root.switch-network-route(2); }
+                                    }
+                                    StatsRouteButton {
+                                        label: StreamStrings.stats-route-repunch;
+                                        selected: false;
+                                        clicked => { root.restart-p2p-punch(); }
+                                    }
+                                }
+                            }
                         }
-                        if root.local-ime-visible && root.local-ime-feedback != "": Text {
-                            text: root.local-ime-feedback; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px;
+                    }
+                }
+            }
+
+            // Lightweight 1.8s centered confirmation toast (100% click-through)
+            if root.action-toast-text != "" && !root.modal-visible: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 16px;
+                width: min(parent.width - 32px, toast-label.preferred-width + 28px);
+                height: 30px;
+                border-radius: 15px;
+                background: #141923d9;
+                border-width: 1px;
+                border-color: #ffffff26;
+                z: 18;
+                accessible-role: none;
+                toast-label := Text {
+                    x: 14px; width: parent.width - 28px; height: parent.height;
+                    text: root.action-toast-text;
+                    color: white; font-size: 12px; font-weight: 500;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            // Proactive stutter attribution banner (human-readable diagnosis + 1-click actions)
+            stutter-banner := FlatSurface {
+                visible: root.stutter-banner-visible && !root.modal-visible && root.recovery-text == "";
+                x: (parent.width - self.width) / 2;
+                y: 14px;
+                width: min(540px, parent.width - 28px);
+                height: stutter-layout.preferred-height + 16px;
+                background: UiTheme.pick(#fffbebf5, #2b2416f5);
+                outline-color: UiTheme.pick(#f59e0b, #b45309);
+                border-radius: UiRadius.surface;
+                z: 16;
+                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                stutter-layout := VerticalLayout {
+                    x: 12px; y: 8px; width: parent.width - 24px; spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            width: 16px;
+                            text: FontAwesomeIcons.triangle-exclamation;
+                            font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 13px;
+                            color: UiTheme.pick(#d97706, #fbbf24);
+                            vertical-alignment: center;
                         }
-                        SensitivityRow {
-                            label: StreamStrings.mouse-sensitivity;
-                            percent <=> root.mouse-sensitivity-percent;
-                            commit => { root.commit-input-sensitivity(); }
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 2px;
+                            Text {
+                                text: root.stutter-banner-title;
+                                font-size: 12px; font-weight: 600;
+                                color: UiTheme.pick(#78350f, #fef3c7);
+                                wrap: word-wrap;
+                            }
+                            if root.stutter-banner-detail != "": Text {
+                                text: root.stutter-banner-detail;
+                                font-size: 11px;
+                                color: UiTheme.pick(#92400e, #fde68a);
+                                wrap: word-wrap;
+                            }
                         }
-                        SensitivityRow {
-                            label: StreamStrings.game-mouse-sensitivity;
-                            percent <=> root.game-mouse-sensitivity-percent;
-                            commit => { root.commit-input-sensitivity(); }
+                        IconButton {
+                            width: 24px; height: 24px;
+                            icon: FontAwesomeIcons.xmark; icon-size: 11px;
+                            tooltip: StreamStrings.stutter-dismiss;
+                            clicked => { root.stutter-action("dismiss"); }
                         }
-                        StreamToggleRow {
-                            label: StreamStrings.game-mouse-always-lock;
-                            checked <=> root.game-mouse-always-lock;
-                            toggled(enabled) => { root.save-game-mouse-always-lock(enabled); }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px; alignment: end;
+                        SettingsButton {
+                            height: 26px; quiet: true;
+                            width: max(64px, self.label-width);
+                            text: StreamStrings.stutter-dont-show; text-size: 11px;
+                            clicked => { root.stutter-action("suppress"); }
+                        }
+                        if root.stutter-secondary-label != "": SettingsButton {
+                            height: 26px;
+                            width: max(72px, self.label-width);
+                            text: root.stutter-secondary-label; text-size: 11px;
+                            clicked => { root.stutter-action(root.stutter-secondary-action); }
+                        }
+                        if root.stutter-primary-label != "": SettingsButton {
+                            height: 26px; primary: true;
+                            width: max(78px, self.label-width);
+                            text: root.stutter-primary-label; text-size: 11px;
+                            clicked => { root.stutter-action(root.stutter-primary-action); }
+                        }
+                    }
+                }
+            }
+
+            // Soft blue border & bottom pill during file drag-and-drop (100% click-through)
+            if root.file-drag-hover && !root.modal-visible: Rectangle {
+                width: parent.width; height: parent.height;
+                border-width: 3px; border-color: #3b82f6cc;
+                background: #3b82f614;
+                z: 19;
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 20px;
+                    width: min(parent.width - 32px, drop-pill-label.preferred-width + 28px);
+                    height: 32px;
+                    border-radius: 16px;
+                    background: #1d4ed8e8;
+                    drop-pill-label := Text {
+                        x: 14px; width: parent.width - 28px; height: parent.height;
+                        text: StreamStrings.file-drop-hint;
+                        color: white; font-size: 12px; font-weight: 500;
+                        horizontal-alignment: center; vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // One-click mutual exclusion confirmation modal for HDR 10-bit <-> True Color 4:4:4
+            if root.color-conflict-target != 0: Rectangle {
+                width: parent.width; height: parent.height;
+                background: UiTheme.scrim(#0f172a55);
+                z: 35;
+                TouchArea { scroll-event(event) => { accept } }
+                DialogSurface {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: min(380px, parent.width - 32px);
+                    height: conflict-layout.preferred-height + 36px;
+                    background: UiTheme.panel;
+                    conflict-layout := VerticalLayout {
+                        x: 20px; y: 18px; width: parent.width - 40px; spacing: 12px;
+                        Text {
+                            text: StreamStrings.color-conflict-title;
+                            font-size: 15px; font-weight: 600; color: UiTheme.text;
                         }
                         Text {
-                            text: StreamStrings.game-mouse-always-lock-hint; wrap: word-wrap;
-                            color: UiTheme.disabled-text; font-size: 11px;
+                            text: root.color-conflict-target == 1
+                                ? StreamStrings.color-conflict-to-hdr
+                                : StreamStrings.color-conflict-to-444;
+                            font-size: 12px; color: UiTheme.secondary-text(#475467);
+                            wrap: word-wrap;
                         }
-                        SensitivityRow {
-                            label: StreamStrings.wheel-sensitivity;
-                            percent <=> root.wheel-sensitivity-percent;
-                            commit => { root.commit-input-sensitivity(); }
-                        }
-                        StreamToggleRow {
-                            label: StreamStrings.invert-wheel;
-                            checked <=> root.invert-wheel;
-                            toggled(enabled) => { root.save-invert-wheel(enabled); }
-                        }
-                        StreamToggleRow {
-                            label: StreamStrings.gamepad-passthrough;
-                            enabled: root.gamepad-passthrough-available;
-                            checked <=> root.gamepad-passthrough-enabled;
-                            toggled(enabled) => { root.save-gamepad-passthrough(enabled); }
-                        }
-                        StreamToggleRow {
-                            label: StreamStrings.gamepad-rumble;
-                            enabled: root.gamepad-passthrough-available && root.gamepad-passthrough-enabled && root.gamepad-rumble-available;
-                            checked <=> root.gamepad-rumble-enabled;
-                            toggled(enabled) => { root.save-gamepad-rumble(enabled); }
-                        }
-                        if root.gamepad-connected-text != "": Text {
-                            text: root.gamepad-connected-text; wrap: word-wrap;
-                            color: UiTheme.secondary-text(#5c626c); font-size: 11px;
-                        }
-                        if root.gamepad-status-hint != "": Text {
-                            text: root.gamepad-status-hint; wrap: word-wrap;
-                            color: root.gamepad-status-warning ? UiTheme.danger-text : UiTheme.disabled-text; font-size: 11px;
-                        }
-                        VideoSettingRow {
-                            label: StreamStrings.game-hud-label;
-                            options: [StreamStrings.game-hud-off, StreamStrings.game-hud-translucent, StreamStrings.game-hud-transparent];
-                            selected: root.game-hud-style;
-                            enabled: true;
-                            choose(index) => {
-                                root.game-hud-style = index;
-                                root.game-hud-style-changed(index);
-                            }
-                        }
-                        if root.sensitivity-error != "": Text {
-                            text: root.sensitivity-error; color: UiTheme.secondary-text(#59636d); font-size: 11px; wrap: word-wrap;
-                        }
-                        if root.remote-update-action-visible: StreamSettingRow {
-                            label: StreamStrings.remote-update-action;
+                        HorizontalLayout {
+                            spacing: 8px; alignment: end;
                             SettingsButton {
-                                width: parent.width; height: StreamSettingsStyle.control-height;
-                                text: root.remote-update-button-text != "" ? root.remote-update-button-text : StreamStrings.remote-update-check-button;
-                                normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
-                                text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
-                                enabled: root.remote-update-action-enabled;
+                                width: max(76px, self.label-width); height: 30px;
+                                text: StreamStrings.cancel;
+                                clicked => { root.color-conflict-target = 0; }
+                            }
+                            SettingsButton {
+                                width: max(88px, self.label-width); height: 30px;
+                                primary: true;
+                                text: StreamStrings.color-conflict-switch;
                                 clicked => {
-                                    root.video-menu-open = false;
-                                    root.trigger-remote-update-button();
+                                    let target = root.color-conflict-target;
+                                    root.color-conflict-target = 0;
+                                    if target == 1 {
+                                        root.toggle-true-color-444(false);
+                                        root.toggle-hdr-10bit(true);
+                                    } else if target == 2 {
+                                        root.toggle-hdr-10bit(false);
+                                        root.toggle-true-color-444(true);
+                                    }
                                 }
                             }
-                        }
-                        if root.remote-update-action-visible && root.remote-update-progress >= 0: Rectangle {
-                            height: 6px;
-                            border-radius: 3px;
-                            background: UiTheme.neutral-fill(#e4e7ec);
-                            clip: true;
-                            Rectangle {
-                                x: 0px; y: 0px;
-                                width: parent.width * clamp(root.remote-update-progress, 0, 100) / 100;
-                                height: parent.height;
-                                border-radius: 3px;
-                                background: UiTheme.accent-text(#2563eb);
-                            }
-                        }
-                        if root.remote-update-action-visible && root.remote-update-status-text != "": Text {
-                            text: root.remote-update-status-text;
-                            wrap: word-wrap;
-                            color: root.remote-update-failed ? UiTheme.danger-text
-                                : root.remote-update-succeeded ? UiTheme.accent-text(#1b7a46)
-                                : UiTheme.secondary-text(#5c626c);
-                            font-size: 11px;
                         }
                     }
                 }
@@ -6117,32 +6868,73 @@ export component StreamWindow inherits Window {
             }
         }
 
+        // Dimmed last-frame overlay with centered lightweight in-session reconnect card
         if root.recovery-text != "": Rectangle {
             z: 202;
             y: root.titlebar-height;
             width: parent.width;
             height: parent.height - self.y;
-            background: #13171e;
-            TouchArea { }
-            Text {
-                x: 24px; width: parent.width - 48px;
-                y: parent.height / 2 - self.height - 12px;
-                height: self.preferred-height;
-                text: root.recovery-text;
-                wrap: word-wrap;
-                color: white;
-                font-size: ImGuiFontStyle.prominent;
-                horizontal-alignment: center;
-            }
-            HorizontalLayout {
-                y: parent.height / 2 + 12px;
-                height: 36px;
-                spacing: 12px;
-                alignment: center;
-                SecondaryButton {
-                    width: 136px;
-                    text: StreamStrings.cancel;
-                    clicked => { root.disconnect(); }
+            background: #0f141eb8;
+            TouchArea { scroll-event(event) => { accept } }
+            DialogSurface {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(440px, parent.width - 32px);
+                height: reconnect-card-layout.preferred-height + 40px;
+                background: UiTheme.pick(#fffffff2, #1f242ef2);
+                outline-color: UiTheme.pick(#cbd5e1, #384152);
+                border-radius: UiRadius.surface;
+                reconnect-card-layout := VerticalLayout {
+                    x: 22px; y: 20px; width: parent.width - 44px; spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px; alignment: center;
+                        Text {
+                            text: FontAwesomeIcons.rotate;
+                            font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 16px;
+                            color: ButtonStyle.selected;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.recovery-text;
+                            color: UiTheme.text;
+                            font-size: 15px; font-weight: 600;
+                            wrap: word-wrap; vertical-alignment: center;
+                        }
+                    }
+                    if root.recovery-detail != "": Text {
+                        text: root.recovery-detail;
+                        color: UiTheme.secondary-text(#667085);
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px; alignment: center;
+                        if root.recovery-can-route: SettingsButton {
+                            height: 30px;
+                            width: max(76px, self.label-width);
+                            text: StreamStrings.reconnect-repunch;
+                            clicked => { root.restart-p2p-punch(); }
+                        }
+                        if root.recovery-can-route: SettingsButton {
+                            height: 30px;
+                            width: max(76px, self.label-width);
+                            text: StreamStrings.reconnect-relay;
+                            clicked => { root.switch-network-route(1); }
+                        }
+                        if root.recovery-can-retry: SettingsButton {
+                            height: 30px; primary: true;
+                            width: max(80px, self.label-width);
+                            text: StreamStrings.reconnect-retry-now;
+                            clicked => { root.reconnect-now(); }
+                        }
+                        SettingsButton {
+                            height: 30px; destructive: true;
+                            width: max(68px, self.label-width);
+                            text: StreamStrings.disconnect;
+                            clicked => { root.disconnect(); }
+                        }
+                    }
                 }
             }
         }

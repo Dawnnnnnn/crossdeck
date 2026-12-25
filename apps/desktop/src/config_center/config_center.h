@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "function_shortcuts.h"
 #include "keep_awake_mode.h"
 #include "proxy_settings.h"
 #include "network/https_proxy.h"
@@ -61,11 +62,15 @@ class ConfigCenter {
   static LANGUAGE LanguageFromSetting(long value);
   static int LanguageSettingValue(LANGUAGE language);
   enum class CONNECTION_MODE { DEVICE_ID = 0, DIRECT_IP = 1 };
-  // Persisted values. Zero was the combined H.264/H.265 option.
-  enum class VIDEO_ENCODE_FORMAT { H264 = 3, H265 = 2, AV1 = 1 };
-  // Display order shared by the desktop and console settings.
+  // Persisted values. Zero selects automatic optimal codec negotiation.
+  enum class VIDEO_ENCODE_FORMAT { AUTO = 0, AV1 = 1, H265 = 2, H264 = 3 };
+  // Manual codec order shared with headless console settings (size must remain 3).
   static constexpr std::array kVideoEncodeFormats{
       VIDEO_ENCODE_FORMAT::H264, VIDEO_ENCODE_FORMAT::H265, VIDEO_ENCODE_FORMAT::AV1};
+  // Desktop UI codec dropdown order (Auto default + manual choices).
+  static constexpr std::array kUiVideoEncodeFormats{
+      VIDEO_ENCODE_FORMAT::AUTO, VIDEO_ENCODE_FORMAT::H265,
+      VIDEO_ENCODE_FORMAT::H264, VIDEO_ENCODE_FORMAT::AV1};
   enum class TURN_MODE {
     DISABLED = MiniRtcTurnDisabled,
     AUTO_UDP_TCP = MiniRtcTurnAutoUdpTcp,
@@ -171,6 +176,14 @@ class ConfigCenter {
   int SetWheelInverted(const std::string& device, bool inverted);
   std::optional<std::string> KeyboardMapping(const std::string& scope) const;
   int SetKeyboardMapping(const std::string& scope, std::optional<std::string> profile);
+  std::map<std::string, std::string> GetFunctionShortcuts() const;
+  std::string GetFunctionShortcut(const std::string& action_id) const;
+  int SetFunctionShortcut(const std::string& action_id, const std::string& chord);
+  int SetFunctionShortcuts(const std::map<std::string, std::string>& bindings);
+  int ResetFunctionShortcuts();
+  int SetHideFloatingBallInFullscreen(bool hidden);
+  int SetStutterHintSuppressed(bool suppressed);
+  int ResetAllDeviceMemories();
   int SetSwapMacosCtrlCmd(bool enabled);
 #ifdef _WIN32
   int SetGlobalKeyboardHook(bool enabled);
@@ -238,7 +251,10 @@ class ConfigCenter {
   bool IsIpDirectOnly() const { return ip_direct_only_.load(); }
   VIDEO_ENCODE_FORMAT GetVideoEncodeFormat() const;
   int GetVideoEncodeFormatIndex() const;
+  int GetUiVideoEncodeFormatIndex() const;
   MiniRtcVideoCodec GetPreferredVideoCodec() const;
+  MiniRtcVideoCodec ResolvePreferredVideoCodec(
+      const MiniRtcVideoCapabilities& caps) const;
   bool IsDesktopRealtimeRateControlEnabled() const { return desktop_realtime_rate_control_.load(); }
   MiniRtcDesktopEncodingMode GetDesktopEncodingMode() const {
     return IsDesktopRealtimeRateControlEnabled() ? MiniRtcDesktopEncodingModeLowLoad
@@ -319,6 +335,12 @@ class ConfigCenter {
   bool IsGamepadRumbleEnabled() const {
     return gamepad_rumble_enabled_.load();
   }
+  bool IsHideFloatingBallInFullscreen() const {
+    return hide_floating_ball_in_fullscreen_.load();
+  }
+  bool IsStutterHintSuppressed() const {
+    return stutter_hint_suppressed_.load();
+  }
   std::string GetFileTransferSavePath() const;
 
   int Load(LoadMode mode = LoadMode::RepairFile);
@@ -352,7 +374,7 @@ class ConfigCenter {
   bool enable_ip_direct_ = true;
   std::atomic<bool> ip_direct_only_{false};
   std::atomic<bool> desktop_realtime_rate_control_{true};
-  VIDEO_ENCODE_FORMAT video_encode_format_ = VIDEO_ENCODE_FORMAT::H265;
+  VIDEO_ENCODE_FORMAT video_encode_format_ = VIDEO_ENCODE_FORMAT::AUTO;
   TURN_MODE turn_mode_ = TURN_MODE::AUTO_UDP_TCP;
   static constexpr int kDefaultDirectStartBitrateBps = 2'500'000;
   static constexpr int kDefaultRelayStartBitrateBps = 1'500'000;
@@ -420,6 +442,8 @@ class ConfigCenter {
   std::atomic<bool> allow_remote_update_{true};
   std::atomic<bool> gamepad_passthrough_enabled_{true};
   std::atomic<bool> gamepad_rumble_enabled_{true};
+  std::atomic<bool> hide_floating_ball_in_fullscreen_{false};
+  std::atomic<bool> stutter_hint_suppressed_{false};
   std::string file_transfer_save_path_ = "";
 };
 }  // namespace crossdesk

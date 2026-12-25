@@ -49,6 +49,7 @@ struct ConfigCenter::IniStorage : CSimpleIniA {
   std::set<std::string> inverted_wheel_devices;
   std::mutex mapping_mutex;
   std::map<std::string, std::string> keyboard_mappings;
+  std::map<std::string, std::string> function_shortcuts = DefaultFunctionShortcuts();
   nlohmann::json stream_window_sizes = nlohmann::json::object();
 };
 
@@ -80,7 +81,8 @@ void WriteProxy(CSimpleIniA& ini, const char* section, const ProxySettings& p) {
 std::optional<ConfigCenter::VIDEO_ENCODE_FORMAT> VideoFormatFromSetting(long value) {
   using Format = ConfigCenter::VIDEO_ENCODE_FORMAT;
   switch (value) {
-    case 0:  // Combined H.264/H.265 in the previous release.
+    case static_cast<long>(Format::AUTO):
+      return Format::AUTO;
     case static_cast<long>(Format::H265):
       return Format::H265;
     case static_cast<long>(Format::H264):
@@ -256,11 +258,18 @@ int ConfigCenter::Load(LoadMode mode) {
     ini_->SetBoolValue(section_, "desktop_realtime_rate_control", desktop_realtime_rate_control_.load());
     persist_config_migration = true;
   }
-  const long codec = ini_->GetLongValue(section_, "video_encode_format", 0);
-  video_encode_format_ = VideoFormatFromSetting(codec).value_or(VIDEO_ENCODE_FORMAT::H265);
-  if (codec != static_cast<long>(video_encode_format_)) {
-    ini_->SetLongValue(section_, "video_encode_format", static_cast<long>(video_encode_format_));
-    persist_config_migration = true;
+  const char* raw_codec = ini_->GetValue(section_, "video_encode_format", nullptr);
+  if (raw_codec != nullptr) {
+    const long codec = ini_->GetLongValue(section_, "video_encode_format", 0);
+    video_encode_format_ =
+        VideoFormatFromSetting(codec).value_or(VIDEO_ENCODE_FORMAT::AUTO);
+    if (codec != static_cast<long>(video_encode_format_)) {
+      ini_->SetLongValue(section_, "video_encode_format",
+                         static_cast<long>(video_encode_format_));
+      persist_config_migration = true;
+    }
+  } else {
+    video_encode_format_ = VIDEO_ENCODE_FORMAT::AUTO;
   }
 
   const char* turn_mode_value = ini_->GetValue(section_, "turn_mode", nullptr);
@@ -288,6 +297,8 @@ int ConfigCenter::Load(LoadMode mode) {
     ini_->SetBoolValue(section_, "enable_srtp", true);
     persist_config_migration = true;
   }
+  // Read optional starting-bitrate and probing overrides silently when present
+  // in config.ini without exporting internal tuning keys to ordinary profiles.
   direct_start_bitrate_bps_ = ReadStartingBitrate(
       *ini_, section_, "direct_start_bitrate_bps", kDefaultDirectStartBitrateBps,
       &ini_->invalid_start_bitrates);
@@ -297,21 +308,6 @@ int ConfigCenter::Load(LoadMode mode) {
   disable_receiver_padding_probing_ = ini_->GetBoolValue(
       section_, "disable_receiver_padding_probing",
       kDefaultDisableReceiverPaddingProbing);
-  if (!ini_->GetValue(section_, "disable_receiver_padding_probing", nullptr)) {
-    ini_->SetBoolValue(section_, "disable_receiver_padding_probing",
-                      disable_receiver_padding_probing_);
-    persist_config_migration = true;
-  }
-  // Populate old configurations and repair invalid values so the file shows
-  // the estimates that will actually be used for subsequent connections.
-  for (const auto& entry :
-       {std::make_pair("direct_start_bitrate_bps", direct_start_bitrate_bps_),
-        std::make_pair("relay_start_bitrate_bps", relay_start_bitrate_bps_)}) {
-    if (std::to_string(entry.second) != ini_->GetValue(section_, entry.first, "")) {
-      ini_->SetLongValue(section_, entry.first, entry.second);
-      persist_config_migration = true;
-    }
-  }
   enable_self_hosted_ =
       ini_->GetBoolValue(section_, "enable_self_hosted", enable_self_hosted_);
 
@@ -451,6 +447,24 @@ int ConfigCenter::Load(LoadMode mode) {
   if (profiles.is_object()) {
     for (const auto& [scope, profile] : profiles.items())
       if (profile.is_string()) ini_->keyboard_mappings.emplace(scope, profile.get<std::string>());
+  }
+  {
+    std::lock_guard lock(ini_->mapping_mutex);
+    ini_->function_shortcuts = DefaultFunctionShortcuts();
+    const auto shortcuts = nlohmann::json::parse(
+        ini_->GetValue(section_, "function_shortcuts", "{}"), nullptr, false);
+    if (shortcuts.is_object()) {
+      for (const auto& [action_id, value] : shortcuts.items()) {
+        if (!IsKnownFunctionShortcutAction(action_id) || !value.is_string()) {
+          continue;
+        }
+        const auto normalized =
+            NormalizeFunctionShortcutChord(value.get<std::string>());
+        if (normalized) {
+          ini_->function_shortcuts[action_id] = *normalized;
+        }
+      }
+    }
   }
   swap_macos_ctrl_cmd_.store(
       ini_->GetBoolValue(section_, "swap_macos_ctrl_cmd", true));
@@ -609,6 +623,10 @@ int ConfigCenter::Load(LoadMode mode) {
       ini_->GetBoolValue(section_, "gamepad_passthrough_enabled", true));
   gamepad_rumble_enabled_.store(
       ini_->GetBoolValue(section_, "gamepad_rumble_enabled", true));
+  hide_floating_ball_in_fullscreen_.store(
+      ini_->GetBoolValue(section_, "hide_floating_ball_in_fullscreen", false));
+  stutter_hint_suppressed_.store(
+      ini_->GetBoolValue(section_, "stutter_hint_suppressed", false));
 
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
@@ -732,10 +750,6 @@ int ConfigCenter::Save() {
   ini_->SetLongValue(section_, "video_encode_format",
                     static_cast<long>(video_encode_format_));
   ini_->SetLongValue(section_, "turn_mode", static_cast<long>(turn_mode_));
-  ini_->SetLongValue(section_, "direct_start_bitrate_bps", direct_start_bitrate_bps_);
-  ini_->SetLongValue(section_, "relay_start_bitrate_bps", relay_start_bitrate_bps_);
-  ini_->SetBoolValue(section_, "disable_receiver_padding_probing",
-                    disable_receiver_padding_probing_);
   ini_->SetBoolValue(section_, "enable_turn",
                     turn_mode_ != TURN_MODE::DISABLED);
   ini_->SetBoolValue(section_, "enable_srtp", true);
@@ -819,6 +833,15 @@ int ConfigCenter::Save() {
                      gamepad_passthrough_enabled_.load());
   ini_->SetBoolValue(section_, "gamepad_rumble_enabled",
                      gamepad_rumble_enabled_.load());
+  ini_->SetBoolValue(section_, "hide_floating_ball_in_fullscreen",
+                     hide_floating_ball_in_fullscreen_.load());
+  ini_->SetBoolValue(section_, "stutter_hint_suppressed",
+                     stutter_hint_suppressed_.load());
+  {
+    std::lock_guard lock(ini_->mapping_mutex);
+    ini_->SetValue(section_, "function_shortcuts",
+                   nlohmann::json(ini_->function_shortcuts).dump().c_str());
+  }
 
   ini_->SetValue(section_, "file_transfer_save_path",
                 file_transfer_save_path_.c_str());
@@ -1049,8 +1072,8 @@ int ConfigCenter::SetDesktopRealtimeRateControl(bool enabled) {
 }
 
 int ConfigCenter::SetVideoEncodeFormat(VIDEO_ENCODE_FORMAT format) {
-  if (std::find(kVideoEncodeFormats.begin(), kVideoEncodeFormats.end(), format) ==
-      kVideoEncodeFormats.end()) return -1;
+  if (std::find(kUiVideoEncodeFormats.begin(), kUiVideoEncodeFormats.end(), format) ==
+      kUiVideoEncodeFormats.end()) return -1;
   if (StoreValues({{"video_encode_format", std::to_string(static_cast<int>(format))}}) != 0) return -1;
   video_encode_format_ = format;
   return 0;
@@ -1586,6 +1609,131 @@ int ConfigCenter::SetKeyboardMapping(const std::string& scope, std::optional<std
   return 0;
 }
 
+std::map<std::string, std::string> ConfigCenter::GetFunctionShortcuts() const {
+  std::lock_guard lock(ini_->mapping_mutex);
+  return ini_->function_shortcuts;
+}
+
+std::string ConfigCenter::GetFunctionShortcut(const std::string& action_id) const {
+  std::lock_guard lock(ini_->mapping_mutex);
+  const auto it = ini_->function_shortcuts.find(action_id);
+  return it == ini_->function_shortcuts.end() ? std::string{} : it->second;
+}
+
+int ConfigCenter::SetFunctionShortcut(const std::string& action_id,
+                                      const std::string& chord) {
+  if (!IsKnownFunctionShortcutAction(action_id)) return -1;
+  const auto normalized = NormalizeFunctionShortcutChord(chord);
+  if (!normalized) return -1;
+  std::lock_guard lock(ini_->mapping_mutex);
+  auto next = ini_->function_shortcuts;
+  if (!normalized->empty() &&
+      FindFunctionShortcutConflict(next, action_id, *normalized).has_value()) {
+    return -2;
+  }
+  next[action_id] = *normalized;
+  if (StoreValues({{"function_shortcuts", nlohmann::json(next).dump()}}) != 0) {
+    return -1;
+  }
+  ini_->function_shortcuts = std::move(next);
+  return 0;
+}
+
+int ConfigCenter::SetFunctionShortcuts(
+    const std::map<std::string, std::string>& bindings) {
+  auto next = DefaultFunctionShortcuts();
+  for (const auto& [action_id, raw_chord] : bindings) {
+    if (!IsKnownFunctionShortcutAction(action_id)) return -1;
+    const auto normalized = NormalizeFunctionShortcutChord(raw_chord);
+    if (!normalized) return -1;
+    next[action_id] = *normalized;
+  }
+  for (const auto& [action_id, chord] : next) {
+    if (!chord.empty() &&
+        FindFunctionShortcutConflict(next, action_id, chord).has_value()) {
+      return -2;
+    }
+  }
+  std::lock_guard lock(ini_->mapping_mutex);
+  if (StoreValues({{"function_shortcuts", nlohmann::json(next).dump()}}) != 0) {
+    return -1;
+  }
+  ini_->function_shortcuts = std::move(next);
+  return 0;
+}
+
+int ConfigCenter::ResetFunctionShortcuts() {
+  auto defaults = DefaultFunctionShortcuts();
+  std::lock_guard lock(ini_->mapping_mutex);
+  if (StoreValues({{"function_shortcuts", nlohmann::json(defaults).dump()}}) != 0) {
+    return -1;
+  }
+  ini_->function_shortcuts = std::move(defaults);
+  return 0;
+}
+
+int ConfigCenter::SetHideFloatingBallInFullscreen(bool hidden) {
+  if (hide_floating_ball_in_fullscreen_.load() == hidden) return 0;
+  if (StoreValues({{"hide_floating_ball_in_fullscreen",
+                    hidden ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  hide_floating_ball_in_fullscreen_.store(hidden);
+  return 0;
+}
+
+int ConfigCenter::SetStutterHintSuppressed(bool suppressed) {
+  if (stutter_hint_suppressed_.load() == suppressed) return 0;
+  if (StoreValues({{"stutter_hint_suppressed",
+                    suppressed ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  stutter_hint_suppressed_.store(suppressed);
+  return 0;
+}
+
+int ConfigCenter::ResetAllDeviceMemories() {
+  std::lock_guard lock(ini_->mapping_mutex);
+  std::map<std::string, std::string> kept_mappings;
+  for (const auto& [scope, profile] : ini_->keyboard_mappings) {
+    // Keep platform-level presets; discard per-device overrides ("Platform/device").
+    if (scope.find('/') == std::string::npos) {
+      kept_mappings.emplace(scope, profile);
+    }
+  }
+  if (StoreValues({
+          {"clipboard_disabled_devices", "[]"},
+          {"inverted_wheel_devices", "[]"},
+          {"device_wheel_sensitivity", "{}"},
+          {"device_stream_window_sizes", "{}"},
+          {"keyboard_mappings", nlohmann::json(kept_mappings).dump()},
+          {"mouse_sensitivity_percent", "100"},
+          {"game_mouse_sensitivity_percent", "100"},
+          {"wheel_sensitivity_percent", "100"},
+          {"render_sharpness_mode", std::to_string(kDefaultRenderSharpnessMode)},
+          {"render_scale_mode", std::to_string(kDefaultRenderScaleMode)},
+          {"game_mouse_always_lock", "false"},
+          {"auto_match_resolution", "false"},
+          {"stutter_hint_suppressed", "false"},
+      }) != 0) {
+    return -1;
+  }
+  ini_->clipboard_disabled_devices.clear();
+  ini_->inverted_wheel_devices.clear();
+  device_wheel_sensitivity_.clear();
+  ini_->stream_window_sizes = nlohmann::json::object();
+  ini_->keyboard_mappings = std::move(kept_mappings);
+  mouse_sensitivity_percent_.store(100);
+  game_mouse_sensitivity_percent_.store(100);
+  legacy_wheel_sensitivity_percent_ = 100;
+  render_sharpness_mode_.store(kDefaultRenderSharpnessMode);
+  render_scale_mode_.store(kDefaultRenderScaleMode);
+  game_mouse_always_lock_.store(false);
+  auto_match_resolution_.store(false);
+  stutter_hint_suppressed_.store(false);
+  return 0;
+}
+
 int ConfigCenter::SetSwapMacosCtrlCmd(bool enabled) {
   if (swap_macos_ctrl_cmd_.load() == enabled) return 0;
   if (StoreValues({{"swap_macos_ctrl_cmd", enabled ? "true" : "false"}}) != 0) {
@@ -1887,17 +2035,46 @@ ConfigCenter::VIDEO_ENCODE_FORMAT ConfigCenter::GetVideoEncodeFormat() const {
 }
 
 int ConfigCenter::GetVideoEncodeFormatIndex() const {
-  return static_cast<int>(std::find(kVideoEncodeFormats.begin(), kVideoEncodeFormats.end(),
-                                    video_encode_format_) - kVideoEncodeFormats.begin());
+  const auto effective = video_encode_format_ == VIDEO_ENCODE_FORMAT::AUTO
+                             ? VIDEO_ENCODE_FORMAT::H265
+                             : video_encode_format_;
+  const auto it = std::find(kVideoEncodeFormats.begin(),
+                            kVideoEncodeFormats.end(), effective);
+  return it == kVideoEncodeFormats.end()
+             ? 1
+             : static_cast<int>(it - kVideoEncodeFormats.begin());
+}
+
+int ConfigCenter::GetUiVideoEncodeFormatIndex() const {
+  const auto it = std::find(kUiVideoEncodeFormats.begin(),
+                            kUiVideoEncodeFormats.end(), video_encode_format_);
+  return it == kUiVideoEncodeFormats.end()
+             ? 0
+             : static_cast<int>(it - kUiVideoEncodeFormats.begin());
 }
 
 MiniRtcVideoCodec ConfigCenter::GetPreferredVideoCodec() const {
   switch (video_encode_format_) {
+    case VIDEO_ENCODE_FORMAT::AUTO: return MiniRtcVideoCodecH265;
     case VIDEO_ENCODE_FORMAT::H264: return MiniRtcVideoCodecH264Only;
     case VIDEO_ENCODE_FORMAT::AV1: return MiniRtcVideoCodecAV1;
     case VIDEO_ENCODE_FORMAT::H265: return MiniRtcVideoCodecH265;
   }
   return MiniRtcVideoCodecH265;
+}
+
+MiniRtcVideoCodec ConfigCenter::ResolvePreferredVideoCodec(
+    const MiniRtcVideoCapabilities& caps) const {
+  if (video_encode_format_ != VIDEO_ENCODE_FORMAT::AUTO) {
+    return GetPreferredVideoCodec();
+  }
+  if (caps.hevc_hw_decode || caps.hevc_hw_encode) {
+    return MiniRtcVideoCodecH265;
+  }
+  if (caps.av1_10bit_hw_decode && caps.av1_10bit_hw_encode) {
+    return MiniRtcVideoCodecAV1;
+  }
+  return MiniRtcVideoCodecH264;
 }
 
 ConfigCenter::TURN_MODE ConfigCenter::GetTurnMode() const {

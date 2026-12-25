@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -53,6 +54,10 @@ public:
   }
   void SetToggleGameHudCallback(std::function<bool()> callback) {
     toggle_game_hud_ = std::move(callback);
+  }
+  void SetFunctionShortcutHandler(
+      std::function<bool(const std::string&)> handler) {
+    function_shortcut_handler_ = std::move(handler);
   }
   bool TakeEscapePress() { return std::exchange(escape_pressed_, false); }
   void SendWindowKey(int key_code, bool is_down, bool shift, bool altgr = false,
@@ -113,6 +118,7 @@ private:
   void ForwardWindowKey(int key_code, uint32_t scan_code, bool down, bool shift);
   bool HandleGameModeEnter(bool down, bool extended);
   bool HandleGameModeHudToggle(bool down);
+  bool HandleFunctionShortcut(int key_code, bool down, bool extended);
   bool IsPasteShortcut(int key_code);
   void ForwardKey(const KeyboardInput& key);
 #ifdef __APPLE__
@@ -154,8 +160,10 @@ private:
   WindowShiftState window_shift_;
   std::function<bool()> exit_game_mode_;
   std::function<bool()> toggle_game_hud_;
+  std::function<bool(const std::string&)> function_shortcut_handler_;
   std::bitset<2> consumed_game_enter_;  // Main and keypad Enter, indexed by extended.
   bool consumed_game_hud_toggle_ = false;
+  std::set<std::pair<int, bool>> consumed_function_keys_;
   bool escape_pressed_ = false;
   std::mutex pressed_keys_mutex_;
   uint32_t state_sequence_ = 0;

@@ -404,8 +404,10 @@ class GuiRuntime : protected gui_detail::GuiState {
                                   RemoteSession::StartMode mode);
   bool CanRegisterDevice();
   Roughtime roughtime_;
+  bool roughtime_auto_triggered_ = false;
   NetworkTimeStatus network_time_ = NetworkTimeStatus::System;
   bool UpdateNetworkTime();
+  MiniRtcVideoCodec ResolvedPreferredVideoCodec() const;
   void TickSignalReconnect();
   int ForceSignalReconnect(bool register_device = false);
 

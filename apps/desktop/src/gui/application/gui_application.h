@@ -310,6 +310,22 @@ private:
 #endif
   void UpdateLocalization();
   void ResetSettingsUi(bool gallery_window = false);
+  void SyncFunctionShortcutsUi(bool gallery_window = false);
+  bool HandleFunctionShortcutAction(const std::string& action_id,
+                                    StreamView* active_view = nullptr);
+  void ToggleBossKeyHideAllWindows();
+  bool SaveGallerySettingsFromUi(bool gallery_window = false);
+  void ApplyQualityPresetToSession(StreamView& view, int preset_index,
+                                   bool show_toast = true);
+  void RefreshStreamQualityPresetUi(StreamView& view);
+  void ShowStreamActionToast(StreamView& view, const std::string& text);
+  void StartInSessionReconnect(StreamView& view, bool immediate = false);
+  void TickInSessionReconnect(StreamView& view);
+  void SyncStutterAttribution(StreamView& view, std::optional<double> rtt_ms,
+                              double loss_pct, std::optional<double> video_latency_ms,
+                              bool is_relay);
+  void SendDroppedFilesToDefaultDirectory(const std::shared_ptr<RemoteSession>& session,
+                                          const std::vector<std::string>& paths);
   bool SaveClipboardSyncSetting(bool enabled);
   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
   bool SaveSettingsFromUi(bool gallery_window = false);
@@ -441,6 +457,10 @@ private:
   std::string last_focused_remote_app_peer_;
   int last_focused_remote_app_slot_ = -1;
   uint64_t last_focused_remote_app_window_id_ = 0;
+  bool boss_key_hidden_ = false;
+  bool boss_key_main_was_visible_ = false;
+  bool boss_key_wall_was_visible_ = false;
+  std::vector<std::string> boss_key_hidden_streams_;
 #ifdef _WIN32
   void* local_ime_hwnd_ = nullptr;
   bool local_ime_hwnd_enabled_ = false;

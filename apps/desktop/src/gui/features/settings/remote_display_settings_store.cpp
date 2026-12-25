@@ -131,6 +131,10 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
             it != value.end() && it->is_boolean()) {
           saved.auto_match_resolution = it->get<bool>();
         }
+        int parsed_preset = 0;
+        if (ReadBoundedInt(value, "quality_preset", 0, 5, &parsed_preset)) {
+          saved.quality_preset = parsed_preset;
+        }
       }
     }
     const auto ext_displays = json.find("extended_display");
@@ -370,6 +374,43 @@ bool RemoteDisplaySettingsStore::RememberAutoMatchResolution(
   return true;
 }
 
+std::optional<int> RemoteDisplaySettingsStore::GetQualityPreset(
+    const std::string &device) const {
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  return it == toolbars_.end() ? std::nullopt : it->second.quality_preset;
+}
+
+bool RemoteDisplaySettingsStore::RememberQualityPreset(
+    const std::string &device, int preset) {
+  if (device.empty() || preset < 0 || preset > 5) return false;
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  if (it != toolbars_.end() && it->second.quality_preset == preset) return true;
+  auto updated = toolbars_;
+  updated[device].quality_preset = preset;
+  if (!Save(resolutions_, video_, updated, extended_displays_)) return false;
+  toolbars_ = std::move(updated);
+  return true;
+}
+
+bool RemoteDisplaySettingsStore::ClearAll() {
+  std::lock_guard lock(mutex_);
+  Resolutions empty_res;
+  VideoPreferences empty_video;
+  Toolbars empty_toolbars;
+  ExtendedDisplays empty_ext;
+  if (!path_.empty() &&
+      !Save(empty_res, empty_video, empty_toolbars, empty_ext)) {
+    return false;
+  }
+  resolutions_.clear();
+  video_.clear();
+  toolbars_.clear();
+  extended_displays_.clear();
+  return true;
+}
+
 ExtendedDisplayPreferences
 RemoteDisplaySettingsStore::GetExtendedDisplayPreferences(
     const std::string &device) const {
@@ -419,6 +460,9 @@ bool RemoteDisplaySettingsStore::Save(
       }
       if (saved.auto_match_resolution.has_value()) {
         entry["auto_match_resolution"] = *saved.auto_match_resolution;
+      }
+      if (saved.quality_preset.has_value()) {
+        entry["quality_preset"] = *saved.quality_preset;
       }
       json["toolbar"][id] = std::move(entry);
     }

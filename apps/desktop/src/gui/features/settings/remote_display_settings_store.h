@@ -25,6 +25,7 @@ struct ToolbarPreferences {
   std::optional<bool> true_color_444;
   std::optional<bool> hdr_10bit;
   std::optional<bool> auto_match_resolution;
+  std::optional<int> quality_preset;
 };
 
 struct ExtendedDisplayPreferences {
@@ -74,12 +75,15 @@ public:
   bool RememberHdr10Bit(const std::string &device, bool enabled);
   std::optional<bool> GetAutoMatchResolution(const std::string &device) const;
   bool RememberAutoMatchResolution(const std::string &device, bool enabled);
+  std::optional<int> GetQualityPreset(const std::string &device) const;
+  bool RememberQualityPreset(const std::string &device, int preset);
 
   ExtendedDisplayPreferences GetExtendedDisplayPreferences(
       const std::string &device) const;
   bool SaveExtendedDisplayPreferences(
       const std::string &device,
       const ExtendedDisplayPreferences &preferences);
+  bool ClearAll();
 
 private:
   using Resolutions = std::map<std::string, std::vector<DisplayResolutionPreference>>;
