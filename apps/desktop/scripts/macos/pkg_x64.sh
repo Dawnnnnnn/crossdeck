@@ -172,13 +172,38 @@ cat > build_pkg_resources/welcome.html <<EOF
 EOF
 
 echo "building pkg..."
+rm -rf build_pkg_temp/app_root
+mkdir -p build_pkg_temp/app_root
+ditto "${APP_BUNDLE}" "build_pkg_temp/app_root/${APP_BUNDLE}"
+cat > build_pkg_temp/components.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+    <dict>
+        <key>BundleHasStrictIdentifier</key>
+        <true/>
+        <key>BundleIsRelocatable</key>
+        <false/>
+        <key>BundleIsVersionChecked</key>
+        <false/>
+        <key>BundleOverwriteAction</key>
+        <string>upgrade</string>
+        <key>RootRelativeBundlePath</key>
+        <string>${APP_BUNDLE}</string>
+    </dict>
+</array>
+</plist>
+EOF
+
 pkgbuild \
+  --root build_pkg_temp/app_root \
+  --component-plist build_pkg_temp/components.plist \
   --identifier "${IDENTIFIER}" \
   --version "${APP_VERSION}" \
   --install-location "/Applications" \
-  --component "${APP_BUNDLE}" \
   --scripts build_pkg_scripts \
-  build_pkg_temp/${APP_NAME}-component.pkg
+  "build_pkg_temp/${APP_NAME}-component.pkg"
 
 cp "${RESOURCES_DIR}/CrossDeckMicrophone.pkg" build_pkg_temp/CrossDeckMicrophone.pkg
 cat > build_pkg_temp/Distribution <<EOF
