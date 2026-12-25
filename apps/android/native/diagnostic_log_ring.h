@@ -14,7 +14,7 @@
 #include <string>
 #include <string_view>
 
-namespace android_controller {
+namespace crossdesk::android_controller {
 
 namespace diagnostic_log_detail {
 
@@ -503,6 +503,6 @@ class DiagnosticLogRing {
   uint64_t dropped_count_ = 0;
 };
 
-}  // namespace android_controller
+}  // namespace crossdesk::android_controller
 
 #endif  // CROSSDESK_ANDROID_DIAGNOSTIC_LOG_RING_H_

@@ -31,7 +31,7 @@ int g_failures = 0;
   } while (0)
 
 void TestCredentialRedaction() {
-  using android_controller::RedactDiagnosticMessage;
+  using crossdesk::android_controller::RedactDiagnosticMessage;
 
   // Key-value secrets (query, logfmt, JSON, SDP, HTTP Authorization).
   {
@@ -100,7 +100,7 @@ void TestCredentialRedaction() {
 }
 
 void TestRingBoundsAndUtf8Truncation() {
-  using android_controller::DiagnosticLogRing;
+  using crossdesk::android_controller::DiagnosticLogRing;
 
   // Entry truncation <= 512 bytes preserving valid UTF-8 boundaries.
   {
@@ -141,7 +141,7 @@ void TestRingBoundsAndUtf8Truncation() {
 }
 
 void TestConcurrentPushAndSnapshot() {
-  using android_controller::DiagnosticLogRing;
+  using crossdesk::android_controller::DiagnosticLogRing;
 
   DiagnosticLogRing ring;
   std::atomic<bool> start{false};
