@@ -13,6 +13,7 @@
 #include <random>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 
 #include "filesystem_utf8.h"
 #include "drop_directory.h"
@@ -1065,49 +1066,81 @@ void FileTransferManager::Connected(PeerEventHandler* handler, const std::string
 }
 
 void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& remote) {
+  std::unordered_set<std::string> affected_remotes;
+  if (!remote.empty()) affected_remotes.insert(remote);
   {
     std::lock_guard lock(browser_mutex_);
     for (auto it = browser_peers_.begin(); it != browser_peers_.end();) {
-      if (it->second.get() == handler && (remote.empty() || it->first == remote)) {
+      if ((handler == nullptr || it->second.get() == handler) &&
+          (remote.empty() || it->first == remote)) {
+        affected_remotes.insert(it->first);
         DisconnectBrowser(it->first);
         it = browser_peers_.erase(it);
       } else ++it;
     }
   }
   std::lock_guard lock(sessions_mutex_);
-  disconnected_[handler].insert(remote);
-  for (auto& [id, sender] : senders_)
-    if (sender.handler.get() == handler && (remote.empty() || sender.remote == remote)) sender.session->Cancel();
-  const auto it = receivers_.find(handler);
-  if (it != receivers_.end()) {
-    for (auto entry = it->second.begin(); entry != it->second.end();) {
-      if (remote.empty() || entry->first == remote) {
-        ClearControllerReceives(entry->first);
-        entry->second.session->Cancel(); entry = it->second.erase(entry);
-      } else ++entry;
+  if (handler) disconnected_[handler].insert(remote);
+  for (auto& [id, sender] : senders_) {
+    if ((handler == nullptr || sender.handler.get() == handler) &&
+        (remote.empty() || sender.remote == remote)) {
+      if (!sender.remote.empty()) affected_remotes.insert(sender.remote);
+      sender.session->Cancel();
     }
-    if (it->second.empty()) receivers_.erase(it);
+  }
+  if (handler == nullptr) {
+    for (auto hit = receivers_.begin(); hit != receivers_.end();) {
+      for (auto entry = hit->second.begin(); entry != hit->second.end();) {
+        if (remote.empty() || entry->first == remote) {
+          affected_remotes.insert(entry->first);
+          ClearControllerReceives(entry->first);
+          entry->second.session->Cancel();
+          entry = hit->second.erase(entry);
+        } else ++entry;
+      }
+      if (hit->second.empty()) hit = receivers_.erase(hit);
+      else ++hit;
+    }
+  } else {
+    const auto it = receivers_.find(handler);
+    if (it != receivers_.end()) {
+      for (auto entry = it->second.begin(); entry != it->second.end();) {
+        if (remote.empty() || entry->first == remote) {
+          affected_remotes.insert(entry->first);
+          ClearControllerReceives(entry->first);
+          entry->second.session->Cancel();
+          entry = it->second.erase(entry);
+        } else ++entry;
+      }
+      if (it->second.empty()) receivers_.erase(it);
+    }
   }
   CancelPendingResumeQueries(handler, remote);
-  if (!remote.empty()) {
-    ClearControllerReceives(remote);
-    ClearReservedDirectories(remote);
-  } else {
+  const bool clear_all_sessions = (handler == nullptr && remote.empty());
+  if (clear_all_sessions) {
     ClearReservedDirectories();
+  } else {
+    for (const auto& r : affected_remotes) {
+      ClearControllerReceives(r);
+      ClearReservedDirectories(r);
+    }
   }
   {
     std::lock_guard conflict_lock(conflict_mutex_);
-    if (remote.empty()) {
+    if (clear_all_sessions) {
       pending_conflicts_.clear();
       active_conflict_existing_.clear();
       completed_conflicts_.clear();
-    } else {
-      std::erase_if(pending_conflicts_,
-                    [&](const PendingConflict& item) { return item.remote_id == remote; });
-      std::erase_if(active_conflict_existing_,
-                    [&](const auto& entry) { return entry.first.first == remote; });
-      std::erase_if(completed_conflicts_,
-                    [&](const auto& entry) { return entry.first.first == remote; });
+    } else if (!affected_remotes.empty()) {
+      std::erase_if(pending_conflicts_, [&](const PendingConflict& item) {
+        return affected_remotes.count(item.remote_id) > 0;
+      });
+      std::erase_if(active_conflict_existing_, [&](const auto& entry) {
+        return affected_remotes.count(entry.first.first) > 0;
+      });
+      std::erase_if(completed_conflicts_, [&](const auto& entry) {
+        return affected_remotes.count(entry.first.first) > 0;
+      });
     }
   }
   wake_.notify_all();
@@ -1527,10 +1560,16 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     return true;
   }
   if (op == "file_result") FinishRemoteFile(handler, remote, message);
-  else if (!controller_session && op == "resume_query" && message.contains("id")) {
+  else if (!controller_session && op == "resume_query") {
     // Optional backward-compatible checkpoint probe (host side only; controller
     // sessions strictly refuse inbound probes under direction isolation).
-    const std::string q_name = message.value("file_name", std::string{});
+    if (!message.contains("id") || !message["id"].is_string()) return true;
+    const std::string& qid = message["id"].get_ref<const std::string&>();
+    if (qid.empty() || qid.size() > 128) return true;
+    const std::string q_name =
+        (message.contains("file_name") && message["file_name"].is_string())
+            ? message["file_name"].get<std::string>()
+            : std::string{};
     const uint64_t q_size = message.contains("total_size") && message["total_size"].is_number_unsigned()
         ? message["total_size"].get<uint64_t>() : 0;
     const uint32_t q_file_id = message.contains("file_id") && message["file_id"].is_number_unsigned() &&
@@ -1545,22 +1584,29 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
       if (!target_dir.empty()) {
         if (const auto cp = file_transfer::Session::FindResumeCheckpoint(target_dir, q_name, q_size)) {
           SendBrowser(remote, {{"type", "file_browser"}, {"version", 1}, {"op", "resume_reply"},
-              {"id", message["id"]}, {"ok", true}, {"resume_offset", cp->written_bytes},
+              {"id", qid}, {"ok", true}, {"resume_offset", cp->written_bytes},
               {"tail_sha256", cp->tail_sha256}}, handler);
           return true;
         }
       }
     }
     SendBrowser(remote, {{"type", "file_browser"}, {"version", 1}, {"op", "resume_reply"},
-        {"id", message["id"]}, {"ok", true}, {"resume_offset", 0}}, handler);
+        {"id", qid}, {"ok", true}, {"resume_offset", 0}}, handler);
   } else if (op == "resume_reply") {
     if (message.contains("id") && message["id"].is_string()) {
       const std::string qid = message["id"].get<std::string>();
-      const bool ok = message.value("ok", false);
+      if (qid.empty() || qid.size() > 128) return true;
+      const bool ok =
+          (message.contains("ok") && message["ok"].is_boolean())
+              ? message["ok"].get<bool>()
+              : false;
       const uint64_t offset = ok && message.contains("resume_offset") &&
           message["resume_offset"].is_number_unsigned()
           ? message["resume_offset"].get<uint64_t>() : 0;
-      const std::string tail = ok ? message.value("tail_sha256", std::string{}) : std::string{};
+      const std::string tail =
+          (ok && message.contains("tail_sha256") && message["tail_sha256"].is_string())
+              ? message["tail_sha256"].get<std::string>()
+              : std::string{};
       CompleteResumeQuery(qid, remote, handler, offset, tail);
     }
     return true;

@@ -13,6 +13,7 @@
 
 #include "../linux_evdev_keycode.h"
 #include "../unicode_hex_input.h"
+#include "../wayland_ei_client.h"
 #include "platform.h"
 
 namespace crossdesk {
@@ -119,6 +120,13 @@ void PlatformKeyboardCapturer::ReleaseTextKeycodes() {
 bool PlatformKeyboardCapturer::SupportsTextInput() const {
   if (!IsWaylandSession()) return display_ && x11_xtest_available_;
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  // When libei EIS is explicitly opted in without Unicode hex input, the portal
+  // session disables D-Bus NotifyKeyboardKeysym and cannot inject arbitrary
+  // Unicode/CJK keysyms; do not advertise raw keysym text support in that mode.
+  if (WaylandEiClient::IsOptInEnabled() &&
+      WaylandEiClient::IsRuntimeAvailable() && !LinuxUnicodeHexInputEnabled()) {
+    return false;
+  }
   std::call_once(text_backend_probe_, [this] {
     wayland_text_available_ = HasWaylandTextBackend(!LinuxUnicodeHexInputEnabled());
   });

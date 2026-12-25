@@ -97,7 +97,7 @@ struct LibEiApi {
   void (*ei_device_keyboard_key)(ei_device* device, uint32_t keycode,
                                  bool is_press) = nullptr;
 
-  // Optional touch symbols (libei >= 1.0; ei_touch_cancel >= 1.1).
+  // Optional touch symbols (libei >= 1.0; ei_touch_cancel >= 1.4).
   ei_touch* (*ei_device_touch_new)(ei_device* device) = nullptr;
   void (*ei_touch_down)(ei_touch* touch, double x, double y) = nullptr;
   void (*ei_touch_motion)(ei_touch* touch, double x, double y) = nullptr;
@@ -279,6 +279,19 @@ class WaylandEiClient {
   WaylandEiClient& operator=(const WaylandEiClient&) = delete;
 
   ~WaylandEiClient() { Disconnect(); }
+
+  // Wayland EIS disables D-Bus NotifyKeyboardKeysym on the same portal session
+  // per xdg-desktop-portal spec, which would drop CJK/Unicode keysym text input
+  // on GNOME/KDE unless Unicode hex input is enabled. Keep EIS explicit opt-in
+  // via CROSSDESK_ENABLE_LIBEI=1 (while honoring CROSSDESK_DISABLE_LIBEI).
+  static bool IsOptInEnabled() {
+    const char* disabled = std::getenv("CROSSDESK_DISABLE_LIBEI");
+    if (disabled && disabled[0] != '\0' && std::strcmp(disabled, "0") != 0) {
+      return false;
+    }
+    const char* enabled = std::getenv("CROSSDESK_ENABLE_LIBEI");
+    return enabled && enabled[0] != '\0' && std::strcmp(enabled, "0") != 0;
+  }
 
   static bool IsRuntimeAvailable() {
     return detail::GetDefaultLibEiApi() != nullptr;

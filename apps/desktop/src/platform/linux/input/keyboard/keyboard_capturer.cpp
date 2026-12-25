@@ -22,6 +22,7 @@
 #include "platform.h"
 #include "rd_log.h"
 #include "unicode_key_packet.h"
+#include "../wayland_ei_client.h"
 #include "wayland_portal_shared.h"
 #include "windows_key_metadata.h"
 
@@ -535,6 +536,13 @@ bool PlatformKeyboardCapturer::UseWaylandPortal() {
         !IsSharedWaylandPortalSessionActive(wayland_session_handle_)) {
       LOG_INFO(
           "Shared Wayland portal session ended; detaching keyboard controller");
+      CleanupWaylandPortal();
+      wayland_init_attempted_ = false;
+      next_wayland_init_attempt_ = {};
+    } else if (!using_shared_wayland_session_ && wayland_ei_client_ &&
+               !wayland_ei_client_->IsConnected()) {
+      LOG_INFO(
+          "Standalone Wayland EIS keyboard session disconnected; resetting");
       CleanupWaylandPortal();
       wayland_init_attempted_ = false;
       next_wayland_init_attempt_ = {};

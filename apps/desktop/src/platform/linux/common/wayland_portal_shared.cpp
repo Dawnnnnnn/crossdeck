@@ -425,9 +425,12 @@ std::shared_ptr<WaylandEiClient> TryCreateWaylandEiClientForPortalSession(
     set_status(WaylandEiConnectStatus::kNotAttempted);
     return nullptr;
   }
-  // Never call ConnectToEIS unless libei.so.1 is actually available; calling
-  // ConnectToEIS switches the portal session out of legacy D-Bus RPC mode.
-  if (!WaylandEiClient::IsRuntimeAvailable()) {
+  // Never call ConnectToEIS unless explicitly opted in via
+  // CROSSDESK_ENABLE_LIBEI=1 and libei.so.1 is available; calling ConnectToEIS
+  // switches the portal session out of legacy D-Bus RPC mode and disables
+  // D-Bus NotifyKeyboardKeysym (needed for full CJK/Unicode text input).
+  if (!WaylandEiClient::IsOptInEnabled() ||
+      !WaylandEiClient::IsRuntimeAvailable()) {
     set_status(WaylandEiConnectStatus::kNotAttempted);
     return nullptr;
   }
