@@ -14,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "display_info.h"
@@ -159,6 +160,25 @@ inline bool WindowsResolutionDeviceKey(const std::wstring &device,
   return true;
 }
 
+inline std::string_view ExtractWindowsResolutionDeviceId(
+    std::string_view key) noexcept {
+  const size_t sep = key.find('|');
+  if (sep == std::string_view::npos || sep + 1 >= key.size()) return {};
+  return key.substr(sep + 1);
+}
+
+inline bool WindowsResolutionKeyMatches(
+    std::string_view actual_key, std::string_view expected_key,
+    bool allow_device_id_fallback = true) noexcept {
+  if (actual_key.empty() || expected_key.empty()) return false;
+  if (actual_key == expected_key) return true;
+  if (!allow_device_id_fallback) return false;
+  const std::string_view actual_id = ExtractWindowsResolutionDeviceId(actual_key);
+  const std::string_view expected_id =
+      ExtractWindowsResolutionDeviceId(expected_key);
+  return !actual_id.empty() && actual_id == expected_id;
+}
+
 inline bool ResolveWindowsResolutionDisplay(const DisplayInfo &display,
                                             std::wstring &device,
                                             std::string &key) {
@@ -243,7 +263,9 @@ inline bool RecoverWindowsResolutionMode(const wchar_t *device, const std::strin
     if (WindowsModeSignature(mode) != record.original) continue;
     // A driver enumeration may take long enough for a local settings change.
     std::string current_key;
-    if (!WindowsResolutionDeviceKey(device, current_key) || current_key != key) return false;
+    if (!WindowsResolutionDeviceKey(device, current_key) ||
+        !WindowsResolutionKeyMatches(current_key, key))
+      return false;
     if (!api.enumerate(device, ENUM_CURRENT_SETTINGS, &current)) return false;
     if (!record.Matches(WindowsModeSignature(current))) return true;
     KeepWindowsDisplayLayout(mode, current);
@@ -269,13 +291,33 @@ inline std::vector<std::wstring> EnumerateWindowsAttachedDisplayDevices() {
 inline bool FindWindowsDisplayDeviceByKey(const std::string &key,
                                           std::wstring &device) {
   if (key.empty()) return false;
-  for (const auto &candidate : EnumerateWindowsAttachedDisplayDevices()) {
+  const auto candidates = EnumerateWindowsAttachedDisplayDevices();
+  for (const auto &candidate : candidates) {
     std::string current_key;
     if (WindowsResolutionDeviceKey(candidate, current_key) &&
         current_key == key) {
       device = candidate;
       return true;
     }
+  }
+  // Fall back to matching the stable hardware DeviceID suffix when Windows
+  // renumbered \\.\DISPLAYn across a hot-plug or virtual display change.
+  // Require a unique match so identical monitors are never misidentified.
+  const std::string_view expected_id = ExtractWindowsResolutionDeviceId(key);
+  if (expected_id.empty()) return false;
+  std::wstring fallback_device;
+  int fallback_matches = 0;
+  for (const auto &candidate : candidates) {
+    std::string current_key;
+    if (WindowsResolutionDeviceKey(candidate, current_key) &&
+        ExtractWindowsResolutionDeviceId(current_key) == expected_id) {
+      fallback_device = candidate;
+      ++fallback_matches;
+    }
+  }
+  if (fallback_matches == 1) {
+    device = std::move(fallback_device);
+    return true;
   }
   return false;
 }
@@ -302,16 +344,26 @@ inline std::function<bool()> CaptureWindowsDisplayResolution(
   original.dmSize = sizeof(original);
   if (!api.enumerate(device.c_str(), ENUM_CURRENT_SETTINGS, &original)) return {};
   return [device, key, original, api] {
+    std::wstring target_device = device;
     std::string current_key;
-    // Resolve the native output, not a capture slot or stale HMONITOR. Never
-    // apply a saved mode to a different monitor plugged into the same output.
-    if (!WindowsResolutionDeviceKey(device, current_key) || current_key != key)
-      return false;
+    // Resolve the native output, falling back to stable DeviceID if Windows
+    // renumbered \\.\DISPLAYn. Never apply a saved mode to a different monitor.
+    if (!WindowsResolutionDeviceKey(target_device, current_key) ||
+        !WindowsResolutionKeyMatches(current_key, key)) {
+      if (!FindWindowsDisplayDeviceByKey(key, target_device) ||
+          !WindowsResolutionDeviceKey(target_device, current_key) ||
+          !WindowsResolutionKeyMatches(current_key, key)) {
+        return false;
+      }
+    }
     DEVMODEW current{};
     current.dmSize = sizeof(current);
-    if (!api.enumerate(device.c_str(), ENUM_CURRENT_SETTINGS, &current)) return false;
+    if (!api.enumerate(target_device.c_str(), ENUM_CURRENT_SETTINGS, &current))
+      return false;
     if (SameWindowsResolutionMode(current, original)) return true;
-    return RestoreWindowsResolutionMode(device.c_str(), original, api);
+    DEVMODEW restore_mode = original;
+    KeepWindowsDisplayLayout(restore_mode, current);
+    return RestoreWindowsResolutionMode(target_device.c_str(), restore_mode, api);
   };
 }
 

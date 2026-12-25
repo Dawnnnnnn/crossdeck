@@ -9,8 +9,12 @@
 
 #include <Windows.h>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <utility>
 #include "captured_cursor_state.h"
 #include "wgc_plugin_api.h"
@@ -121,6 +125,11 @@ class WgcPluginCapturer final : public ScreenCapturer {
     return impl_->Init(fps, [this, cb = std::move(cb)](
         unsigned char* data, int size, int width, int height,
         const char* stream_id, const MiniRtcNativeVideoFrame* native_frame) {
+      if (size == ScreenCapturer::kDisplayTopologyChanged) {
+        SyncMonitorIndexFromDisplays(impl_->GetDisplayInfoList());
+      } else if (size > 0 && stream_id) {
+        SyncMonitorIndexFromStreamId(stream_id);
+      }
       bool embedded = false;
       if (frame_cursor_fn_) {
         embedded = frame_cursor_fn_();
@@ -200,21 +209,94 @@ class WgcPluginCapturer final : public ScreenCapturer {
     return impl_->Resume(monitor_index);
   }
   std::vector<DisplayInfo> GetDisplayInfoList() override {
-    return impl_->GetDisplayInfoList();
+    auto displays = impl_->GetDisplayInfoList();
+    SyncMonitorIndexFromDisplays(displays);
+    return displays;
   }
   int GetCurrentMonitorIndex() const override { return monitor_index_.load(); }
   int SwitchTo(int monitor_index) override {
     const int result = impl_->SwitchTo(monitor_index);
-    if (result == 0) monitor_index_ = monitor_index;
+    if (result == 0) {
+      monitor_index_.store(monitor_index, std::memory_order_relaxed);
+      const auto displays = impl_->GetDisplayInfoList();
+      if (monitor_index >= 0 &&
+          monitor_index < static_cast<int>(displays.size())) {
+        std::lock_guard<std::mutex> lock(monitor_state_mutex_);
+        selected_display_name_ = displays[monitor_index].name;
+      }
+    }
     return result;
   }
   int ResetToInitialMonitor() override {
     const int result = impl_->ResetToInitialMonitor();
-    if (result == 0) monitor_index_ = 0;
+    if (result == 0) {
+      const auto displays = impl_->GetDisplayInfoList();
+      int resolved = 0;
+      for (int i = 0; i < static_cast<int>(displays.size()); ++i) {
+        if (displays[i].is_primary && displays[i].handle != nullptr) {
+          resolved = i;
+          break;
+        }
+      }
+      monitor_index_.store(resolved, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lock(monitor_state_mutex_);
+      selected_display_name_ =
+          (resolved >= 0 && resolved < static_cast<int>(displays.size()))
+              ? displays[resolved].name
+              : std::string{};
+    }
     return result;
   }
 
  private:
+  void SyncMonitorIndexFromStreamId(const char* stream_id) {
+    constexpr const char kPrefix[] = "Display";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+    if (!stream_id || std::strncmp(stream_id, kPrefix, kPrefixLen) != 0) return;
+    const char* digits = stream_id + kPrefixLen;
+    if (!*digits) return;
+    char* end = nullptr;
+    const long parsed = std::strtol(digits, &end, 10);
+    if (end == digits || *end != '\0' || parsed < 0 || parsed > 64) return;
+    const int idx = static_cast<int>(parsed);
+    if (monitor_index_.load(std::memory_order_relaxed) != idx) {
+      monitor_index_.store(idx, std::memory_order_relaxed);
+      const auto displays = impl_->GetDisplayInfoList();
+      if (idx < static_cast<int>(displays.size())) {
+        std::lock_guard<std::mutex> lock(monitor_state_mutex_);
+        selected_display_name_ = displays[idx].name;
+      }
+    }
+  }
+
+  void SyncMonitorIndexFromDisplays(const std::vector<DisplayInfo>& displays) {
+    if (displays.empty()) return;
+    std::lock_guard<std::mutex> lock(monitor_state_mutex_);
+    const int current = monitor_index_.load(std::memory_order_relaxed);
+    if (!selected_display_name_.empty()) {
+      for (int i = 0; i < static_cast<int>(displays.size()); ++i) {
+        if (displays[i].name == selected_display_name_ &&
+            displays[i].handle != nullptr) {
+          monitor_index_.store(i, std::memory_order_relaxed);
+          return;
+        }
+      }
+    }
+    if (current >= 0 && current < static_cast<int>(displays.size()) &&
+        displays[current].handle != nullptr) {
+      if (selected_display_name_.empty()) {
+        selected_display_name_ = displays[current].name;
+      }
+      return;
+    }
+    for (int i = 0; i < static_cast<int>(displays.size()); ++i) {
+      if (displays[i].handle != nullptr) {
+        monitor_index_.store(i, std::memory_order_relaxed);
+        selected_display_name_ = displays[i].name;
+        return;
+      }
+    }
+  }
   WgcPluginCapturer(HMODULE module, ScreenCapturer* impl, DestroyFn destroy_fn)
       : module_(module), impl_(impl), destroy_fn_(destroy_fn) {
     set_cursor_fn_ = reinterpret_cast<SetCursorFn>(
@@ -254,9 +336,12 @@ class WgcPluginCapturer final : public ScreenCapturer {
   FrameCursorFn frame_cursor_fn_ = nullptr;
   FrameBoundsFn frame_bounds_fn_ = nullptr;
   std::atomic<bool> legacy_capture_cursor_{false};
-  // WGC starts on slot zero. Track successful switches here so a topology
-  // refresh can preserve the selection even with older plugin vtables.
+  // WGC starts on slot zero. Track successful switches and topology updates
+  // here so a hot-plug refresh keeps monitor_index_ synchronized even with
+  // older plugin vtables.
   std::atomic<int> monitor_index_{0};
+  std::mutex monitor_state_mutex_;
+  std::string selected_display_name_;
 };
 
 }  // namespace crossdesk

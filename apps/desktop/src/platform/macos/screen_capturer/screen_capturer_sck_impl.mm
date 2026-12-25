@@ -22,9 +22,11 @@
 #include <unistd.h>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -434,6 +436,10 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   cb_desktop_data _on_data = nullptr;
   // Guards some variables that may be accessed on different threads.
   mutable std::mutex lock_;
+  // Serializes outbound frame/backend-reset callback invocations across
+  // sample_queue_ and _completion_queue without blocking slow AX IPC or
+  // main-thread notifications. Lock order: delivery_lock_ before lock_.
+  std::mutex delivery_lock_;
   // Provides captured desktop frames.
   SCStream *__strong stream_ = nil;
   // Currently selected display, or 0 if the full desktop is selected. This capturer does not
@@ -3181,7 +3187,10 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
       LOG_INFO("ScreenCaptureKit target window {} closed during capture",
                window_id);
       if (old_stream) [old_stream stopCaptureWithCompletionHandler:nil];
-      if (notify_cb) notify_cb(nullptr, kBackendReset, 0, 0, "", nullptr);
+      if (notify_cb) {
+        std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
+        notify_cb(nullptr, kBackendReset, 0, 0, "", nullptr);
+      }
       return false;
     }
 
@@ -3262,6 +3271,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
   cb_desktop_data callback;
   std::string stream_id;
   bool note_hw_display_off_frame = false;
+  Clock::time_point idle_delivery_stamp{};
   {
     std::lock_guard lock(lock_);
     if (!capture_requested_ || session != capture_session_) return false;
@@ -3345,6 +3355,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
         stream_id = current_stream_id_;
         // Synthetic keepalive updates last_delivery_ ONLY (never last_real_frame_time_).
         last_delivery_ = now;
+        idle_delivery_stamp = now;
         note_hw_display_off_frame =
             privacy_ != nullptr && privacy_state.hardware_display_off &&
             applied_filter_revision_ == privacy_state.revision;
@@ -3367,10 +3378,19 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
   }
   if (failure) RecoverCapture(generation, failure, failure_cause);
   if (retry) StartOrReconfigureCapturer();
-  if (image) {
-    if (note_hw_display_off_frame && privacy_) privacy_->NoteDisplayOffFrame();
-    DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image,
-                       &idle_bounds);
+  if (image && callback) {
+    std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
+    bool still_current = false;
+    {
+      std::lock_guard lock(lock_);
+      still_current = capture_requested_ && session == capture_session_ &&
+                      last_delivery_ == idle_delivery_stamp;
+    }
+    if (still_current) {
+      if (note_hw_display_off_frame && privacy_) privacy_->NoteDisplayOffFrame();
+      DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image,
+                         &idle_bounds);
+    }
   }
   return true;
 }
@@ -3396,7 +3416,10 @@ void ScreenCapturerSckImpl::CaptureStopped(SCStream* source, NSError* error) {
       LOG_INFO("ScreenCaptureKit window {} stream stopped (closed): {}",
                window_id, NSErrorToString(error));
       if (old_stream) [old_stream stopCaptureWithCompletionHandler:nil];
-      if (notify_cb) notify_cb(nullptr, kBackendReset, 0, 0, "", nullptr);
+      if (notify_cb) {
+        std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
+        notify_cb(nullptr, kBackendReset, 0, 0, "", nullptr);
+      }
       return;
     }
   }
@@ -3436,7 +3459,10 @@ void ScreenCapturerSckImpl::CaptureSuspended(SCStream* source) {
       }
     }
     if (old_stream) [old_stream stopCaptureWithCompletionHandler:nil];
-    if (notify_cb) notify_cb(nullptr, kBackendReset, 0, 0, "", nullptr);
+    if (notify_cb) {
+      std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
+      notify_cb(nullptr, kBackendReset, 0, 0, "", nullptr);
+    }
   }
 }
 
@@ -3480,6 +3506,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   uint64_t idle_promote_gen = 0;
   SckHelper* idle_promote_helper = nil;
   uint64_t poll_window_id = 0;
+  bool note_display_off_frame = false;
   MacRemoteAppFrameBounds frame_bounds{};
   {
     std::lock_guard<std::mutex> lock(lock_);
@@ -3552,7 +3579,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
           state.hardware_display_off &&
           applied_filter_revision_ == state.revision;
       if (virtual_display_off_ready || hardware_display_off_ready) {
-        privacy_->NoteDisplayOffFrame();
+        note_display_off_frame = true;
       }
     }
     suspended_since_ = {};
@@ -3621,6 +3648,9 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     }
   }
 
+  if (note_display_off_frame && privacy_) {
+    privacy_->NoteDisplayOffFrame();
+  }
   if (log_native_output) {
     LOG_INFO("macOS ScreenCaptureKit native CVPixelBuffer output enabled");
   }
@@ -3686,6 +3716,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   // In window-capture mode (RemoteApp), normal first-frame delivery and stream
   // restarts must NOT emit kBackendReset, which RemoteAppRuntime treats as a
   // fatal backend error and tears down the session.
+  std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
   if (restarted && !is_window_capture) {
     callback(nullptr, kBackendReset, 0, 0, "", nullptr);
   }
@@ -3729,7 +3760,8 @@ void ScreenCapturerSckImpl::FlushDeferredFrame(uint64_t generation) {
     pacing_last_update_ = now;
     last_delivery_ = now;
   }
-  if (image) {
+  if (image && callback) {
+    std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
     DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image,
                        &frame_bounds);
   }
@@ -3771,18 +3803,66 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
                                              completionHandler:handler];
 }
 
+struct SckCapturerGate {
+  std::mutex lock;
+  std::condition_variable cv;
+  ScreenCapturerSckImpl* capturer = nullptr;
+  size_t active_calls = 0;
+
+  explicit SckCapturerGate(ScreenCapturerSckImpl* target) : capturer(target) {}
+
+  class Scope {
+   public:
+    explicit Scope(const std::shared_ptr<SckCapturerGate>& gate) : gate_(gate) {
+      if (!gate_) return;
+      std::lock_guard<std::mutex> guard(gate_->lock);
+      if (gate_->capturer) {
+        capturer_ = gate_->capturer;
+        ++gate_->active_calls;
+      }
+    }
+    ~Scope() {
+      if (!capturer_ || !gate_) return;
+      std::lock_guard<std::mutex> guard(gate_->lock);
+      --gate_->active_calls;
+      if (!gate_->capturer && gate_->active_calls == 0) {
+        gate_->cv.notify_all();
+      }
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+    ScreenCapturerSckImpl* get() const noexcept { return capturer_; }
+
+   private:
+    std::shared_ptr<SckCapturerGate> gate_;
+    ScreenCapturerSckImpl* capturer_ = nullptr;
+  };
+
+  void Release() {
+    std::unique_lock<std::mutex> guard(lock);
+    capturer = nullptr;
+    while (active_calls != 0) {
+      cv.wait(guard);
+    }
+  }
+};
+
 @implementation SckHelper {
-  // This lock is to prevent the capturer being destroyed while an instance
-  // method is still running on another thread.
-  std::mutex _capturer_lock;
-  ScreenCapturerSckImpl *_capturer;
+  // Lightweight lifecycle gate protecting only the _capturer pointer and
+  // in-flight reference count. Callbacks hold the mutex only long enough to
+  // snapshot the pointer and increment active_calls, then execute frame
+  // delivery, AX IPC, pixel copies, and notifications completely unlocked so
+  // main-thread notifications and sample_queue_ never head-of-line block each
+  // other. releaseCapturer clears the pointer and drains active_calls to 0.
+  std::shared_ptr<SckCapturerGate> _capturer_gate;
   dispatch_queue_t _completion_queue;
 }
 
 - (instancetype)initWithCapturer:(ScreenCapturerSckImpl *)capturer {
   self = [super init];
   if (self) {
-    _capturer = capturer;
+    _capturer_gate = std::make_shared<SckCapturerGate>(capturer);
     _completion_queue = dispatch_queue_create("CrossDeck.ScreenCaptureKit.Completions",
                                               DISPATCH_QUEUE_SERIAL);
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(privacyCoversChanged:)
@@ -3797,40 +3877,58 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
 }
 
 - (void)privacyCoversChanged:(NSNotification*)notification {
+  (void)notification;
   RefreshMacScreenMetadataCacheNow();
-  std::lock_guard<std::mutex> lock(_capturer_lock);
-  if (_capturer) _capturer->OnPrivacyCoversChanged();
+  auto gate = _capturer_gate;
+  dispatch_async(_completion_queue, ^{
+    SckCapturerGate::Scope scope(gate);
+    if (auto* capturer = scope.get()) capturer->OnPrivacyCoversChanged();
+  });
 }
 - (void)scheduleDeferredFlush:(uint64_t)generation
                       delayNs:(int64_t)delay_ns
                       onQueue:(dispatch_queue_t)queue {
+  auto gate = _capturer_gate;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ns), queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer) self->_capturer->FlushDeferredFrame(generation);
+    SckCapturerGate::Scope scope(gate);
+    if (auto* capturer = scope.get()) capturer->FlushDeferredFrame(generation);
   });
 }
 - (void)scheduleIdlePromote:(uint64_t)generation delayNs:(int64_t)delay_ns {
+  auto gate = _capturer_gate;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ns), _completion_queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer) self->_capturer->PromoteIdleSnapshot(generation);
+    SckCapturerGate::Scope scope(gate);
+    if (auto* capturer = scope.get()) capturer->PromoteIdleSnapshot(generation);
   });
 }
 - (void)scheduleHealthCheck:(uint64_t)session {
   // Use the completion queue rather than the UI queue: capture recovery must
   // also progress while the app is in the background or the screen is locked.
+  auto gate = _capturer_gate;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
                  _completion_queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer && self->_capturer->CheckCaptureHealth(session))
-      [self scheduleHealthCheck:session];
+    bool keep_running = false;
+    {
+      SckCapturerGate::Scope scope(gate);
+      if (auto* capturer = scope.get()) {
+        keep_running = capturer->CheckCaptureHealth(session);
+      }
+    }
+    if (keep_running) [self scheduleHealthCheck:session];
   });
 }
 - (void)schedulePopupMonitor:(uint64_t)session {
+  auto gate = _capturer_gate;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
                  _completion_queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer && self->_capturer->PollRemoteAppPopups(session))
-      [self schedulePopupMonitor:session];
+    bool keep_running = false;
+    {
+      SckCapturerGate::Scope scope(gate);
+      if (auto* capturer = scope.get()) {
+        keep_running = capturer->PollRemoteAppPopups(session);
+      }
+    }
+    if (keep_running) [self schedulePopupMonitor:session];
   });
 }
 - (void)screenParametersChanged:(NSNotification*)notification {
@@ -3840,9 +3938,10 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
   // Defer until the mode switch has completed, then fetch fresh SCDisplay
   // geometry and update the stream's pixel dimensions and input bounds.
   const CGDirectDisplayID retired = [notification.userInfo[@"retiredDisplayID"] unsignedIntValue];
+  auto gate = _capturer_gate;
   dispatch_async(_completion_queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer) self->_capturer->ScreenParametersChanged(retired);
+    SckCapturerGate::Scope scope(gate);
+    if (auto* capturer = scope.get()) capturer->ScreenParametersChanged(retired);
   });
 }
 - (void)configurationFinished:(SCStream*)stream generation:(uint64_t)generation
@@ -3850,23 +3949,23 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
            requiresFreshFrame:(BOOL)requires_fresh_frame
                 configuration:(SCStreamConfiguration*)configuration error:(NSError*)error {
   // SCK may call a completion inline (notably updateContentFilter when nothing
-  // changed). The caller can still hold both _capturer_lock and the capturer's
-  // state lock. Always defer before acquiring either lock, including errors.
-  // The block retains this helper; releaseCapturer revokes queued callbacks
-  // before the C++ capturer is destroyed.
+  // changed). Always defer onto _completion_queue before acquiring the
+  // capturer's state lock, including on errors.
+  auto gate = _capturer_gate;
   dispatch_async(_completion_queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer)
-      self->_capturer->ConfigurationFinished(stream, generation, revision, complete != NO,
-                                             requires_fresh_frame != NO, configuration, error);
+    SckCapturerGate::Scope scope(gate);
+    if (auto* capturer = scope.get())
+      capturer->ConfigurationFinished(stream, generation, revision, complete != NO,
+                                      requires_fresh_frame != NO, configuration, error);
   });
 }
 - (void)onShareableContentCreated:(SCShareableContent *)content generation:(uint64_t)generation
                        revision:(uint64_t)revision error:(NSError*)error {
+  auto gate = _capturer_gate;
   dispatch_async(_completion_queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer)
-      self->_capturer->OnShareableContentCreated(content, generation, revision, error);
+    SckCapturerGate::Scope scope(gate);
+    if (auto* capturer = scope.get())
+      capturer->OnShareableContentCreated(content, generation, revision, error);
   });
 }
 
@@ -3885,15 +3984,16 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
       attachment, (__bridge CFStringRef)SCStreamFrameInfoStatus);
   if (!status) return;
 
-  std::lock_guard<std::mutex> lock(_capturer_lock);
-  if (!_capturer) return;
+  SckCapturerGate::Scope scope(_capturer_gate);
+  auto* capturer = scope.get();
+  if (!capturer) return;
   // Status-only buffers may have no image. Observe suspension before asking
   // for a pixel buffer; ordinary idle frames must not trigger recovery.
   switch (status.integerValue) {
     case SCFrameStatusBlank:
     case SCFrameStatusSuspended:
     case SCFrameStatusStopped:
-      _capturer->CaptureSuspended(stream);
+      capturer->CaptureSuspended(stream);
       return;
     case SCFrameStatusComplete:
       break;
@@ -3901,19 +4001,21 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
       return;
   }
   // The sample buffer owns its image for the duration of this callback.
-  _capturer->OnNewCVPixelBuffer(stream, CMSampleBufferGetImageBuffer(sampleBuffer));
+  capturer->OnNewCVPixelBuffer(stream, CMSampleBufferGetImageBuffer(sampleBuffer));
 }
 
 - (void)releaseCapturer {
   [NSNotificationCenter.defaultCenter removeObserver:self];
-  std::lock_guard<std::mutex> lock(_capturer_lock);
-  _capturer = nullptr;
+  if (_capturer_gate) {
+    _capturer_gate->Release();
+  }
 }
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
+  auto gate = _capturer_gate;
   dispatch_async(_completion_queue, ^{
-    std::lock_guard<std::mutex> lock(self->_capturer_lock);
-    if (self->_capturer) self->_capturer->CaptureStopped(stream, error);
+    SckCapturerGate::Scope scope(gate);
+    if (auto* capturer = scope.get()) capturer->CaptureStopped(stream, error);
   });
 }
 

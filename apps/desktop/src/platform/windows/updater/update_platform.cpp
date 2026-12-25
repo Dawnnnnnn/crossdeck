@@ -505,27 +505,81 @@ fs::path PrivateDirectory() {
   return directory;
 }
 
+bool IsAdminOrSystemOwner(HANDLE handle, SE_OBJECT_TYPE type) {
+  if (!handle || handle == INVALID_HANDLE_VALUE) return false;
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  const DWORD rc = GetSecurityInfo(handle, type, OWNER_SECURITY_INFORMATION,
+                                   &owner, nullptr, nullptr, nullptr,
+                                   &descriptor);
+  const bool ok =
+      rc == ERROR_SUCCESS && owner != nullptr &&
+      (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != FALSE ||
+       IsWellKnownSid(owner, WinLocalSystemSid) != FALSE);
+  if (descriptor) LocalFree(descriptor);
+  return ok;
+}
+
 bool OwnedJobDirectory(const fs::path& job) {
   if (!IsPrivileged()) return true;
-  // Elevated coordinators only write to a directory owned by Administrators,
-  // never a caller-controlled directory with reparse points or writable ACLs.
+  // Open the directory handle directly without following NTFS junctions or
+  // symlinks, then verify reparse attributes, SE_DACL_PROTECTED, SY/BA owner,
+  // and SY/BA-only ACEs on the verified handle (zero path-based TOCTOU).
+  HANDLE dir = CreateFileW(
+      job.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (dir == INVALID_HANDLE_VALUE) return false;
+
+  BY_HANDLE_FILE_INFORMATION file_info{};
+  FILE_ATTRIBUTE_TAG_INFO tag_info{};
+  const bool attrs_ok =
+      GetFileInformationByHandle(dir, &file_info) != FALSE &&
+      (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+      (file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+      GetFileInformationByHandleEx(dir, FileAttributeTagInfo, &tag_info,
+                                   sizeof(tag_info)) != FALSE &&
+      (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+      tag_info.ReparseTag == 0;
+  if (!attrs_ok) {
+    CloseHandle(dir);
+    return false;
+  }
+
   PSID owner = nullptr;
   PACL acl = nullptr;
   PSECURITY_DESCRIPTOR descriptor = nullptr;
-  if (GetNamedSecurityInfoW(job.c_str(), SE_FILE_OBJECT,
-      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-      &owner, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS) return false;
-  bool safe = owner &&
-              (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) ||
-               IsWellKnownSid(owner, WinLocalSystemSid)) &&
-              acl;
+  const DWORD sec_rc = GetSecurityInfo(
+      dir, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
+      &acl, nullptr, &descriptor);
+  CloseHandle(dir);
+  if (sec_rc != ERROR_SUCCESS || descriptor == nullptr) {
+    if (descriptor) LocalFree(descriptor);
+    return false;
+  }
+
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  bool safe =
+      GetSecurityDescriptorControl(descriptor, &control, &revision) != FALSE &&
+      (control & SE_DACL_PROTECTED) != 0 && owner != nullptr &&
+      (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != FALSE ||
+       IsWellKnownSid(owner, WinLocalSystemSid) != FALSE) &&
+      acl != nullptr;
   for (DWORD i = 0; safe && i < acl->AceCount; ++i) {
     void* raw = nullptr;
-    if (!GetAce(acl, i, &raw)) { safe = false; break; }
+    if (!GetAce(acl, i, &raw)) {
+      safe = false;
+      break;
+    }
     const auto ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
     if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
         (!IsWellKnownSid(&ace->SidStart, WinBuiltinAdministratorsSid) &&
-         !IsWellKnownSid(&ace->SidStart, WinLocalSystemSid))) safe = false;
+         !IsWellKnownSid(&ace->SidStart, WinLocalSystemSid))) {
+      safe = false;
+    }
   }
   LocalFree(descriptor);
   return safe;
@@ -738,10 +792,11 @@ bool WriteLastServiceUpdateResult(const std::string& target_version,
 UpdateShutdownSignal::UpdateShutdownSignal(const fs::path& application) {
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   // SYSTEM and Builtin Administrators get full control (GA); Authenticated
-  // Users get SYNCHRONIZE (0x00100000) ONLY so non-privileged GUI processes can
-  // wait/poll the signal but can never SetEvent/ResetEvent to trigger cross-session DoS.
+  // Users get SYNCHRONIZE | READ_CONTROL (0x00120000) ONLY so non-privileged
+  // GUI processes can poll the signal and verify SY/BA ownership, but can
+  // never SetEvent/ResetEvent to trigger cross-session DoS.
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)", SDDL_REVISION_1,
+          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00120000;;;AU)", SDDL_REVISION_1,
           &descriptor, nullptr)) {
     LogServiceUpdateEvent(
         "WARN", "signal-shutdown",
@@ -761,6 +816,13 @@ UpdateShutdownSignal::UpdateShutdownSignal(const fs::path& application) {
             std::to_string(err));
     return;
   }
+  if (IsPrivileged() && !IsAdminOrSystemOwner(event, SE_KERNEL_OBJECT)) {
+    LogServiceUpdateEvent(
+        "WARN", "signal-shutdown",
+        "Refusing pre-existing UpdateShutdownSignal owned by non-privileged principal");
+    CloseHandle(event);
+    return;
+  }
   SetEvent(event);
   handle_ = reinterpret_cast<std::intptr_t>(event);
 }
@@ -778,9 +840,12 @@ bool IsUpdateShutdownSignaled(const fs::path& application) noexcept {
   if (application.empty()) return false;
   try {
     const std::wstring name = ShutdownEventName(application);
-    HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, name.c_str());
+    HANDLE event = OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, name.c_str());
     if (!event) return false;
-    const bool signaled = WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+    // Reject spoofed Global\ events pre-created by non-privileged users.
+    const bool trusted_owner = IsAdminOrSystemOwner(event, SE_KERNEL_OBJECT);
+    const bool signaled =
+        trusted_owner && WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
     CloseHandle(event);
     return signaled;
   } catch (...) {
@@ -1174,9 +1239,20 @@ std::shared_ptr<void> PinHelper(const fs::path& helper) {
 }
 
 MaintenanceLock::MaintenanceLock(const fs::path& application) {
-  HANDLE mutex = CreateMutexExW(nullptr, LockName(application).c_str(), 0, SYNCHRONIZE);
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &descriptor,
+          nullptr)) {
+    throw std::runtime_error("Cannot secure update maintenance lock");
+  }
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor,
+                                 FALSE};
+  HANDLE mutex = CreateMutexExW(&attributes, LockName(application).c_str(), 0,
+                                SYNCHRONIZE | READ_CONTROL);
   const DWORD error = GetLastError();
-  if (!mutex || error == ERROR_ALREADY_EXISTS) {
+  LocalFree(descriptor);
+  if (!mutex || error == ERROR_ALREADY_EXISTS ||
+      (IsPrivileged() && !IsAdminOrSystemOwner(mutex, SE_KERNEL_OBJECT))) {
     if (mutex) CloseHandle(mutex);
     throw std::runtime_error("An update is already running");
   }
@@ -1186,9 +1262,14 @@ MaintenanceLock::~MaintenanceLock() {
   if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
 }
 bool MaintenanceActive(const fs::path& application) {
-  HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, LockName(application).c_str());
-  if (mutex) { CloseHandle(mutex); return true; }
-  return GetLastError() != ERROR_FILE_NOT_FOUND;
+  HANDLE mutex =
+      OpenMutexW(SYNCHRONIZE | READ_CONTROL, FALSE, LockName(application).c_str());
+  if (mutex) {
+    const bool trusted = IsAdminOrSystemOwner(mutex, SE_KERNEL_OBJECT);
+    CloseHandle(mutex);
+    return trusted;
+  }
+  return GetLastError() == ERROR_ACCESS_DENIED;
 }
 
 namespace {

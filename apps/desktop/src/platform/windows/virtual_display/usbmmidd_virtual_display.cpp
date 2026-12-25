@@ -8,14 +8,17 @@
 
 // clang-format off
 #include <Windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <initguid.h>  // defines GUID_DEVCLASS_DISPLAY in this unit
+#include <sddl.h>
 #include <SetupAPI.h>
 #include <devguid.h>
 // clang-format on
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1162,8 +1165,30 @@ struct TemporaryMonitorMode {
 
   LONG Prepare(VirtualDisplayMode mode) {
     if (!ValidDisplayMode(mode)) return ERROR_INVALID_PARAMETER;
-    mutex = CreateMutexW(nullptr, FALSE, L"Global\\CrossDeck.UsbmmiddModeTable");
-    if (!mutex) return GetLastError();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+      return static_cast<LONG>(GetLastError());
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    mutex = CreateMutexW(&sa, FALSE, L"Global\\CrossDeck.UsbmmiddModeTable");
+    LocalFree(sd);
+    if (!mutex) return static_cast<LONG>(GetLastError());
+    PSID owner_sid = nullptr;
+    PSECURITY_DESCRIPTOR owner_sd = nullptr;
+    const DWORD sec_rc = GetSecurityInfo(mutex, SE_KERNEL_OBJECT,
+                                         OWNER_SECURITY_INFORMATION, &owner_sid,
+                                         nullptr, nullptr, nullptr, &owner_sd);
+    const bool owner_ok =
+        sec_rc == ERROR_SUCCESS && owner_sid != nullptr &&
+        (IsWellKnownSid(owner_sid, WinLocalSystemSid) != FALSE ||
+         IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != FALSE);
+    if (owner_sd != nullptr) LocalFree(owner_sd);
+    if (!owner_ok) {
+      CloseHandle(mutex);
+      mutex = nullptr;
+      return ERROR_ACCESS_DENIED;
+    }
     const DWORD wait = WaitForSingleObject(mutex, 2000);
     locked = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
     if (!locked) return wait == WAIT_FAILED ? GetLastError() : ERROR_BUSY;
@@ -1627,10 +1652,33 @@ bool ProvisionAdaptiveUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
 
   std::wstring device_name;
   bool cloned = false;
+  bool extend_requested = false;
+  const auto wait_started = std::chrono::steady_clock::now();
   if (!owner->added ||
       !WaitUntil(3500, [&] {
-        return FindUnclonedUsbmmiddDeviceForTarget(*owner->added, &device_name,
-                                                   &cloned);
+        if (FindUnclonedUsbmmiddDeviceForTarget(*owner->added, &device_name,
+                                                &cloned)) {
+          return true;
+        }
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - wait_started)
+                .count();
+        if (!extend_requested && (cloned || elapsed_ms >= 1000)) {
+          extend_requested = true;
+          LOG_INFO("usbmmidd: adaptive target {} after {}ms; issuing "
+                   "non-persistent SDC_TOPOLOGY_EXTEND",
+                   cloned ? "cloned" : "inactive", elapsed_ms);
+          // Break clone/inactive defaults without persisting into CCD database.
+          const LONG ext_rc = SetDisplayConfig(
+              0, nullptr, 0, nullptr,
+              SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES);
+          if (ext_rc != ERROR_SUCCESS) {
+            SetDisplayConfig(0, nullptr, 0, nullptr,
+                             SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+          }
+        }
+        return false;
       })) {
     SetError(error, cloned ? "usbmmidd_target_cloned"
                            : "usbmmidd_device_not_active");
@@ -2366,6 +2414,7 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
 
   const bool has_local_priv = HasLocalProvisioningPrivileges();
   const uint32_t current_pid = static_cast<uint32_t>(GetCurrentProcessId());
+  std::optional<TargetSet> pre_plug_targets = ConnectedUsbmmiddTargets();
 
   ExtendedDisplayRecoveryRecord recovery{};
   recovery.version = kExtendedDisplayRecoveryVersion;
@@ -2374,9 +2423,32 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
   recovery.via_helper = !has_local_priv;
 
   auto write_recovery = [&]() {
-    if (!recovery_path.empty() &&
-        !WriteExtendedDisplayRecoveryRecord(recovery_path, recovery,
-                                            request.recovery_io)) {
+    if (recovery_path.empty()) return;
+    nlohmann::json payload = nlohmann::json::parse(
+        SerializeExtendedDisplayRecoveryRecord(recovery), nullptr, false);
+    if (!payload.is_object()) {
+      LOG_WARN("usbmmidd: failed to encode extended display recovery payload");
+      return;
+    }
+    if (pre_plug_targets.has_value()) {
+      nlohmann::json prev_arr = nlohmann::json::array();
+      for (const auto& t : *pre_plug_targets) {
+        prev_arr.push_back({
+            {"luid_high", static_cast<int32_t>(std::get<0>(t))},
+            {"luid_low", static_cast<uint32_t>(std::get<1>(t))},
+            {"target_id", static_cast<uint32_t>(std::get<2>(t))},
+        });
+      }
+      payload["has_previous_targets"] = true;
+      payload["previous_targets"] = std::move(prev_arr);
+    }
+    const std::string encoded = payload.dump();
+    const bool ok =
+        request.recovery_io.write
+            ? request.recovery_io.write(recovery_path, encoded)
+            : extended_topology_detail::WritePrivateExtendedRecoveryFile(
+                  recovery_path, encoded);
+    if (!ok) {
       LOG_WARN("usbmmidd: failed to persist extended display recovery file");
     }
   };
@@ -2530,7 +2602,12 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
     outcome.handle.target = st.extended_target;
   }
 
-  // Update recovery file with confirmed CCD target identity.
+  // Update recovery file with confirmed CCD target identity and exact pre-plug
+  // target set so crash recovery respects LIFO ordering and never unplugs a
+  // pre-existing user virtual display.
+  if (outcome.handle.local_plug.previous.has_value()) {
+    pre_plug_targets = outcome.handle.local_plug.previous;
+  }
   if (outcome.handle.target.Valid()) {
     recovery.target_luid_high =
         static_cast<int32_t>(outcome.handle.target.adapter_luid_high);
@@ -2864,18 +2941,54 @@ ExtendedDisplayRecoveryCleanupResult CleanupStaleExtendedDisplayRecovery(
                                          : recovery_file_path;
   if (path.empty()) return result;
 
-  ExtendedDisplayRecoveryRecord record{};
-  bool file_present = false;
-  const bool parsed = ReadExtendedDisplayRecoveryRecord(
-      path, &record, &file_present, recovery_io);
-  if (!file_present) return result;
+  std::error_code exists_ec;
+  if (!std::filesystem::exists(path, exists_ec)) return result;
   result.found_record = true;
 
+  const std::optional<std::string> raw_record =
+      recovery_io.read
+          ? recovery_io.read(path)
+          : extended_topology_detail::ReadPrivateExtendedRecoveryFile(path);
+  ExtendedDisplayRecoveryRecord record{};
+  const bool parsed = raw_record.has_value() &&
+                      ParseExtendedDisplayRecoveryRecord(*raw_record, &record);
   if (!parsed) {
     LOG_WARN("usbmmidd: removing corrupt extended display recovery record");
     RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
     result.error = "invalid_recovery_record";
     return result;
+  }
+
+  std::optional<TargetSet> persisted_previous_targets;
+  if (raw_record.has_value() &&
+      IsJsonNestingWithinLimit(*raw_record, 16)) {
+    const auto parsed_json =
+        nlohmann::json::parse(*raw_record, nullptr, false);
+    if (parsed_json.is_object() &&
+        parsed_json.value("has_previous_targets", false) &&
+        parsed_json.contains("previous_targets") &&
+        parsed_json["previous_targets"].is_array() &&
+        parsed_json["previous_targets"].size() <= 16) {
+      TargetSet prev_set;
+      bool array_valid = true;
+      for (const auto& item : parsed_json["previous_targets"]) {
+        if (!item.is_object() || !item.contains("luid_high") ||
+            !item.contains("luid_low") || !item.contains("target_id") ||
+            !item["luid_high"].is_number_integer() ||
+            !item["luid_low"].is_number_unsigned() ||
+            !item["target_id"].is_number_unsigned()) {
+          array_valid = false;
+          break;
+        }
+        prev_set.emplace(
+            static_cast<LONG>(item["luid_high"].get<int32_t>()),
+            static_cast<DWORD>(item["luid_low"].get<uint32_t>()),
+            static_cast<UINT32>(item["target_id"].get<uint32_t>()));
+      }
+      if (array_valid) {
+        persisted_previous_targets = std::move(prev_set);
+      }
+    }
   }
 
   if (IsWindowsProcessStillAlive(static_cast<DWORD>(record.owner_pid))) {
@@ -2937,9 +3050,23 @@ ExtendedDisplayRecoveryCleanupResult CleanupStaleExtendedDisplayRecovery(
       return result;
     }
     UsbmmiddPlug recovered_owner;
-    TargetSet previous = *connected;
-    previous.erase(recorded_target);
-    recovered_owner.previous = std::move(previous);
+    if (persisted_previous_targets.has_value()) {
+      // Enforce true LIFO validation against the exact pre-plug target set
+      // recorded before insertion; never fabricate previous from *connected.
+      recovered_owner.previous = *persisted_previous_targets;
+    } else if (connected->size() == 1) {
+      // Legacy recovery record without previous_targets is unambiguous only
+      // when our recorded target is the sole active usbmmidd display.
+      recovered_owner.previous = TargetSet{};
+    } else {
+      LOG_WARN("usbmmidd: skipping stale extended display auto-unplug for "
+               "exited pid={} because {} virtual monitors exist without "
+               "persisted previous_targets",
+               record.owner_pid, connected->size());
+      RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+      result.error = "usbmmidd_previous_targets_missing";
+      return result;
+    }
     recovered_owner.added = recorded_target;
     std::string release_err;
     if (ReleaseUsbmmiddDisplays(1, &release_err, &recovered_owner)) {

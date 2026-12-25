@@ -6,9 +6,13 @@
 
 #include "privacy_display_off.h"
 
+#include <aclapi.h>
+#include <sddl.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -26,6 +30,105 @@ constexpr wchar_t kIsolationEvent[] = L"Local\\CrossDeck.PrivacyIsolatedOutput";
 constexpr wchar_t kRestoreAllowed[] = L"Local\\CrossDeck.PrivacyRestoreAllowed";
 constexpr wchar_t kRenewRestoreHold[] = L"Local\\CrossDeck.PrivacyRenewRestoreHold";
 constexpr UINT32 kSuppliedPaths = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE;
+
+bool IsAdminOrSystemToken() {
+  BYTE sid[SECURITY_MAX_SID_SIZE]{};
+  DWORD size = sizeof(sid);
+  BOOL member = FALSE;
+  if (CreateWellKnownSid(WinLocalSystemSid, nullptr, sid, &size) &&
+      CheckTokenMembership(nullptr, sid, &member) && member) {
+    return true;
+  }
+  size = sizeof(sid);
+  member = FALSE;
+  return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, sid, &size) &&
+         CheckTokenMembership(nullptr, sid, &member) && member;
+}
+
+bool CurrentTokenUserSid(std::vector<BYTE>& out) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+  DWORD needed = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+  if (needed == 0) {
+    CloseHandle(token);
+    return false;
+  }
+  std::vector<BYTE> buffer(needed);
+  const bool ok =
+      GetTokenInformation(token, TokenUser, buffer.data(), needed, &needed) !=
+      FALSE;
+  CloseHandle(token);
+  if (!ok) return false;
+  const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+  if (!user->User.Sid) return false;
+  const DWORD sid_len = GetLengthSid(user->User.Sid);
+  out.resize(sid_len);
+  return CopySid(sid_len, out.data(), user->User.Sid) != FALSE;
+}
+
+struct ScopedSecurityDescriptor {
+  PSECURITY_DESCRIPTOR value = nullptr;
+  SECURITY_ATTRIBUTES attrs{sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
+
+  bool InitForPrivacyLocalObject() {
+    std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+    if (!IsAdminOrSystemToken()) {
+      std::vector<BYTE> user_sid;
+      if (CurrentTokenUserSid(user_sid)) {
+        LPWSTR sid_str = nullptr;
+        if (ConvertSidToStringSidW(user_sid.data(), &sid_str) && sid_str) {
+          sddl += L"(A;;GA;;;" + std::wstring(sid_str) + L")";
+          LocalFree(sid_str);
+        }
+      }
+    }
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &value, nullptr)) {
+      return false;
+    }
+    attrs.lpSecurityDescriptor = value;
+    return true;
+  }
+
+  ~ScopedSecurityDescriptor() {
+    if (value) LocalFree(value);
+  }
+};
+
+bool IsTrustedPrivacyLocalObjectOwner(HANDLE handle,
+                                      bool allow_winsta_user_when_elevated) {
+  if (!handle) return false;
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD rc = GetSecurityInfo(handle, SE_KERNEL_OBJECT,
+                                   OWNER_SECURITY_INFORMATION, &owner, nullptr,
+                                   nullptr, nullptr, &sd);
+  bool trusted = false;
+  if (rc == ERROR_SUCCESS && owner != nullptr) {
+    if (IsWellKnownSid(owner, WinLocalSystemSid) != FALSE ||
+        IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != FALSE) {
+      trusted = true;
+    } else if (!IsAdminOrSystemToken()) {
+      std::vector<BYTE> user_sid;
+      if (CurrentTokenUserSid(user_sid)) {
+        trusted = EqualSid(owner, user_sid.data()) != FALSE;
+      }
+    } else if (allow_winsta_user_when_elevated) {
+      // Persistent SYSTEM host may coordinate restore holds with an active
+      // interactive user GUI in the same window station.
+      alignas(SID) BYTE winsta_sid[SECURITY_MAX_SID_SIZE]{};
+      DWORD size = 0;
+      if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_USER_SID,
+                                    winsta_sid, sizeof(winsta_sid), &size) &&
+          size > 0) {
+        trusted = EqualSid(owner, winsta_sid) != FALSE;
+      }
+    }
+  }
+  if (sd) LocalFree(sd);
+  return trusted;
+}
 
 bool SameTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& a, const DISPLAYCONFIG_PATH_TARGET_INFO& b) {
   return a.id == b.id && a.adapterId.LowPart == b.adapterId.LowPart &&
@@ -569,24 +672,27 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
 }  // namespace
 
 PrivacyOutputState GetWindowsPrivacyOutputState() {
-  Handle state{OpenEventW(SYNCHRONIZE, FALSE, kIsolationEvent)};
-  if (!state.value) return PrivacyOutputState::inactive;
+  Handle state{OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, kIsolationEvent)};
+  if (!state.value || !IsTrustedPrivacyLocalObjectOwner(state.value, true))
+    return PrivacyOutputState::inactive;
   return WaitForSingleObject(state.value, 0) == WAIT_OBJECT_0
       ? PrivacyOutputState::isolated : PrivacyOutputState::transitioning;
 }
 
 bool IsWindowsPrivacyHardwareDisplayOffActive() {
-  Handle state{OpenEventW(SYNCHRONIZE, FALSE,
+  Handle state{OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE,
                           privacy_ddcci_detail::kPrivacyHardwareDisplayOffEvent)};
   return state.value != nullptr &&
+         IsTrustedPrivacyLocalObjectOwner(state.value, true) &&
          WaitForSingleObject(state.value, 0) == WAIT_OBJECT_0;
 }
 
 std::shared_ptr<void> HoldWindowsPrivacyDisplayRestore() {
   // The persistent host may be locking on behalf of the GUI that owns the guard.
-  HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, kRestoreAllowed);
+  HANDLE event =
+      OpenEventW(EVENT_MODIFY_STATE | READ_CONTROL, FALSE, kRestoreAllowed);
   if (!event) return {};
-  if (!ResetEvent(event)) {
+  if (!IsTrustedPrivacyLocalObjectOwner(event, true) || !ResetEvent(event)) {
     CloseHandle(event);
     return {};
   }
@@ -597,8 +703,10 @@ std::shared_ptr<void> HoldWindowsPrivacyDisplayRestore() {
 }
 
 bool RenewWindowsPrivacyDisplayRestoreHold() {
-  Handle renew{OpenEventW(EVENT_MODIFY_STATE, FALSE, kRenewRestoreHold)};
-  return renew.value && SetEvent(renew.value);
+  Handle renew{
+      OpenEventW(EVENT_MODIFY_STATE | READ_CONTROL, FALSE, kRenewRestoreHold)};
+  return renew.value && IsTrustedPrivacyLocalObjectOwner(renew.value, true) &&
+         SetEvent(renew.value);
 }
 
 int RunWindowsPrivacyDisplayGuard(int argc, char** argv) {
@@ -612,16 +720,27 @@ int RunWindowsPrivacyDisplayGuard(int argc, char** argv) {
   HANDLE restored_event = ParseHandle(argv[5]);
   if (!ready || !restored_event || WaitForMultipleObjects(2, watched, FALSE, 0) != WAIT_TIMEOUT)
     return ERROR_INVALID_HANDLE;
-  Handle owner{CreateMutexW(nullptr, TRUE, L"Local\\CrossDeck.PrivacyDisplayOff")};
-  if (!owner.value || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_BUSY;
+  ScopedSecurityDescriptor local_sd;
+  if (!local_sd.InitForPrivacyLocalObject()) return GetLastError();
+  Handle owner{
+      CreateMutexW(&local_sd.attrs, TRUE, L"Local\\CrossDeck.PrivacyDisplayOff")};
+  if (!owner.value || GetLastError() == ERROR_ALREADY_EXISTS ||
+      !IsTrustedPrivacyLocalObjectOwner(owner.value, false))
+    return ERROR_BUSY;
   Layout original;
   if (!original.Read()) return ERROR_BAD_CONFIGURATION;
-  Handle state{CreateEventW(nullptr, TRUE, FALSE, kIsolationEvent)};
-  if (!state.value || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_BUSY;
-  Handle restore{CreateEventW(nullptr, TRUE, TRUE, kRestoreAllowed)};
-  if (!restore.value || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_BUSY;
-  Handle renew{CreateEventW(nullptr, FALSE, FALSE, kRenewRestoreHold)};
-  if (!renew.value || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_BUSY;
+  Handle state{CreateEventW(&local_sd.attrs, TRUE, FALSE, kIsolationEvent)};
+  if (!state.value || GetLastError() == ERROR_ALREADY_EXISTS ||
+      !IsTrustedPrivacyLocalObjectOwner(state.value, false))
+    return ERROR_BUSY;
+  Handle restore{CreateEventW(&local_sd.attrs, TRUE, TRUE, kRestoreAllowed)};
+  if (!restore.value || GetLastError() == ERROR_ALREADY_EXISTS ||
+      !IsTrustedPrivacyLocalObjectOwner(restore.value, false))
+    return ERROR_BUSY;
+  Handle renew{CreateEventW(&local_sd.attrs, FALSE, FALSE, kRenewRestoreHold)};
+  if (!renew.value || GetLastError() == ERROR_ALREADY_EXISTS ||
+      !IsTrustedPrivacyLocalObjectOwner(renew.value, false))
+    return ERROR_BUSY;
   ScopedWindowsPhysicalCoordinates coordinates;
   std::vector<MaximizedWindow> maximized;
   if (coordinates.active())

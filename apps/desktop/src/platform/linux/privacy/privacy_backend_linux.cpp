@@ -7,11 +7,12 @@
 #ifndef _PRIVACY_BACKEND_LINUX_H_
 #define _PRIVACY_BACKEND_LINUX_H_
 
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -29,6 +30,60 @@ extern char** environ;
 namespace crossdesk {
 namespace {
 using Clock = std::chrono::steady_clock;
+
+// Async-signal-safe descriptor cleanup after fork() so third-party sockets or
+// files lacking FD_CLOEXEC are never inherited by the privacy guard process.
+struct LinuxDirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[];
+};
+
+bool ParseNonNegativeFd(const char* name, int& out_fd) noexcept {
+  if (!name || !*name) return false;
+  int value = 0;
+  for (const char* p = name; *p; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    if (value > 10000000) return false;
+    value = value * 10 + (*p - '0');
+  }
+  out_fd = value;
+  return true;
+}
+
+void CloseInheritedDescriptorsAfterFork(int keep_fd) noexcept {
+  const int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    alignas(8) char buffer[4096];
+    for (;;) {
+      const long bytes =
+          syscall(SYS_getdents64, dir_fd, buffer, sizeof(buffer));
+      if (bytes <= 0) break;
+      long offset = 0;
+      while (offset < bytes) {
+        const auto* entry =
+            reinterpret_cast<const LinuxDirent64*>(buffer + offset);
+        if (entry->d_reclen == 0) break;
+        int fd = -1;
+        if (ParseNonNegativeFd(entry->d_name, fd) && fd > STDERR_FILENO &&
+            fd != keep_fd && fd != dir_fd) {
+          close(fd);
+        }
+        offset += entry->d_reclen;
+      }
+    }
+    close(dir_fd);
+    return;
+  }
+
+  long max_fd = sysconf(_SC_OPEN_MAX);
+  if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+  for (int fd = STDERR_FILENO + 1; fd < static_cast<int>(max_fd); ++fd) {
+    if (fd != keep_fd) close(fd);
+  }
+}
 
 class LinuxPrivacyBackend final : public PrivacyBackend {
  public:
@@ -195,33 +250,33 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
       failure_ = "Cannot create Linux privacy guard socket";
       return false;
     }
-    posix_spawn_file_actions_t actions;
-    int result = posix_spawn_file_actions_init(&actions);
-    if (result == 0) {
-      // Close the parent end first: it may occupy the guard's destination fd.
-      result = posix_spawn_file_actions_addclose(&actions, sockets[0]);
-      if (result == 0)
-        result = posix_spawn_file_actions_adddup2(&actions, sockets[1],
-                                                  kLinuxPrivacyGuardSocket);
-      if (result == 0 && sockets[1] != kLinuxPrivacyGuardSocket)
-        result = posix_spawn_file_actions_addclose(&actions, sockets[1]);
-      if (result == 0) {
-        char executable[] = "/proc/self/exe";
-        char* args[] = {executable,
-                        const_cast<char*>(kLinuxPrivacyGuardArgument), nullptr};
-        result =
-            posix_spawn(&child_, executable, &actions, nullptr, args, environ);
-      }
-      posix_spawn_file_actions_destroy(&actions);
-    }
-    close(sockets[1]);
-    if (result != 0) {
+    char executable[] = "/proc/self/exe";
+    char* args[] = {executable,
+                    const_cast<char*>(kLinuxPrivacyGuardArgument), nullptr};
+    const pid_t pid = fork();
+    if (pid < 0) {
+      const int err = errno;
       close(sockets[0]);
+      close(sockets[1]);
       child_ = -1;
       failure_ = std::string("Cannot start Linux privacy guard: ") +
-                 std::strerror(result);
+                 std::strerror(err);
       return false;
     }
+    if (pid == 0) {
+      close(sockets[0]);
+      if (sockets[1] != kLinuxPrivacyGuardSocket) {
+        if (dup2(sockets[1], kLinuxPrivacyGuardSocket) < 0) _exit(127);
+        close(sockets[1]);
+      } else {
+        if (fcntl(kLinuxPrivacyGuardSocket, F_SETFD, 0) < 0) _exit(127);
+      }
+      CloseInheritedDescriptorsAfterFork(kLinuxPrivacyGuardSocket);
+      execve(executable, args, environ);
+      _exit(127);
+    }
+    child_ = pid;
+    close(sockets[1]);
     socket_ = sockets[0];
     reply_ = {};
     discovered_ = false;

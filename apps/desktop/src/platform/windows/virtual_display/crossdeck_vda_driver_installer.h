@@ -88,6 +88,11 @@ struct CrossDeckVdaPackage {
 // clang-format off
 #include <Windows.h>
 #include <SetupAPI.h>
+#include <Softpub.h>
+#include <WinTrust.h>
+#include <aclapi.h>
+#include <mscat.h>
+#include <sddl.h>
 #include <wincrypt.h>
 // clang-format on
 
@@ -121,6 +126,38 @@ using CertAddEncodedCertificateToStoreFn = BOOL(WINAPI*)(
     PCCERT_CONTEXT* ppCertContext);
 using CertDeleteCertificateFromStoreFn =
     BOOL(WINAPI*)(PCCERT_CONTEXT pCertContext);
+using CryptQueryObjectFn = BOOL(WINAPI*)(
+    DWORD dwObjectType, const void* pvObject, DWORD dwExpectedContentTypeFlags,
+    DWORD dwExpectedFormatTypeFlags, DWORD dwFlags,
+    DWORD* pdwMsgAndCertEncodingType, DWORD* pdwContentType,
+    DWORD* pdwFormatType, HCERTSTORE* phCertStore, HCRYPTMSG* phMsg,
+    const void** ppvContext);
+using CryptMsgGetParamFn = BOOL(WINAPI*)(HCRYPTMSG hCryptMsg,
+                                         DWORD dwParamType, DWORD dwIndex,
+                                         void* pvData, DWORD* pcbData);
+using CryptMsgCloseFn = BOOL(WINAPI*)(HCRYPTMSG hCryptMsg);
+
+using WinVerifyTrustFn = LONG(WINAPI*)(HWND hwnd, GUID* pgActionID,
+                                       LPVOID pWVTData);
+using CryptCATOpenFn = HANDLE(WINAPI*)(LPWSTR pwszFileName, DWORD fdwOpenFlags,
+                                       HCRYPTPROV hProv, DWORD dwPublicVersion,
+                                       DWORD dwEncodingType);
+using CryptCATCloseFn = BOOL(WINAPI*)(HANDLE hCatalog);
+using CryptCATGetMemberInfoFn = CRYPTCATMEMBER*(WINAPI*)(HANDLE hCatalog,
+                                                         LPWSTR pwszReferenceTag);
+using CryptCATAdminAcquireContextFn = BOOL(WINAPI*)(HCATADMIN* phCatAdmin,
+                                                    const GUID* pgSubsystem,
+                                                    DWORD dwFlags);
+using CryptCATAdminAcquireContext2Fn = BOOL(WINAPI*)(
+    HCATADMIN* phCatAdmin, const GUID* pgSubsystem, PCWSTR pwszHashAlgorithm,
+    PCCERT_STRONG_SIGN_PARA pStrongHashPolicy, DWORD dwFlags);
+using CryptCATAdminReleaseContextFn = BOOL(WINAPI*)(HCATADMIN hCatAdmin,
+                                                    DWORD dwFlags);
+using CryptCATAdminCalcHashFromFileHandleFn = BOOL(WINAPI*)(
+    HANDLE hFile, DWORD* pcbHash, BYTE* pbHash, DWORD dwFlags);
+using CryptCATAdminCalcHashFromFileHandle2Fn = BOOL(WINAPI*)(
+    HCATADMIN hCatAdmin, HANDLE hFile, DWORD* pcbHash, BYTE* pbHash,
+    DWORD dwFlags);
 
 using DiInstallDriverWFn = BOOL(WINAPI*)(HWND hwndParent, LPCWSTR InfPath,
                                          DWORD Flags, PBOOL NeedReboot);
@@ -155,6 +192,7 @@ inline constexpr DWORD kCrSuccess = 0x00000000u;
 
 struct DynamicWin32Apis {
   HMODULE crypt32 = nullptr;
+  HMODULE wintrust = nullptr;
   HMODULE newdev = nullptr;
   HMODULE cfgmgr32 = nullptr;
 
@@ -166,6 +204,19 @@ struct DynamicWin32Apis {
   CertFindCertificateInStoreFn cert_find_in_store = nullptr;
   CertAddEncodedCertificateToStoreFn cert_add_encoded = nullptr;
   CertDeleteCertificateFromStoreFn cert_delete_from_store = nullptr;
+  CryptQueryObjectFn crypt_query_object = nullptr;
+  CryptMsgGetParamFn crypt_msg_get_param = nullptr;
+  CryptMsgCloseFn crypt_msg_close = nullptr;
+
+  WinVerifyTrustFn win_verify_trust = nullptr;
+  CryptCATOpenFn crypt_cat_open = nullptr;
+  CryptCATCloseFn crypt_cat_close = nullptr;
+  CryptCATGetMemberInfoFn crypt_cat_get_member_info = nullptr;
+  CryptCATAdminAcquireContextFn crypt_cat_admin_acquire = nullptr;
+  CryptCATAdminAcquireContext2Fn crypt_cat_admin_acquire2 = nullptr;
+  CryptCATAdminReleaseContextFn crypt_cat_admin_release = nullptr;
+  CryptCATAdminCalcHashFromFileHandleFn crypt_cat_calc_hash = nullptr;
+  CryptCATAdminCalcHashFromFileHandle2Fn crypt_cat_calc_hash2 = nullptr;
 
   DiInstallDriverWFn di_install_driver = nullptr;
   DiUninstallDeviceFn di_uninstall_device = nullptr;
@@ -196,10 +247,50 @@ struct DynamicWin32Apis {
         GetProcAddress(crypt32, "CertAddEncodedCertificateToStore"));
     cert_delete_from_store = reinterpret_cast<CertDeleteCertificateFromStoreFn>(
         GetProcAddress(crypt32, "CertDeleteCertificateFromStore"));
+    crypt_query_object = reinterpret_cast<CryptQueryObjectFn>(
+        GetProcAddress(crypt32, "CryptQueryObject"));
+    crypt_msg_get_param = reinterpret_cast<CryptMsgGetParamFn>(
+        GetProcAddress(crypt32, "CryptMsgGetParam"));
+    crypt_msg_close = reinterpret_cast<CryptMsgCloseFn>(
+        GetProcAddress(crypt32, "CryptMsgClose"));
     return cert_create_context != nullptr && cert_free_context != nullptr &&
            cert_get_property != nullptr && cert_open_store != nullptr &&
            cert_close_store != nullptr && cert_find_in_store != nullptr &&
-           cert_add_encoded != nullptr && cert_delete_from_store != nullptr;
+           cert_add_encoded != nullptr && cert_delete_from_store != nullptr &&
+           crypt_query_object != nullptr && crypt_msg_get_param != nullptr &&
+           crypt_msg_close != nullptr;
+  }
+
+  bool LoadWintrust() {
+    if (wintrust == nullptr) {
+      wintrust = LoadLibraryExW(L"Wintrust.dll", nullptr,
+                                LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (wintrust == nullptr) return false;
+    win_verify_trust = reinterpret_cast<WinVerifyTrustFn>(
+        GetProcAddress(wintrust, "WinVerifyTrust"));
+    crypt_cat_open = reinterpret_cast<CryptCATOpenFn>(
+        GetProcAddress(wintrust, "CryptCATOpen"));
+    crypt_cat_close = reinterpret_cast<CryptCATCloseFn>(
+        GetProcAddress(wintrust, "CryptCATClose"));
+    crypt_cat_get_member_info = reinterpret_cast<CryptCATGetMemberInfoFn>(
+        GetProcAddress(wintrust, "CryptCATGetMemberInfo"));
+    crypt_cat_admin_acquire = reinterpret_cast<CryptCATAdminAcquireContextFn>(
+        GetProcAddress(wintrust, "CryptCATAdminAcquireContext"));
+    crypt_cat_admin_acquire2 = reinterpret_cast<CryptCATAdminAcquireContext2Fn>(
+        GetProcAddress(wintrust, "CryptCATAdminAcquireContext2"));
+    crypt_cat_admin_release = reinterpret_cast<CryptCATAdminReleaseContextFn>(
+        GetProcAddress(wintrust, "CryptCATAdminReleaseContext"));
+    crypt_cat_calc_hash =
+        reinterpret_cast<CryptCATAdminCalcHashFromFileHandleFn>(
+            GetProcAddress(wintrust, "CryptCATAdminCalcHashFromFileHandle"));
+    crypt_cat_calc_hash2 =
+        reinterpret_cast<CryptCATAdminCalcHashFromFileHandle2Fn>(
+            GetProcAddress(wintrust, "CryptCATAdminCalcHashFromFileHandle2"));
+    return win_verify_trust != nullptr && crypt_cat_open != nullptr &&
+           crypt_cat_close != nullptr && crypt_cat_get_member_info != nullptr &&
+           crypt_cat_admin_acquire != nullptr &&
+           crypt_cat_admin_release != nullptr && crypt_cat_calc_hash != nullptr;
   }
 
   bool LoadNewdev() {
@@ -233,6 +324,7 @@ struct DynamicWin32Apis {
   ~DynamicWin32Apis() {
     if (cfgmgr32 != nullptr) FreeLibrary(cfgmgr32);
     if (newdev != nullptr) FreeLibrary(newdev);
+    if (wintrust != nullptr) FreeLibrary(wintrust);
     if (crypt32 != nullptr) FreeLibrary(crypt32);
   }
 };
@@ -341,13 +433,456 @@ inline bool ReadInstalledDevnodeDriverVersion(HDEVINFO device_info,
   return ParseDriverVersionQuad(NarrowWide(ver_buf), packed_out);
 }
 
+inline bool IsAdminOrSystemSid(PSID sid) {
+  return sid != nullptr &&
+         (IsWellKnownSid(sid, WinLocalSystemSid) != FALSE ||
+          IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != FALSE);
+}
+
+inline bool VerifyKernelObjectOwnedByAdminOrSystem(HANDLE handle) {
+  if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return false;
+  PSID owner_sid = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD rc = GetSecurityInfo(handle, SE_KERNEL_OBJECT,
+                                   OWNER_SECURITY_INFORMATION, &owner_sid,
+                                   nullptr, nullptr, nullptr, &sd);
+  const bool ok = (rc == ERROR_SUCCESS) && IsAdminOrSystemSid(owner_sid);
+  if (sd != nullptr) LocalFree(sd);
+  return ok;
+}
+
+inline bool VerifyDirectoryHandleProtectedAdminOrSystem(HANDLE dir_handle) {
+  if (dir_handle == nullptr || dir_handle == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(dir_handle, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+    return false;
+  }
+  PSID owner_sid = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD rc = GetSecurityInfo(
+      dir_handle, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner_sid,
+      nullptr, nullptr, nullptr, &sd);
+  if (rc != ERROR_SUCCESS || sd == nullptr) {
+    if (sd != nullptr) LocalFree(sd);
+    return false;
+  }
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  const bool ok = IsAdminOrSystemSid(owner_sid) &&
+                  GetSecurityDescriptorControl(sd, &control, &revision) != FALSE &&
+                  (control & SE_DACL_PROTECTED) != 0u;
+  LocalFree(sd);
+  return ok;
+}
+
+inline bool VerifyPathNonReparse(const std::filesystem::path& path,
+                                 bool expect_directory) {
+  const DWORD flags =
+      FILE_FLAG_OPEN_REPARSE_POINT |
+      (expect_directory ? FILE_FLAG_BACKUP_SEMANTICS : 0u);
+  HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, flags, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool ok =
+      GetFileInformationByHandle(handle, &info) != FALSE &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u &&
+      (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) ==
+       expect_directory);
+  CloseHandle(handle);
+  return ok;
+}
+
+inline bool CopyNonReparseFileToPrivateStaging(
+    const std::filesystem::path& source_path,
+    const std::filesystem::path& dest_path,
+    PSECURITY_DESCRIPTOR file_sd) {
+  HANDLE src = CreateFileW(source_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT |
+                               FILE_FLAG_SEQUENTIAL_SCAN,
+                           nullptr);
+  if (src == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  LARGE_INTEGER size{};
+  const bool src_ok =
+      GetFileInformationByHandle(src, &info) != FALSE &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u &&
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u &&
+      GetFileSizeEx(src, &size) != FALSE && size.QuadPart > 0 &&
+      size.QuadPart <= 32LL * 1024LL * 1024LL;
+  if (!src_ok) {
+    CloseHandle(src);
+    return false;
+  }
+
+  SECURITY_ATTRIBUTES sa{sizeof(sa), file_sd, FALSE};
+  HANDLE dst = CreateFileW(dest_path.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (dst == INVALID_HANDLE_VALUE) {
+    CloseHandle(src);
+    return false;
+  }
+
+  std::vector<BYTE> buffer(64u * 1024u);
+  bool ok = true;
+  LONGLONG remaining = size.QuadPart;
+  while (remaining > 0) {
+    DWORD read_bytes = 0u;
+    if (!ReadFile(src, buffer.data(), static_cast<DWORD>(buffer.size()),
+                  &read_bytes, nullptr)) {
+      ok = false;
+      break;
+    }
+    if (read_bytes == 0u) {
+      ok = false;
+      break;
+    }
+    DWORD offset = 0u;
+    while (offset < read_bytes) {
+      DWORD written = 0u;
+      if (!WriteFile(dst, buffer.data() + offset, read_bytes - offset, &written,
+                     nullptr) ||
+          written == 0u) {
+        ok = false;
+        break;
+      }
+      offset += written;
+    }
+    if (!ok) break;
+    remaining -= static_cast<LONGLONG>(read_bytes);
+  }
+  if (ok) ok = (FlushFileBuffers(dst) != FALSE);
+  CloseHandle(dst);
+  CloseHandle(src);
+  if (!ok) DeleteFileW(dest_path.c_str());
+  return ok;
+}
+
+class ScopedPrivateVdaStageDir {
+ public:
+  ScopedPrivateVdaStageDir() = default;
+  ScopedPrivateVdaStageDir(const ScopedPrivateVdaStageDir&) = delete;
+  ScopedPrivateVdaStageDir& operator=(const ScopedPrivateVdaStageDir&) = delete;
+
+  ~ScopedPrivateVdaStageDir() { Cleanup(); }
+
+  bool StagePackage(const CrossDeckVdaPackage& source,
+                    CrossDeckVdaPackage* staged_out, DWORD* err_out) {
+    if (err_out != nullptr) *err_out = ERROR_SUCCESS;
+    if (staged_out == nullptr) return false;
+    *staged_out = {};
+
+    // Reject reparse points on the source directory and every package file.
+    if (!VerifyPathNonReparse(source.directory, true) ||
+        !VerifyPathNonReparse(source.dll, false) ||
+        !VerifyPathNonReparse(source.inf, false) ||
+        !VerifyPathNonReparse(source.cat, false) ||
+        !VerifyPathNonReparse(source.cer, false)) {
+      if (err_out != nullptr) *err_out = ERROR_ACCESS_DENIED;
+      return false;
+    }
+
+    wchar_t win_dir[MAX_PATH] = {};
+    const UINT win_len = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    if (win_len == 0u || win_len >= MAX_PATH) {
+      if (err_out != nullptr) *err_out = ERROR_PATH_NOT_FOUND;
+      return false;
+    }
+    const std::filesystem::path base_root =
+        std::filesystem::path(win_dir) / L"Temp";
+    if (!VerifyPathNonReparse(base_root, true)) {
+      if (err_out != nullptr) *err_out = ERROR_ACCESS_DENIED;
+      return false;
+    }
+
+    // Exclusive SY/BA protected DACL for the private staging directory and files.
+    constexpr wchar_t kStageDirSddl[] =
+        L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
+    constexpr wchar_t kStageFileSddl[] = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+    PSECURITY_DESCRIPTOR dir_sd = nullptr;
+    PSECURITY_DESCRIPTOR file_sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kStageDirSddl, SDDL_REVISION_1, &dir_sd, nullptr) ||
+        !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kStageFileSddl, SDDL_REVISION_1, &file_sd, nullptr)) {
+      const DWORD err = GetLastError();
+      if (dir_sd != nullptr) LocalFree(dir_sd);
+      if (file_sd != nullptr) LocalFree(file_sd);
+      if (err_out != nullptr) *err_out = err;
+      return false;
+    }
+
+    SECURITY_ATTRIBUTES dir_sa{sizeof(dir_sa), dir_sd, FALSE};
+    bool created = false;
+    for (unsigned attempt = 0u; attempt < 32u; ++attempt) {
+      const std::wstring name =
+          L"CrossDeckVdaStage-" + std::to_wstring(GetCurrentProcessId()) +
+          L"-" + std::to_wstring(GetTickCount64()) + L"-" +
+          std::to_wstring(attempt);
+      const std::filesystem::path candidate = base_root / name;
+      if (CreateDirectoryW(candidate.c_str(), &dir_sa)) {
+        stage_dir_ = candidate;
+        created = true;
+        break;
+      }
+      if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+    }
+    LocalFree(dir_sd);
+    if (!created) {
+      const DWORD err = GetLastError();
+      LocalFree(file_sd);
+      if (err_out != nullptr) *err_out = err;
+      return false;
+    }
+
+    // Verify by handle that the created staging directory is non-reparse,
+    // protected-DACL, and owned by SY or BA.
+    HANDLE dir_handle = CreateFileW(
+        stage_dir_.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    const bool dir_verified =
+        dir_handle != INVALID_HANDLE_VALUE &&
+        VerifyDirectoryHandleProtectedAdminOrSystem(dir_handle);
+    if (dir_handle != INVALID_HANDLE_VALUE) CloseHandle(dir_handle);
+    if (!dir_verified) {
+      LocalFree(file_sd);
+      Cleanup();
+      if (err_out != nullptr) *err_out = ERROR_ACCESS_DENIED;
+      return false;
+    }
+
+    CrossDeckVdaPackage staged;
+    staged.directory = stage_dir_;
+    staged.cer = stage_dir_ / kCrossDeckVdaCerName;
+    staged.inf = stage_dir_ / kCrossDeckVdaInfName;
+    staged.cat = stage_dir_ / kCrossDeckVdaCatName;
+    staged.dll = stage_dir_ / kCrossDeckVdaDllName;
+
+    const bool copied =
+        CopyNonReparseFileToPrivateStaging(source.cer, staged.cer, file_sd) &&
+        CopyNonReparseFileToPrivateStaging(source.inf, staged.inf, file_sd) &&
+        CopyNonReparseFileToPrivateStaging(source.cat, staged.cat, file_sd) &&
+        CopyNonReparseFileToPrivateStaging(source.dll, staged.dll, file_sd);
+    LocalFree(file_sd);
+    if (!copied) {
+      const DWORD err = GetLastError();
+      Cleanup();
+      if (err_out != nullptr) {
+        *err_out = err != ERROR_SUCCESS ? err : ERROR_ACCESS_DENIED;
+      }
+      return false;
+    }
+
+    *staged_out = std::move(staged);
+    return true;
+  }
+
+  void Cleanup() {
+    if (stage_dir_.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove_all(stage_dir_, ec);
+    stage_dir_.clear();
+  }
+
+ private:
+  std::filesystem::path stage_dir_;
+};
+
+inline bool VerifyAuthenticodeSignerThumbprint(
+    const DynamicWin32Apis& apis, const std::filesystem::path& file_path) {
+  HCERTSTORE cert_store = nullptr;
+  HCRYPTMSG crypt_msg = nullptr;
+  DWORD encoding_type = 0u;
+  DWORD content_type = 0u;
+  DWORD format_type = 0u;
+  const std::wstring wide_path = file_path.wstring();
+  if (!apis.crypt_query_object(
+          CERT_QUERY_OBJECT_FILE, wide_path.c_str(),
+          CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED |
+              CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBEDDED,
+          CERT_QUERY_FORMAT_FLAG_BINARY, 0u, &encoding_type, &content_type,
+          &format_type, &cert_store, &crypt_msg, nullptr) ||
+      cert_store == nullptr || crypt_msg == nullptr) {
+    if (crypt_msg != nullptr) apis.crypt_msg_close(crypt_msg);
+    if (cert_store != nullptr) apis.cert_close_store(cert_store, 0u);
+    return false;
+  }
+
+  bool verified = false;
+  DWORD signer_size = 0u;
+  if (apis.crypt_msg_get_param(crypt_msg, CMSG_SIGNER_INFO_PARAM, 0u, nullptr,
+                               &signer_size) &&
+      signer_size >= sizeof(CMSG_SIGNER_INFO) && signer_size <= 1024u * 1024u) {
+    std::vector<BYTE> signer_buf(signer_size, 0u);
+    if (apis.crypt_msg_get_param(crypt_msg, CMSG_SIGNER_INFO_PARAM, 0u,
+                                 signer_buf.data(), &signer_size)) {
+      CMSG_SIGNER_INFO* signer_info =
+          reinterpret_cast<CMSG_SIGNER_INFO*>(signer_buf.data());
+      CERT_INFO cert_info{};
+      cert_info.Issuer = signer_info->Issuer;
+      cert_info.SerialNumber = signer_info->SerialNumber;
+      PCCERT_CONTEXT signer_cert = apis.cert_find_in_store(
+          cert_store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0u,
+          CERT_FIND_SUBJECT_CERT, &cert_info, nullptr);
+      if (signer_cert != nullptr) {
+        BYTE sha1[20] = {};
+        DWORD sha1_len = sizeof(sha1);
+        if (apis.cert_get_property(signer_cert, CERT_SHA1_HASH_PROP_ID, sha1,
+                                   &sha1_len) &&
+            VerifyCertSha1Thumbprint(sha1, sha1_len)) {
+          verified = true;
+        }
+        apis.cert_free_context(signer_cert);
+      }
+    }
+  }
+
+  apis.crypt_msg_close(crypt_msg);
+  apis.cert_close_store(cert_store, 0u);
+  return verified;
+}
+
+inline bool VerifyFileWinVerifyTrust(const DynamicWin32Apis& apis,
+                                     const std::filesystem::path& file_path,
+                                     LONG* trust_status_out) {
+  if (trust_status_out != nullptr) *trust_status_out = TRUST_E_NOSIGNATURE;
+  const std::wstring wide_path = file_path.wstring();
+  WINTRUST_FILE_INFO file_info{};
+  file_info.cbStruct = sizeof(file_info);
+  file_info.pcwszFilePath = wide_path.c_str();
+
+  WINTRUST_DATA wvt{};
+  wvt.cbStruct = sizeof(wvt);
+  wvt.dwUIChoice = WTD_UI_NONE;
+  wvt.fdwRevocationChecks = WTD_REVOKE_NONE;
+  wvt.dwUnionChoice = WTD_CHOICE_FILE;
+  wvt.pFile = &file_info;
+  wvt.dwStateAction = WTD_STATEACTION_VERIFY;
+  wvt.dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+  GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+  const LONG status = apis.win_verify_trust(
+      static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wvt);
+  wvt.dwStateAction = WTD_STATEACTION_CLOSE;
+  apis.win_verify_trust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wvt);
+  if (trust_status_out != nullptr) *trust_status_out = status;
+  return status == ERROR_SUCCESS;
+}
+
+inline std::wstring BytesToUpperHexWide(const BYTE* bytes, DWORD len) {
+  static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+  std::wstring out;
+  out.reserve(static_cast<size_t>(len) * 2u);
+  for (DWORD i = 0u; i < len; ++i) {
+    out.push_back(kHex[(bytes[i] >> 4u) & 0x0Fu]);
+    out.push_back(kHex[bytes[i] & 0x0Fu]);
+  }
+  return out;
+}
+
+inline bool VerifyFileHashInCatalog(const DynamicWin32Apis& apis,
+                                    const std::filesystem::path& cat_path,
+                                    const std::filesystem::path& member_path) {
+  HANDLE file = CreateFileW(member_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(file, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+    CloseHandle(file);
+    return false;
+  }
+
+  std::wstring cat_wide = cat_path.wstring();
+  HANDLE catalog = apis.crypt_cat_open(cat_wide.data(), CRYPTCAT_OPEN_EXISTING,
+                                       0u, 0u, 0u);
+  if (catalog == INVALID_HANDLE_VALUE || catalog == nullptr) {
+    CloseHandle(file);
+    return false;
+  }
+
+  auto check_hash_in_cat = [&](const std::vector<BYTE>& hash) -> bool {
+    if (hash.empty()) return false;
+    std::wstring tag =
+        BytesToUpperHexWide(hash.data(), static_cast<DWORD>(hash.size()));
+    return apis.crypt_cat_get_member_info(catalog, tag.data()) != nullptr;
+  };
+
+  bool matched = false;
+  GUID subsystem = DRIVER_ACTION_VERIFY;
+
+  // Try SHA-256 catalog hash first (modern Windows 10/11 Inf2Cat default).
+  if (apis.crypt_cat_admin_acquire2 != nullptr &&
+      apis.crypt_cat_calc_hash2 != nullptr) {
+    HCATADMIN cat_admin = nullptr;
+    if (apis.crypt_cat_admin_acquire2(&cat_admin, &subsystem, L"SHA256",
+                                      nullptr, 0u) &&
+        cat_admin != nullptr) {
+      DWORD hash_len = 0u;
+      apis.crypt_cat_calc_hash2(cat_admin, file, &hash_len, nullptr, 0u);
+      if (hash_len > 0u && hash_len <= 128u) {
+        std::vector<BYTE> hash(hash_len, 0u);
+        if (apis.crypt_cat_calc_hash2(cat_admin, file, &hash_len, hash.data(),
+                                      0u)) {
+          hash.resize(hash_len);
+          matched = check_hash_in_cat(hash);
+        }
+      }
+      apis.crypt_cat_admin_release(cat_admin, 0u);
+    }
+  }
+
+  // Fallback to SHA-1 catalog hash for legacy catalog digests.
+  if (!matched) {
+    HCATADMIN cat_admin = nullptr;
+    if (apis.crypt_cat_admin_acquire(&cat_admin, &subsystem, 0u) &&
+        cat_admin != nullptr) {
+      DWORD hash_len = 0u;
+      apis.crypt_cat_calc_hash(file, &hash_len, nullptr, 0u);
+      if (hash_len > 0u && hash_len <= 128u) {
+        std::vector<BYTE> hash(hash_len, 0u);
+        if (apis.crypt_cat_calc_hash(file, &hash_len, hash.data(), 0u)) {
+          hash.resize(hash_len);
+          matched = check_hash_in_cat(hash);
+        }
+      }
+      apis.crypt_cat_admin_release(cat_admin, 0u);
+    }
+  }
+
+  apis.crypt_cat_close(catalog);
+  CloseHandle(file);
+  return matched;
+}
+
 struct ScopedSetupMutex {
   HANDLE handle = nullptr;
   bool locked = false;
 
   bool Acquire(DWORD timeout_ms = 60000u) {
-    handle = CreateMutexW(nullptr, FALSE, kCrossDeckVdaSetupMutexName);
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+      return false;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    handle = CreateMutexW(&sa, FALSE, kCrossDeckVdaSetupMutexName);
+    LocalFree(sd);
     if (handle == nullptr) return false;
+    if (!VerifyKernelObjectOwnedByAdminOrSystem(handle)) {
+      CloseHandle(handle);
+      handle = nullptr;
+      return false;
+    }
     const DWORD wait = WaitForSingleObject(handle, timeout_ms);
     locked = (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED);
     return locked;
@@ -716,7 +1251,8 @@ inline CrossDeckVdaInstallResult InstallCrossDeckVdaDriver(
   }
 
   installer_detail::DynamicWin32Apis apis;
-  if (!apis.LoadCrypt32() || !apis.LoadNewdev() || !apis.LoadCfgMgr32()) {
+  if (!apis.LoadCrypt32() || !apis.LoadWintrust() || !apis.LoadNewdev() ||
+      !apis.LoadCfgMgr32()) {
     result.status = CrossDeckVdaInstallStatus::kFailed;
     result.win32_error = GetLastError();
     result.should_fallback_to_usbmmidd = true;
@@ -724,10 +1260,25 @@ inline CrossDeckVdaInstallResult InstallCrossDeckVdaDriver(
     return result;
   }
 
-  // Step 1: Anti-tampering SHA-1 verification of disk CrossDeckVda.cer against
-  // the compile-time pinned certificate thumbprint.
+  // Step 0: Reject reparse points and stage .cer/.inf/.cat/.dll into an
+  // exclusive SY/BA private directory so non-privileged processes cannot swap
+  // files between signature verification and DiInstallDriverW.
+  installer_detail::ScopedPrivateVdaStageDir private_stage;
+  CrossDeckVdaPackage staged_package;
+  DWORD stage_copy_err = ERROR_SUCCESS;
+  if (!private_stage.StagePackage(package, &staged_package, &stage_copy_err)) {
+    LOG_ERROR("CrossDeckVda: failed to stage package securely, err={}",
+              stage_copy_err);
+    result.status = CrossDeckVdaInstallStatus::kCertTampered;
+    result.win32_error = stage_copy_err;
+    result.error = "vda_private_staging_failed";
+    return result;
+  }
+
+  // Step 1: Anti-tampering SHA-1 verification of staged CrossDeckVda.cer and
+  // signer-thumbprint binding on staged CrossDeckVda.cat and CrossDeckVda.dll.
   std::vector<BYTE> cer_bytes;
-  if (!installer_detail::ReadFileBytes(package.cer, &cer_bytes)) {
+  if (!installer_detail::ReadFileBytes(staged_package.cer, &cer_bytes)) {
     result.status = CrossDeckVdaInstallStatus::kFailed;
     result.should_fallback_to_usbmmidd = true;
     result.error = "vda_cert_read_failed";
@@ -757,11 +1308,23 @@ inline CrossDeckVdaInstallResult InstallCrossDeckVdaDriver(
     result.error = "vda_cert_thumbprint_mismatch";
     return result;
   }
+  if (!installer_detail::VerifyAuthenticodeSignerThumbprint(
+          apis, staged_package.cat) ||
+      !installer_detail::VerifyAuthenticodeSignerThumbprint(
+          apis, staged_package.dll)) {
+    LOG_ERROR("CrossDeckVda: staged .cat/.dll signer thumbprint does not match "
+              "pinned certificate");
+    result.status = CrossDeckVdaInstallStatus::kCertTampered;
+    result.win32_error = ERROR_INVALID_DATA;
+    result.error = "vda_signer_thumbprint_mismatch";
+    return result;
+  }
 
   // Step 2: Idempotent fast path (zero flicker, zero reboot on upgrades when an
   // equal or newer healthy CrossDeckVda driver is already active).
   uint64_t bundled_version = 0u;
-  const std::string inf_text = installer_detail::ReadSmallTextFile(package.inf);
+  const std::string inf_text =
+      installer_detail::ReadSmallTextFile(staged_package.inf);
   ParseInfDriverVersionString(inf_text, &bundled_version);
   {
     bool exists = false;
@@ -829,9 +1392,41 @@ inline CrossDeckVdaInstallResult InstallCrossDeckVdaDriver(
   installer_detail::WriteRegString64(kCrossDeckVdaCertThumbprintValue,
                                      kCrossDeckVdaCertThumbprintWide);
 
-  // Step 4: Stage driver package into the Driver Store via DiInstallDriverW.
+  // Step 3.5: Cryptographically verify the staged .cat and .dll via
+  // WinVerifyTrust and confirm that the staged .inf and .dll file hashes are
+  // bound inside the verified catalog before calling DiInstallDriverW.
+  LONG cat_trust_status = TRUST_E_NOSIGNATURE;
+  LONG dll_trust_status = TRUST_E_NOSIGNATURE;
+  const bool cat_trust_ok = installer_detail::VerifyFileWinVerifyTrust(
+      apis, staged_package.cat, &cat_trust_status);
+  const bool dll_trust_ok = installer_detail::VerifyFileWinVerifyTrust(
+      apis, staged_package.dll, &dll_trust_status);
+  const bool inf_bound_ok = installer_detail::VerifyFileHashInCatalog(
+      apis, staged_package.cat, staged_package.inf);
+  const bool dll_bound_ok = installer_detail::VerifyFileHashInCatalog(
+      apis, staged_package.cat, staged_package.dll);
+  if (!cat_trust_ok || !dll_trust_ok || !inf_bound_ok || !dll_bound_ok) {
+    LOG_ERROR("CrossDeckVda: staged package signature/catalog verification "
+              "failed (cat_wvt=0x{:08X}, dll_wvt=0x{:08X}, inf_cat={}, "
+              "dll_cat={}); rolling back certificates",
+              static_cast<uint32_t>(cat_trust_status),
+              static_cast<uint32_t>(dll_trust_status), inf_bound_ok,
+              dll_bound_ok);
+    rollback_certs();
+    result.status = CrossDeckVdaInstallStatus::kCertTampered;
+    result.win32_error =
+        !cat_trust_ok
+            ? static_cast<uint32_t>(cat_trust_status)
+            : (!dll_trust_ok ? static_cast<uint32_t>(dll_trust_status)
+                             : ERROR_INVALID_DATA);
+    result.error = "vda_package_signature_verification_failed";
+    return result;
+  }
+
+  // Step 4: Stage verified driver package from the private SY/BA staging
+  // directory into the Driver Store via DiInstallDriverW.
   BOOL need_reboot_stage = FALSE;
-  const std::wstring inf_path = package.inf.wstring();
+  const std::wstring inf_path = staged_package.inf.wstring();
   if (!apis.di_install_driver(nullptr, inf_path.c_str(),
                               installer_detail::kDiirFlagForceInf,
                               &need_reboot_stage)) {

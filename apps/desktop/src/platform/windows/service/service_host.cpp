@@ -39,8 +39,10 @@
 #include "session_ui_processes.h"
 #include "secure_text_input.h"
 #include "unattended_config.h"
+#include "unattended_security.h"
 #include "shared_identity.h"
 #include "rdp_session_handoff.h"
+#include "../input/windows_input_marker.h"
 
 #define CROSSDESK_PIN_UNLOCK_POLICY_ONLY
 #include "session_helper_main.cpp"
@@ -60,6 +62,8 @@ constexpr char kTriggerOfficialUpdateCommandPrefix[] = "trigger-official-update:
 constexpr char kServiceUpdateStatusCommand[] = "update-status";
 constexpr char kServiceUpdateCancelCommand[] = "update-cancel";
 constexpr char kServiceUpdateAckRestartCommand[] = "update-ack-restart";
+constexpr char kInputMarkersCommand[] = "input-markers";
+constexpr char kSetInputMarkersCommandPrefix[] = "set-input-markers:";
 #if !(defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE)
 constexpr ULONGLONG kServiceUpdateCooldownMs = 3000;
 #endif
@@ -166,6 +170,29 @@ void InitializeServiceLogger() {
   });
 }
 
+bool VerifyKernelObjectOwnedByAdminOrSystem(HANDLE handle) {
+  if (!handle || handle == INVALID_HANDLE_VALUE) return false;
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD rc = GetSecurityInfo(handle, SE_KERNEL_OBJECT,
+                                   OWNER_SECURITY_INFORMATION, &owner, nullptr,
+                                   nullptr, nullptr, &sd);
+  const bool ok =
+      rc == ERROR_SUCCESS && owner != nullptr &&
+      (IsWellKnownSid(owner, WinLocalSystemSid) != FALSE ||
+       IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != FALSE);
+  if (sd) LocalFree(sd);
+  return ok;
+}
+
+bool MarkVerifiedHandleForDeletion(HANDLE file) {
+  // Delete in place on the verified handle via FileDispositionInfo rather than
+  // calling path-based DeleteFileW after closing, preventing NTFS junction TOCTOU.
+  FILE_DISPOSITION_INFO disposition{TRUE};
+  return SetFileInformationByHandle(file, FileDispositionInfo, &disposition,
+                                    sizeof(disposition)) != FALSE;
+}
+
 void LogAndConsumeLastServiceUpdateResult() {
   PWSTR program_data = nullptr;
   if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr,
@@ -181,33 +208,21 @@ void LogAndConsumeLastServiceUpdateResult() {
   if (dir_attrs == INVALID_FILE_ATTRIBUTES) {
     return;
   }
-  if ((dir_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-      (dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+  std::string dir_diag;
+  if (!unattended_detail::PreparePrivateDirectory(crossdeck_dir,
+                                                  /*create=*/false, &dir_diag)) {
     LOG_WARN(
         "Skipped last_service_update_result.json: unsafe ProgramData\\CrossDeck "
-        "directory attributes=0x{:x}",
-        dir_attrs);
+        "directory ({})",
+        dir_diag);
     return;
   }
 
   const std::filesystem::path result_path =
       crossdeck_dir / L"last_service_update_result.json";
-  const DWORD file_attrs = GetFileAttributesW(result_path.c_str());
-  if (file_attrs == INVALID_FILE_ATTRIBUTES) {
-    return;
-  }
-  if ((file_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-      (file_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-    LOG_WARN(
-        "Rejected last_service_update_result.json: reparse point or directory "
-        "(attrs=0x{:x})",
-        file_attrs);
-    return;
-  }
-
   HANDLE file = CreateFileW(
-      result_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-      nullptr, OPEN_EXISTING,
+      result_path.c_str(), GENERIC_READ | DELETE | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     const DWORD open_err = GetLastError();
@@ -219,12 +234,24 @@ void LogAndConsumeLastServiceUpdateResult() {
   }
 
   BY_HANDLE_FILE_INFORMATION file_info{};
+  PSID owner_sid = nullptr;
+  PSECURITY_DESCRIPTOR owner_sd = nullptr;
+  const bool owner_ok =
+      GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                      &owner_sid, nullptr, nullptr, nullptr, &owner_sd) ==
+          ERROR_SUCCESS &&
+      owner_sid != nullptr &&
+      (IsWellKnownSid(owner_sid, WinLocalSystemSid) != FALSE ||
+       IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid) != FALSE);
+  if (owner_sd) LocalFree(owner_sd);
+
   if (!GetFileInformationByHandle(file, &file_info) ||
       (file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-      (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      !owner_ok) {
     CloseHandle(file);
     LOG_WARN("Rejected last_service_update_result.json after open: unsafe file "
-             "attributes");
+             "attributes or owner");
     return;
   }
 
@@ -232,18 +259,15 @@ void LogAndConsumeLastServiceUpdateResult() {
   LARGE_INTEGER file_size{};
   if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart < 0 ||
       static_cast<uint64_t>(file_size.QuadPart) > kMaxBytes) {
-    CloseHandle(file);
     LOG_WARN("Ignored oversized or unreadable last_service_update_result.json "
              "(size={})",
              file_size.QuadPart);
-    if (!DeleteFileW(result_path.c_str())) {
-      const DWORD del_err = GetLastError();
-      if (del_err != ERROR_FILE_NOT_FOUND) {
-        LOG_WARN("Failed to delete oversized last_service_update_result.json, "
-                 "error={}",
-                 del_err);
-      }
+    if (!MarkVerifiedHandleForDeletion(file)) {
+      LOG_WARN("Failed to delete oversized last_service_update_result.json, "
+               "error={}",
+               GetLastError());
     }
+    CloseHandle(file);
     return;
   }
 
@@ -267,6 +291,11 @@ void LogAndConsumeLastServiceUpdateResult() {
       break;
     }
     raw.append(chunk, static_cast<size_t>(bytes_read));
+  }
+
+  if (!MarkVerifiedHandleForDeletion(file)) {
+    LOG_WARN("Failed to delete last_service_update_result.json, error={}",
+             GetLastError());
   }
   CloseHandle(file);
 
@@ -315,14 +344,6 @@ void LogAndConsumeLastServiceUpdateResult() {
             "stage={}, error={}, exit_code={}",
             timestamp_utc, target_version, stage, error, exit_code);
       }
-    }
-  }
-
-  if (!DeleteFileW(result_path.c_str())) {
-    const DWORD del_err = GetLastError();
-    if (del_err != ERROR_FILE_NOT_FOUND) {
-      LOG_WARN("Failed to delete last_service_update_result.json, error={}",
-               del_err);
     }
   }
 }
@@ -1261,6 +1282,8 @@ int CrossDeskServiceHost::RunInConsole() {
 }
 
 int CrossDeskServiceHost::InitializeRuntime() {
+  // Draw fresh CSPRNG input markers for this service lifetime before serving IPC.
+  (void)GetInjectedKeyboardInputMarker();
   LogAndConsumeLastServiceUpdateResult();
   if (IsUnattendedEnabled()) {
     std::string directory_diagnostic;
@@ -2217,7 +2240,15 @@ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
     return false;
   }
 
-  std::wstring stop_event_name = GetSessionHelperStopEventName(session_id);
+  std::wstring pipe_suffix;
+  if (!privacy_uiaccess_detail::CreateGuidString(&pipe_suffix)) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    session_helper_last_error_ = "create_helper_pipe_guid_failed";
+    session_helper_last_error_code_ = GetLastError();
+    return false;
+  }
+  const std::wstring stop_event_name =
+      GetSessionHelperStopEventName(session_id) + L"-" + pipe_suffix;
   KernelObjectSecurityAttributes event_security;
   if (!event_security.Initialize(kCrossDeskSessionHelperStopEventSddl)) {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2228,19 +2259,13 @@ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
 
   HANDLE stop_event_handle = CreateEventW(event_security.get(), TRUE, FALSE,
                                           stop_event_name.c_str());
-  if (stop_event_handle == nullptr) {
+  if (stop_event_handle == nullptr || GetLastError() == ERROR_ALREADY_EXISTS ||
+      !VerifyKernelObjectOwnedByAdminOrSystem(stop_event_handle)) {
+    const DWORD err = stop_event_handle ? ERROR_ACCESS_DENIED : GetLastError();
+    if (stop_event_handle) CloseHandle(stop_event_handle);
     std::lock_guard<std::mutex> lock(state_mutex_);
     session_helper_last_error_ = "create_helper_stop_event_failed";
-    session_helper_last_error_code_ = GetLastError();
-    return false;
-  }
-
-  std::wstring pipe_suffix;
-  if (!privacy_uiaccess_detail::CreateGuidString(&pipe_suffix)) {
-    CloseHandle(stop_event_handle);
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    session_helper_last_error_ = "create_helper_pipe_guid_failed";
-    session_helper_last_error_code_ = GetLastError();
+    session_helper_last_error_code_ = err;
     return false;
   }
   const std::wstring helper_pipe_name =
@@ -2348,7 +2373,15 @@ bool CrossDeskServiceHost::LaunchSecureInputHelper(
     return false;
   }
 
-  std::wstring stop_event_name = GetSecureInputHelperStopEventName(session_id);
+  std::wstring pipe_suffix;
+  if (!privacy_uiaccess_detail::CreateGuidString(&pipe_suffix)) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    secure_input_helper_last_error_ = "create_secure_input_pipe_guid_failed";
+    secure_input_helper_last_error_code_ = GetLastError();
+    return false;
+  }
+  const std::wstring stop_event_name =
+      GetSecureInputHelperStopEventName(session_id) + L"-" + pipe_suffix;
   KernelObjectSecurityAttributes event_security;
   if (!event_security.Initialize(kCrossDeskPrivilegedPipeSddl)) {
     std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2360,20 +2393,14 @@ bool CrossDeskServiceHost::LaunchSecureInputHelper(
 
   HANDLE stop_event_handle = CreateEventW(event_security.get(), TRUE, FALSE,
                                           stop_event_name.c_str());
-  if (stop_event_handle == nullptr) {
+  if (stop_event_handle == nullptr || GetLastError() == ERROR_ALREADY_EXISTS ||
+      !VerifyKernelObjectOwnedByAdminOrSystem(stop_event_handle)) {
+    const DWORD err = stop_event_handle ? ERROR_ACCESS_DENIED : GetLastError();
+    if (stop_event_handle) CloseHandle(stop_event_handle);
     std::lock_guard<std::mutex> lock(state_mutex_);
     secure_input_helper_last_error_ =
         "create_secure_input_helper_stop_event_failed";
-    secure_input_helper_last_error_code_ = GetLastError();
-    return false;
-  }
-
-  std::wstring pipe_suffix;
-  if (!privacy_uiaccess_detail::CreateGuidString(&pipe_suffix)) {
-    CloseHandle(stop_event_handle);
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    secure_input_helper_last_error_ = "create_secure_input_pipe_guid_failed";
-    secure_input_helper_last_error_code_ = GetLastError();
+    secure_input_helper_last_error_code_ = err;
     return false;
   }
   const std::wstring helper_pipe_name =
@@ -2748,9 +2775,50 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
                                            ? "update-cancel"
           : normalized == kServiceUpdateAckRestartCommand
                                            ? "update-ack-restart"
+          : normalized == kInputMarkersCommand
+                                           ? "input-markers"
+          : normalized.rfind(kSetInputMarkersCommandPrefix, 0) == 0
+                                           ? "set-input-markers"
                                            : "privileged-ipc");
       !denied.empty()) {
     return denied;
+  }
+  if (normalized == kInputMarkersCommand) {
+    return Json{
+        {"ok", true},
+        {"keyboard_marker",
+         static_cast<uint64_t>(GetInjectedKeyboardInputMarker())},
+        {"mouse_marker", static_cast<uint64_t>(GetInjectedMouseInputMarker())}}
+        .dump();
+  }
+  if (normalized.rfind(kSetInputMarkersCommandPrefix, 0) == 0) {
+    const std::string payload =
+        normalized.substr(sizeof(kSetInputMarkersCommandPrefix) - 1);
+    const size_t sep = payload.find(':');
+    if (sep == std::string::npos || sep == 0 || sep + 1 >= payload.size()) {
+      return BuildErrorJson("invalid_input_markers");
+    }
+    try {
+      size_t kb_end = 0;
+      size_t ms_end = 0;
+      const uint64_t kb =
+          std::stoull(payload.substr(0, sep), &kb_end, 16);
+      const uint64_t ms =
+          std::stoull(payload.substr(sep + 1), &ms_end, 16);
+      if (kb_end != sep || ms_end != payload.size() - (sep + 1) ||
+          !SetInjectedInputMarkers(static_cast<std::uintptr_t>(kb),
+                                   static_cast<std::uintptr_t>(ms))) {
+        return BuildErrorJson("invalid_input_markers");
+      }
+      return Json{{"ok", true},
+                  {"keyboard_marker",
+                   static_cast<uint64_t>(GetInjectedKeyboardInputMarker())},
+                  {"mouse_marker",
+                   static_cast<uint64_t>(GetInjectedMouseInputMarker())}}
+          .dump();
+    } catch (...) {
+      return BuildErrorJson("invalid_input_markers");
+    }
   }
   if (normalized == kCrossDeskUnlockProviderInfoCommand) {
     return HandleUnlockProviderInfo(client_session_id);
@@ -4553,6 +4621,22 @@ std::string SendCrossDeskSecureDesktopTextInput(const std::string& text,
 
 std::string QueryCrossDeskUnlockProviderInfo(DWORD timeout_ms) {
   return QueryCrossDeskService(kCrossDeskUnlockProviderInfoCommand, timeout_ms);
+}
+
+bool SyncCrossDeskInjectedInputMarkersFromService(DWORD timeout_ms) {
+  const std::string reply =
+      QueryCrossDeskService(kInputMarkersCommand, timeout_ms);
+  if (reply.empty() || !IsJsonNestingWithinLimit(reply)) return false;
+  const Json parsed = Json::parse(reply, nullptr, false);
+  if (!parsed.is_object() || !parsed.value("ok", false) ||
+      !parsed.contains("keyboard_marker") || !parsed.contains("mouse_marker") ||
+      !parsed["keyboard_marker"].is_number_unsigned() ||
+      !parsed["mouse_marker"].is_number_unsigned()) {
+    return false;
+  }
+  return SetInjectedInputMarkers(
+      static_cast<std::uintptr_t>(parsed["keyboard_marker"].get<uint64_t>()),
+      static_cast<std::uintptr_t>(parsed["mouse_marker"].get<uint64_t>()));
 }
 
 }  // namespace crossdesk

@@ -45,6 +45,7 @@ struct WindowsMainWindowContext {
   bool main_enabled = true;
   bool in_menu_mode = false;
   bool foreground_in_family = false;
+  uint64_t foreground_hwnd = 0;
   RemoteAppRect main_bounds{};
   // Optional active owned popup anchor (e.g. GetLastActivePopup(main_hwnd),
   // including cross-process file dialogs such as PickerHost.exe).
@@ -121,10 +122,13 @@ inline bool MatchesWindowsAnchorPopup(const WindowsPopupCandidateInfo& cand,
                                       uint32_t anchor_pid, uint32_t anchor_tid,
                                       const RemoteAppRect& anchor_bounds,
                                       bool in_menu_mode,
-                                      bool foreground_in_family) {
+                                      bool foreground_in_family,
+                                      uint64_t foreground_hwnd = 0) {
   const bool has_owner = (cand.direct_owner_hwnd != 0);
   const bool same_pid = (anchor_pid != 0 && cand.pid == anchor_pid);
   const bool same_tid = (anchor_tid != 0 && cand.tid == anchor_tid);
+  const bool is_foreground =
+      (foreground_hwnd != 0 && foreground_hwnd == cand.hwnd);
   const bool bounds_comparable =
       anchor_bounds.valid() && IsValidWindowsPopupBounds(cand.bounds);
 
@@ -140,9 +144,14 @@ inline bool MatchesWindowsAnchorPopup(const WindowsPopupCandidateInfo& cand,
   }
 
   // Rule 3: Win11 WinUI3 / XAML Islands menus and flyouts.
+  // Align with wgc_window_family.h: accept an unowned same-PID XAML popup on a
+  // different thread when it is itself the foreground window.
   if (IsModernWindowsPopupClassName(cand.class_name)) {
     if (!same_pid || has_owner) return false;
-    if (!same_tid && !foreground_in_family && !in_menu_mode) return false;
+    if (!same_tid && !foreground_in_family && !is_foreground &&
+        !in_menu_mode) {
+      return false;
+    }
     if (bounds_comparable &&
         !WindowsRectsIntersectInflated(cand.bounds, anchor_bounds, 64)) {
       return false;
@@ -152,7 +161,10 @@ inline bool MatchesWindowsAnchorPopup(const WindowsPopupCandidateInfo& cand,
 
   // Rule 4: Generic same-PID transient WS_POPUP without WS_EX_APPWINDOW.
   if (same_pid && cand.is_popup && !cand.is_app_window && !has_owner) {
-    if (!same_tid && !foreground_in_family && !in_menu_mode) return false;
+    if (!same_tid && !foreground_in_family && !is_foreground &&
+        !in_menu_mode) {
+      return false;
+    }
     if (bounds_comparable &&
         !WindowsRectsIntersectInflated(cand.bounds, anchor_bounds, 32)) {
       return false;
@@ -193,7 +205,8 @@ inline bool EvaluateWindowsTargetFamilyMember(
 
   if (MatchesWindowsAnchorPopup(cand, main_ctx.main_pid, main_ctx.main_tid,
                                 main_ctx.main_bounds, main_ctx.in_menu_mode,
-                                main_ctx.foreground_in_family)) {
+                                main_ctx.foreground_in_family,
+                                main_ctx.foreground_hwnd)) {
     return true;
   }
 
@@ -208,7 +221,8 @@ inline bool EvaluateWindowsTargetFamilyMember(
     }
     if (MatchesWindowsAnchorPopup(
             cand, main_ctx.secondary_anchor_pid, main_ctx.secondary_anchor_tid,
-            main_ctx.secondary_anchor_bounds, main_ctx.in_menu_mode, true)) {
+            main_ctx.secondary_anchor_bounds, main_ctx.in_menu_mode, true,
+            main_ctx.foreground_hwnd)) {
       return true;
     }
   }
@@ -647,8 +661,10 @@ inline WindowsMainWindowContext BuildWindowsMainWindowContext(
     }
   }
 
+  const HWND fg = GetForegroundWindow();
+  ctx.foreground_hwnd =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fg));
   if (include_foreground_family_flag) {
-    const HWND fg = GetForegroundWindow();
     if (fg == main_hwnd ||
         (last_popup && last_popup != main_hwnd && fg == last_popup)) {
       ctx.foreground_in_family = true;

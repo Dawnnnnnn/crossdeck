@@ -642,9 +642,13 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
     if (target_.is_window && target_.hwnd && IsIconic(target_.hwnd)) {
       // A minimized window stops producing frames; hold the session quietly
       // without repeating stale pixels or failing capture until restored.
-      if (window_compositor_ && window_compositor_->IsActive()) {
+      // Clear cached GPU frame, repeat deadline, and compositor state so
+      // unminimizing cannot flash a stale pre-minimize popup frame.
+      if (window_compositor_) {
         window_compositor_->ResetAll();
       }
+      cached_gpu_frame_.Reset();
+      repeat_after_ = {};
       return result;
     }
 

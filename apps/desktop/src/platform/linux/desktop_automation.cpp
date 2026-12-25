@@ -8,10 +8,12 @@
 #include <cerrno>
 #include <deque>
 #include <condition_variable>
+#include <fcntl.h>
 #include <mutex>
 #include <memory>
-#include <spawn.h>
 #include <stdexcept>
+#include <string_view>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -25,6 +27,79 @@ extern char** environ;
 namespace crossdesk {
 namespace {
 using nlohmann::json;
+
+struct LinuxDirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[];
+};
+
+bool ParseNonNegativeFd(const char* name, int& out_fd) noexcept {
+  if (!name || !*name) return false;
+  int value = 0;
+  for (const char* p = name; *p; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    if (value > 10000000) return false;
+    value = value * 10 + (*p - '0');
+  }
+  out_fd = value;
+  return true;
+}
+
+void CloseInheritedDescriptorsAfterFork(int keep_fd) noexcept {
+  const int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    alignas(8) char buffer[4096];
+    for (;;) {
+      const long bytes =
+          syscall(SYS_getdents64, dir_fd, buffer, sizeof(buffer));
+      if (bytes <= 0) break;
+      long offset = 0;
+      while (offset < bytes) {
+        const auto* entry =
+            reinterpret_cast<const LinuxDirent64*>(buffer + offset);
+        if (entry->d_reclen == 0) break;
+        int fd = -1;
+        if (ParseNonNegativeFd(entry->d_name, fd) && fd > STDERR_FILENO &&
+            fd != keep_fd && fd != dir_fd) {
+          close(fd);
+        }
+        offset += entry->d_reclen;
+      }
+    }
+    close(dir_fd);
+    return;
+  }
+
+  long max_fd = sysconf(_SC_OPEN_MAX);
+  if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+  for (int fd = STDERR_FILENO + 1; fd < static_cast<int>(max_fd); ++fd) {
+    if (fd != keep_fd) close(fd);
+  }
+}
+
+bool IsSafeHttpUrl(std::string_view url) noexcept {
+  if (url.empty() || url.size() > 4096) return false;
+  std::string_view rest;
+  if (url.size() > 8 && url.substr(0, 8) == "https://") {
+    rest = url.substr(8);
+  } else if (url.size() > 7 && url.substr(0, 7) == "http://") {
+    rest = url.substr(7);
+  } else {
+    return false;
+  }
+  if (rest.empty()) return false;
+  for (unsigned char ch : url) {
+    if (ch <= 0x20 || ch == 0x7f || ch == '"' || ch == '\'' || ch == '`' ||
+        ch == '\\' || ch == '<' || ch == '>') {
+      return false;
+    }
+  }
+  return true;
+}
+
 class LaunchedProcesses {
  public:
   LaunchedProcesses() {
@@ -45,13 +120,52 @@ class LaunchedProcesses {
     wake_.notify_all();
     worker_.join();
   }
-  pid_t Spawn(const std::string& executable, const std::string& argument) {
+  pid_t Spawn(const std::string& executable,
+              const std::vector<std::string>& arguments) {
     std::lock_guard lock(mutex_);
     if (children_.size() >= 128) throw std::runtime_error("BUSY");
-    char* args[] = {const_cast<char*>(executable.c_str()), argument.empty() ? nullptr : const_cast<char*>(argument.c_str()), nullptr};
-    pid_t pid = 0;
-    if (posix_spawn(&pid, executable.c_str(), nullptr, nullptr, args, environ) != 0)
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 2);
+    argv.push_back(const_cast<char*>(executable.c_str()));
+    for (const auto& arg : arguments) {
+      argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    int err_pipe[2] = {-1, -1};
+    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
       throw std::runtime_error("APPLICATION_UNAVAILABLE");
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+      close(err_pipe[0]);
+      close(err_pipe[1]);
+      throw std::runtime_error("APPLICATION_UNAVAILABLE");
+    }
+    if (pid == 0) {
+      close(err_pipe[0]);
+      CloseInheritedDescriptorsAfterFork(err_pipe[1]);
+      execve(executable.c_str(), argv.data(), environ);
+      const int err = errno;
+      const auto ignored = write(err_pipe[1], &err, sizeof(err));
+      (void)ignored;
+      _exit(127);
+    }
+
+    close(err_pipe[1]);
+    int child_errno = 0;
+    ssize_t bytes = 0;
+    do {
+      bytes = read(err_pipe[0], &child_errno, sizeof(child_errno));
+    } while (bytes < 0 && errno == EINTR);
+    close(err_pipe[0]);
+
+    if (bytes > 0) {
+      while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+      throw std::runtime_error("APPLICATION_UNAVAILABLE");
+    }
+
     children_.push_back(pid);
     return pid;
   }
@@ -62,9 +176,10 @@ class LaunchedProcesses {
   std::vector<pid_t> children_;
   std::thread worker_;
 };
-json Spawn(const std::string& executable, const std::string& argument = {}) {
+json Spawn(const std::string& executable,
+           const std::vector<std::string>& arguments = {}) {
   static LaunchedProcesses processes;
-  return {{"accepted", true}, {"pid", processes.Spawn(executable, argument)}};
+  return {{"accepted", true}, {"pid", processes.Spawn(executable, arguments)}};
 }
 struct XConnection {
   std::shared_ptr<xcb_connection_t> connection;
@@ -501,5 +616,8 @@ nlohmann::json DesktopLaunch(const std::string& application) {
     throw std::invalid_argument("APPLICATION_UNAVAILABLE");
   return Spawn(application);
 }
-nlohmann::json DesktopOpenUrl(const std::string& url) { return Spawn("/usr/bin/xdg-open", url); }
+nlohmann::json DesktopOpenUrl(const std::string& url) {
+  if (!IsSafeHttpUrl(url)) throw std::invalid_argument("INVALID_URL");
+  return Spawn("/usr/bin/xdg-open", {"--", url});
+}
 } // namespace crossdesk

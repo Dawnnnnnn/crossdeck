@@ -649,6 +649,16 @@ void ScreenCapturerWgc::WorkerThreadMain() {
       if (window_closed_.load(std::memory_order_acquire)) {
         continue;
       }
+      if (target_hwnd_ && IsIconic(target_hwnd_)) {
+        std::lock_guard<std::mutex> frame_lock(frame_mutex_);
+        cached_monitor_ = -1;
+        cached_frame_is_native_ = false;
+        cached_frame_bounds_ = {};
+        if (cached_cpu_frame_) {
+          cached_cpu_frame_->Release();
+          cached_cpu_frame_ = nullptr;
+        }
+      }
     }
     if (HasPendingWorkerWork()) {
       continue;
@@ -1178,7 +1188,8 @@ void ScreenCapturerWgc::RefreshDisplayBounds(bool resized) {
     return;
   }
   // A frame-pool resize does not rebuild the capture sessions. Also check for
-  // changes to the origin or another monitor while the active image is static.
+  // changes to the origin, hot-plugged monitors, or another monitor while the
+  // active image is static.
   const auto now = std::chrono::steady_clock::now();
   if (!resized && now < next_display_check_) return;
   next_display_check_ = now + std::chrono::milliseconds(500);
@@ -1186,6 +1197,9 @@ void ScreenCapturerWgc::RefreshDisplayBounds(bool resized) {
   if (current.empty()) return;
 
   bool changed = false;
+  std::vector<DisplayInfo> added_displays;
+  int old_monitor_index = monitor_index_;
+  int new_monitor_index = monitor_index_;
   {
     std::lock_guard lock(displays_mutex_);
     // Each WGC session keeps its original DisplayN even if Windows reorders
@@ -1199,16 +1213,111 @@ void ScreenCapturerWgc::RefreshDisplayBounds(bool resized) {
       slot = next;
       changed = true;
     }
-    if (changed && cached_monitor_ >= 0) {
-      // A repeat may detect the resize before the new frame pool delivers.
-      const auto& display = display_info_list_[cached_monitor_];
-      if ((display.width & ~1) != nv12_width_ ||
-          (display.height & ~1) != nv12_height_) {
-        cached_monitor_ = -1;
-        cached_frame_is_native_ = false;
+
+    // Detect hot-plugged monitors not present in the previous display set.
+    for (const auto& display : current) {
+      const bool exists = std::any_of(
+          display_info_list_.begin(), display_info_list_.end(),
+          [&](const DisplayInfo& slot) { return slot.name == display.name; });
+      if (!exists) {
+        added_displays.push_back(display);
+      }
+    }
+
+    if (!added_displays.empty()) {
+      changed = true;
+    }
+  }
+
+  // Provision standby WGC sessions for hot-plugged monitors without disrupting
+  // the currently streaming session, and append them to display_info_list_.
+  if (!added_displays.empty()) {
+    const bool use_software_device =
+        software_device_enabled_.load(std::memory_order_acquire);
+    const bool use_native_output =
+        !use_software_device &&
+        native_output_enabled_.load(std::memory_order_relaxed);
+    const bool is_running = running_.load(std::memory_order_acquire);
+
+    for (const auto& display : added_displays) {
+      const int new_id = static_cast<int>(sessions_.size());
+      auto session = std::make_unique<WgcSessionImpl>(new_id, frame_event_);
+      session->RegisterObserver(this);
+      session->SetSoftwareDevice(use_software_device);
+      session->SetNativeOutput(use_native_output);
+      const int init_ret =
+          session->Initialize(static_cast<HMONITOR>(display.handle));
+      if (init_ret != 0) {
+        LOG_WARN("WGC: hot-plugged monitor '{}' init failed, ret={}",
+                 display.name, init_ret);
+        continue;
+      }
+      WgcSessionInfo info{std::move(session), true, false, false};
+      if (is_running) {
+        if (info.session_->Start(last_show_cursor_) == 0) {
+          info.running_ = true;
+          info.session_->Pause();
+          info.paused_ = true;
+        }
+      }
+      sessions_.push_back(std::move(info));
+      {
+        std::lock_guard lock(displays_mutex_);
+        display_info_list_.push_back(display);
       }
     }
   }
+
+  {
+    std::lock_guard lock(displays_mutex_);
+    // Synchronize monitor_index_ if the active slot disappeared or went out of range.
+    const bool active_valid =
+        monitor_index_ >= 0 &&
+        monitor_index_ < static_cast<int>(display_info_list_.size()) &&
+        display_info_list_[monitor_index_].handle != nullptr;
+    if (!active_valid) {
+      for (int i = 0; i < static_cast<int>(display_info_list_.size()); ++i) {
+        if (display_info_list_[i].handle != nullptr &&
+            i < static_cast<int>(sessions_.size())) {
+          new_monitor_index = i;
+          break;
+        }
+      }
+      if (new_monitor_index != monitor_index_) {
+        monitor_index_ = new_monitor_index;
+        changed = true;
+      }
+    }
+
+    if (changed && cached_monitor_ >= 0) {
+      if (cached_monitor_ >= static_cast<int>(display_info_list_.size()) ||
+          display_info_list_[cached_monitor_].handle == nullptr ||
+          cached_monitor_ != monitor_index_) {
+        cached_monitor_ = -1;
+        cached_frame_is_native_ = false;
+      } else {
+        // A repeat may detect the resize before the new frame pool delivers.
+        const auto& display = display_info_list_[cached_monitor_];
+        if ((display.width & ~1) != nv12_width_ ||
+            (display.height & ~1) != nv12_height_) {
+          cached_monitor_ = -1;
+          cached_frame_is_native_ = false;
+        }
+      }
+    }
+  }
+
+  if (new_monitor_index != old_monitor_index) {
+    if (old_monitor_index >= 0 &&
+        old_monitor_index < static_cast<int>(sessions_.size())) {
+      PauseOnWorker(old_monitor_index);
+    }
+    if (new_monitor_index >= 0 &&
+        new_monitor_index < static_cast<int>(sessions_.size())) {
+      ResumeOnWorker(new_monitor_index);
+    }
+  }
+
   // The wrapper reads GetDisplayInfoList synchronously in this callback.
   if (changed) on_data_(nullptr, kDisplayTopologyChanged, 0, 0, "", nullptr);
 }

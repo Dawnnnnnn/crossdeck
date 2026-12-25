@@ -274,6 +274,7 @@ std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,
 std::string SendCrossDeskSecureDesktopTextInput(const std::string& text,
                                                 DWORD timeout_ms = 1000);
 std::string QueryCrossDeskUnlockProviderInfo(DWORD timeout_ms = 500);
+bool SyncCrossDeskInjectedInputMarkersFromService(DWORD timeout_ms = 500);
 
 }  // namespace crossdesk
 

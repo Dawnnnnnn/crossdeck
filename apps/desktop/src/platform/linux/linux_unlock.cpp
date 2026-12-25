@@ -1,16 +1,23 @@
 #include "linux_unlock.h"
 
+#include <fcntl.h>
 #include <libintl.h>
 #include <locale.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-login.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -23,6 +30,7 @@ struct HostRequest {
 
 namespace {
 using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
 using Bus = std::unique_ptr<sd_bus, decltype(&sd_bus_flush_close_unref)>;
 using Message = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 constexpr char kLogin[] = "org.freedesktop.login1";
@@ -32,6 +40,128 @@ constexpr char kPath[] = "/org/gnome/DisplayManager/Session";
 constexpr char kVerifier[] = "org.gnome.DisplayManager.UserVerifier";
 constexpr char kService[] = "gdm-password";
 constexpr uint64_t kCallTimeout = 2000000;
+
+class FailureBackoff {
+ public:
+  static constexpr size_t kDefaultMaxFailures = 3;
+  static constexpr auto kDefaultWindow = std::chrono::minutes(5);
+  static constexpr auto kDefaultCooldown = std::chrono::minutes(5);
+
+  bool IsCoolingDown(Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (!cooldown_active_) return false;
+    if (now >= cooldown_until_) {
+      cooldown_active_ = false;
+      failures_.clear();
+      return false;
+    }
+    return true;
+  }
+
+  void RecordFailure(Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (cooldown_active_ && now < cooldown_until_) return;
+    if (cooldown_active_) {
+      cooldown_active_ = false;
+      failures_.clear();
+    }
+    while (!failures_.empty() && now - failures_.front() >= kDefaultWindow) {
+      failures_.pop_front();
+    }
+    failures_.push_back(now);
+    if (failures_.size() >= kDefaultMaxFailures) {
+      cooldown_active_ = true;
+      cooldown_until_ = now + kDefaultCooldown;
+      failures_.clear();
+    }
+  }
+
+  void RecordSuccess() {
+    std::lock_guard lock(mutex_);
+    cooldown_active_ = false;
+    cooldown_until_ = {};
+    failures_.clear();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::deque<Clock::time_point> failures_;
+  bool cooldown_active_ = false;
+  Clock::time_point cooldown_until_{};
+};
+
+FailureBackoff& Backoff() {
+  static FailureBackoff backoff;
+  return backoff;
+}
+
+struct LinuxDirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[];
+};
+
+bool ParseNonNegativeFd(const char* name, int& out_fd) noexcept {
+  if (!name || !*name) return false;
+  int value = 0;
+  for (const char* p = name; *p; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    if (value > 10000000) return false;
+    value = value * 10 + (*p - '0');
+  }
+  out_fd = value;
+  return true;
+}
+
+void CloseInheritedDescriptorsAfterFork() noexcept {
+  const int dir_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    alignas(8) char buffer[4096];
+    for (;;) {
+      const long bytes =
+          syscall(SYS_getdents64, dir_fd, buffer, sizeof(buffer));
+      if (bytes <= 0) break;
+      long offset = 0;
+      while (offset < bytes) {
+        const auto* entry =
+            reinterpret_cast<const LinuxDirent64*>(buffer + offset);
+        if (entry->d_reclen == 0) break;
+        int fd = -1;
+        if (ParseNonNegativeFd(entry->d_name, fd) && fd > STDERR_FILENO &&
+            fd != dir_fd) {
+          close(fd);
+        }
+        offset += entry->d_reclen;
+      }
+    }
+    close(dir_fd);
+    return;
+  }
+
+  long max_fd = sysconf(_SC_OPEN_MAX);
+  if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+  for (int fd = STDERR_FILENO + 1; fd < static_cast<int>(max_fd); ++fd) {
+    close(fd);
+  }
+}
+
+class ScopedCleanseString {
+ public:
+  explicit ScopedCleanseString(std::string& value) : value_(value) {}
+  ~ScopedCleanseString() {
+    if (!value_.empty()) {
+      OPENSSL_cleanse(value_.data(), value_.size());
+      value_.clear();
+    }
+  }
+  ScopedCleanseString(const ScopedCleanseString&) = delete;
+  ScopedCleanseString& operator=(const ScopedCleanseString&) = delete;
+
+ private:
+  std::string& value_;
+};
 
 std::string TakeString(char* value) {
   std::string result = value ? value : "";
@@ -96,16 +226,96 @@ LockedConsole ReadConsole(bool want_locked) {
 }
 
 bool PasswordAuthenticationEnabled() {
-  // Read the effective GNOME login-screen policy using the system GSettings
-  // backend. CrossDesk also links a private GLib for its media stack.
-  FILE* result = popen(
-      "/usr/bin/gsettings get org.gnome.login-screen enable-password-authentication 2>/dev/null",
-      "re");
-  if (!result) return false;
-  char output[16]{};
-  const bool enabled =
-      std::fgets(output, sizeof(output), result) && std::strcmp(output, "true\n") == 0;
-  return pclose(result) == 0 && enabled;
+  // Read the effective GNOME login-screen policy directly via /usr/bin/gsettings
+  // without spawning /bin/sh. CrossDesk links a private GLib for its media stack.
+  int pipe_fds[2] = {-1, -1};
+  if (pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+
+  char executable[] = "/usr/bin/gsettings";
+  char arg_get[] = "get";
+  char arg_schema[] = "org.gnome.login-screen";
+  char arg_key[] = "enable-password-authentication";
+  char* argv[] = {executable, arg_get, arg_schema, arg_key, nullptr};
+
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    return false;
+  }
+  if (pid == 0) {
+    close(pipe_fds[0]);
+    if (dup2(pipe_fds[1], STDOUT_FILENO) < 0) _exit(127);
+    close(pipe_fds[1]);
+    const int dev_null = open("/dev/null", O_RDWR);
+    if (dev_null >= 0) {
+      (void)dup2(dev_null, STDIN_FILENO);
+      (void)dup2(dev_null, STDERR_FILENO);
+      if (dev_null > STDERR_FILENO) close(dev_null);
+    }
+    CloseInheritedDescriptorsAfterFork();
+    execv(executable, argv);
+    _exit(127);
+  }
+
+  close(pipe_fds[1]);
+  std::string output;
+  const auto deadline = Clock::now() + 2s;
+  bool timed_out = false;
+  while (output.size() < 32) {
+    const auto now = Clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const auto remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    pollfd pfd{pipe_fds[0], POLLIN, 0};
+    const int ready = poll(&pfd, 1, static_cast<int>(remaining_ms));
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (ready == 0) {
+      timed_out = true;
+      break;
+    }
+    char chunk[32];
+    const ssize_t n = read(pipe_fds[0], chunk, sizeof(chunk));
+    if (n > 0) {
+      output.append(chunk, static_cast<size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+      break;
+    }
+  }
+  close(pipe_fds[0]);
+
+  int status = 0;
+  pid_t waited = 0;
+  if (!timed_out) {
+    const auto wait_deadline = std::min(deadline, Clock::now() + 500ms);
+    for (;;) {
+      waited = waitpid(pid, &status, WNOHANG);
+      if (waited != 0) break;
+      if (Clock::now() >= wait_deadline) {
+        timed_out = true;
+        break;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+  }
+  if (timed_out || waited == 0) {
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return false;
+  }
+  if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return false;
+  }
+  return output == "true\n";
 }
 
 bool Matches(const LockedConsole& expected, bool locked) {
@@ -161,11 +371,13 @@ bool Answer(sd_bus* bus, const std::string& password) {
 
 Outcome Authenticate(const LockedConsole& console, credential_store::Secret& password,
                      const std::weak_ptr<HostRequest>& request) {
+  ScopedCleanseString cleanse_guard(password.text);
   // GDM associates reauthentication channels with the caller PID. Only one
   // controller at a time may converse with this process's session worker.
   static std::mutex conversation;
   std::unique_lock lock(conversation, std::try_to_lock);
-  if (!lock || request.expired() || !Matches(console, true) || !PasswordAuthenticationEnabled())
+  if (!lock || request.expired() || Backoff().IsCoolingDown() ||
+      !Matches(console, true) || !PasswordAuthenticationEnabled())
     return Outcome::expired;
   auto peer = OpenVerifier(console.username);
   if (!peer || sd_bus_call_method(peer.get(), nullptr, kPath, kVerifier, "BeginVerificationForUser",
@@ -203,12 +415,19 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
       // successful password check without an unlocked desktop cannot save a password.
       if (!answered) break;
       while (!request.expired() && std::chrono::steady_clock::now() < deadline) {
-        if (Matches(console, false)) return Outcome::accepted;
+        if (Matches(console, false)) {
+          Backoff().RecordSuccess();
+          return Outcome::accepted;
+        }
         std::this_thread::sleep_for(100ms);
       }
       break;
     } else if (member == "VerificationFailed") {
-      return answered ? Outcome::rejected : Outcome::expired;
+      if (answered) {
+        Backoff().RecordFailure();
+        return Outcome::rejected;
+      }
+      return Outcome::expired;
     } else if (member == "InfoQuery" || member == "ServiceUnavailable" ||
                member == "ConversationStopped") {
       break;
@@ -219,6 +438,7 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
 }  // namespace
 
 LockedConsole CurrentLock() {
+  if (Backoff().IsCoolingDown()) return {};
   auto console = ReadConsole(true);
   if (!console.session.empty() && !PasswordAuthenticationEnabled()) return {};
   return console;

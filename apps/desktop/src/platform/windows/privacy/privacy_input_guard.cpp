@@ -6,6 +6,11 @@
 
 #include "privacy_input_guard.h"
 
+#include <aclapi.h>
+
+#include <charconv>
+#include <string_view>
+
 #include "rd_log.h"
 #include "touch_mouse_promotion.h"
 #include "windows_input_marker.h"
@@ -13,13 +18,84 @@
 namespace crossdesk {
 
 namespace {
+bool IsPipeOwnedByLocalSystem(HANDLE pipe) {
+  PSID owner = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD rc = GetSecurityInfo(pipe, SE_KERNEL_OBJECT,
+                                   OWNER_SECURITY_INFORMATION, &owner, nullptr,
+                                   nullptr, nullptr, &sd);
+  const bool ok = (rc == ERROR_SUCCESS) && owner != nullptr &&
+                  IsWellKnownSid(owner, WinLocalSystemSid) != FALSE;
+  if (sd != nullptr) LocalFree(sd);
+  return ok;
+}
+
+bool ParseMarkerJsonField(std::string_view json, std::string_view key,
+                          std::uintptr_t* out) {
+  if (!out) return false;
+  const std::string needle = "\"" + std::string(key) + "\":";
+  const size_t pos = json.find(needle);
+  if (pos == std::string_view::npos) return false;
+  size_t cur = pos + needle.size();
+  while (cur < json.size() && (json[cur] == ' ' || json[cur] == '\t')) ++cur;
+  if (cur >= json.size() || json[cur] < '0' || json[cur] > '9') return false;
+  uint64_t parsed = 0;
+  const auto res =
+      std::from_chars(json.data() + cur, json.data() + json.size(), parsed);
+  if (res.ec != std::errc{} || parsed == 0) return false;
+  *out = static_cast<std::uintptr_t>(parsed);
+  return true;
+}
+
+// When running alongside the privileged CrossDeckService, align this process's
+// dynamic CSPRNG input markers with the service so elevated helper injections
+// on the user desktop share the same unpredictable runtime token.
+void TrySyncInputMarkersWithService() {
+  constexpr wchar_t kServicePipe[] = L"\\\\.\\pipe\\CrossDeckService";
+  if (!WaitNamedPipeW(kServicePipe, 100)) return;
+  HANDLE pipe = CreateFileW(
+      kServicePipe, GENERIC_READ | GENERIC_WRITE | READ_CONTROL, 0, nullptr,
+      OPEN_EXISTING,
+      SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+  if (pipe == INVALID_HANDLE_VALUE) return;
+
+  if (!IsPipeOwnedByLocalSystem(pipe)) {
+    CloseHandle(pipe);
+    return;
+  }
+
+  DWORD mode = PIPE_READMODE_MESSAGE;
+  (void)SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+  constexpr char kCmd[] = "input-markers";
+  DWORD written = 0;
+  if (WriteFile(pipe, kCmd, static_cast<DWORD>(sizeof(kCmd) - 1), &written,
+                nullptr) &&
+      written == sizeof(kCmd) - 1) {
+    char reply[512]{};
+    DWORD read_bytes = 0;
+    if (ReadFile(pipe, reply, static_cast<DWORD>(sizeof(reply) - 1),
+                 &read_bytes, nullptr) &&
+        read_bytes > 0) {
+      const std::string_view view(reply, read_bytes);
+      std::uintptr_t kb = 0;
+      std::uintptr_t ms = 0;
+      if (view.find("\"ok\":true") != std::string_view::npos &&
+          ParseMarkerJsonField(view, "keyboard_marker", &kb) &&
+          ParseMarkerJsonField(view, "mouse_marker", &ms)) {
+        SetInjectedInputMarkers(kb, ms);
+      }
+    }
+  }
+  CloseHandle(pipe);
+}
+
 void ReleaseCancelledTouch() {
   const DWORD flags = touch_mouse_promotion.TakePendingReleaseFlags(GetTickCount64());
   if (!flags) return;
   INPUT release{};
   release.type = INPUT_MOUSE;
   release.mi.dwFlags = flags;
-  release.mi.dwExtraInfo = kInjectedMouseInputMarker;
+  release.mi.dwExtraInfo = GetInjectedMouseInputMarker();
   if (SendInput(1, &release, sizeof(INPUT)) != 1)
     LOG_WARN("Release promoted touch failed, error={}", GetLastError());
 }
@@ -44,6 +120,10 @@ bool PrivacyInputGuard::Start(HWND owner, UINT exit_message,
     error = "Privacy input thread is already running";
     return false;
   }
+  // Ensure process CSPRNG markers are initialized (and synced with the
+  // privileged service when present) before installing low-level hooks.
+  (void)GetInjectedKeyboardInputMarker();
+  TrySyncInputMarkersWithService();
   owner_ = owner;
   exit_message_ = exit_message;
   healthy_.store(false);
@@ -155,7 +235,7 @@ bool PrivacyInputGuard::ReleasePressedInputs() {
       continue;
     INPUT input{};
     input.type = INPUT_MOUSE;
-    input.mi.dwExtraInfo = kInjectedMouseInputMarker;
+    input.mi.dwExtraInfo = GetInjectedMouseInputMarker();
     switch (key) {
       // GetAsyncKeyState reports physical mouse buttons, as do these flags,
       // including when Windows swaps the primary and secondary buttons.
@@ -182,7 +262,7 @@ bool PrivacyInputGuard::ReleasePressedInputs() {
         input.ki.dwFlags = KEYEVENTF_KEYUP;
         if ((scan & 0xff00) == 0xe000)
           input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        input.ki.dwExtraInfo = kInjectedKeyboardInputMarker;
+        input.ki.dwExtraInfo = GetInjectedKeyboardInputMarker();
         break;
       }
     }
@@ -305,7 +385,7 @@ LRESULT CALLBACK PrivacyInputGuard::KeyboardHook(int code, WPARAM wp,
   if (code < 0 || !self) return CallNextHookEx(nullptr, code, wp, lp);
   const auto& key = *reinterpret_cast<KBDLLHOOKSTRUCT*>(lp);
   if ((key.flags & LLKHF_INJECTED) &&
-      key.dwExtraInfo == kInjectedKeyboardInputMarker)
+      IsInjectedKeyboardInputMarker(key.dwExtraInfo))
     return CallNextHookEx(nullptr, code, wp, lp);
   if (!(key.flags & LLKHF_INJECTED) && key.vkCode < 256) {
     self->physical_keys_[key.vkCode] = !(key.flags & LLKHF_UP);
@@ -324,7 +404,7 @@ LRESULT CALLBACK PrivacyInputGuard::MouseHook(int code, WPARAM wp, LPARAM lp) {
   if (code < 0 || !self) return CallNextHookEx(nullptr, code, wp, lp);
   const auto& mouse = *reinterpret_cast<MSLLHOOKSTRUCT*>(lp);
   if (!(mouse.flags & LLMHF_INJECTED)) return 1;
-  if (mouse.dwExtraInfo != kInjectedMouseInputMarker &&
+  if (!IsInjectedMouseInputMarker(mouse.dwExtraInfo) &&
       !touch_mouse_promotion.Accept(wp, mouse, GetTickCount64()))
     return 1;
   // Gesture hooks may replace a click with unmarked input that privacy

@@ -166,6 +166,7 @@ inline std::optional<std::vector<std::string>> BuildLinuxTerminalArgv(
 }
 
 #if defined(_WIN32)
+#include <cstdlib>
 namespace detail {
 
 inline std::wstring Utf8AsciiToWide(std::string_view text) {
@@ -177,13 +178,73 @@ inline std::wstring Utf8AsciiToWide(std::string_view text) {
   return out;
 }
 
+inline bool IsRegularWindowsFile(const std::wstring& path) {
+  if (path.empty()) return false;
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+inline bool IsAbsoluteWindowsDirectory(std::wstring_view dir) {
+  if (dir.size() >= 3 &&
+      ((dir[0] >= L'A' && dir[0] <= L'Z') ||
+       (dir[0] >= L'a' && dir[0] <= L'z')) &&
+      dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/')) {
+    return true;
+  }
+  return dir.size() >= 2 && dir[0] == L'\\' && dir[1] == L'\\';
+}
+
+// Prefer the system-installed OpenSSH client directly under
+// %SystemRoot%\System32\OpenSSH\ssh.exe so current-working-directory or
+// user-writable PATH entries cannot hijack ssh.exe.
+inline std::wstring FindWindowsSystemOpenSshPath() {
+  wchar_t sysdir[MAX_PATH]{};
+  const UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return {};
+  std::wstring candidate(sysdir, n);
+  candidate += L"\\OpenSSH\\ssh.exe";
+  return IsRegularWindowsFile(candidate) ? candidate : std::wstring{};
+}
+
+// Searches only explicit absolute directories from PATH (never CWD or empty
+// PATH entries) to prevent current-working-directory binary hijacking.
 inline std::wstring FindWindowsExecutable(const wchar_t* name) {
-  wchar_t buffer[MAX_PATH * 2]{};
-  const DWORD len =
-      SearchPathW(nullptr, name, nullptr,
-                  static_cast<DWORD>(std::size(buffer)), buffer, nullptr);
-  if (len == 0 || len >= std::size(buffer)) return {};
-  return std::wstring(buffer, len);
+  if (!name || !*name) return {};
+  wchar_t* raw_path = nullptr;
+  size_t raw_len = 0;
+  if (_wdupenv_s(&raw_path, &raw_len, L"PATH") != 0 || !raw_path) {
+    return {};
+  }
+  std::wstring path_env(raw_path);
+  std::free(raw_path);
+
+  size_t pos = 0;
+  while (pos < path_env.size()) {
+    const size_t sep = path_env.find(L';', pos);
+    std::wstring_view entry =
+        sep == std::wstring::npos ? std::wstring_view(path_env).substr(pos)
+                                  : std::wstring_view(path_env).substr(pos, sep - pos);
+    while (!entry.empty() && (entry.front() == L' ' || entry.front() == L'"')) {
+      entry.remove_prefix(1);
+    }
+    while (!entry.empty() && (entry.back() == L' ' || entry.back() == L'"')) {
+      entry.remove_suffix(1);
+    }
+    if (IsAbsoluteWindowsDirectory(entry)) {
+      std::wstring candidate(entry);
+      if (candidate.back() != L'\\' && candidate.back() != L'/') {
+        candidate.push_back(L'\\');
+      }
+      candidate += name;
+      if (IsRegularWindowsFile(candidate)) {
+        return candidate;
+      }
+    }
+    if (sep == std::wstring::npos) break;
+    pos = sep + 1;
+  }
+  return {};
 }
 
 inline bool LaunchWindowsProcess(const std::wstring& application_path,
@@ -259,17 +320,9 @@ inline bool LaunchSshTerminal(int bound_port, std::string_view ssh_user) {
     }
   }
   if (const auto ssh_cmd = BuildWindowsSshCommandLine(bound_port, ssh_user)) {
-    std::wstring ssh_path = detail::FindWindowsExecutable(L"ssh.exe");
+    std::wstring ssh_path = detail::FindWindowsSystemOpenSshPath();
     if (ssh_path.empty()) {
-      wchar_t sysdir[MAX_PATH]{};
-      const UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
-      if (n > 0 && n < MAX_PATH) {
-        std::wstring candidate(sysdir, n);
-        candidate += L"\\OpenSSH\\ssh.exe";
-        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-          ssh_path = std::move(candidate);
-        }
-      }
+      ssh_path = detail::FindWindowsExecutable(L"ssh.exe");
     }
     if (!ssh_path.empty() &&
         detail::LaunchWindowsProcess(

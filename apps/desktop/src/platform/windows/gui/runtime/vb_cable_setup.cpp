@@ -12,7 +12,6 @@
 #include <utility>
 
 #include "audio_endpoint_defaults.h"
-#include "features/devices/virtual_microphone.h"
 #include "platform/path_backend.h"
 #include "rd_log.h"
 
@@ -120,6 +119,12 @@ void FinishPlaybackSetup(const Snapshot& before, DWORD result) {
   }
 }
 
+bool HasActiveCablePlaybackEndpoint() {
+  Apartment apartment;
+  auto devices = apartment.Devices();
+  return devices && !CableEndpointId(devices.Get(), eRender).empty();
+}
+
 bool HasCableDriver() {
   ULONG size = 0;
   return CM_Get_Device_ID_List_SizeW(&size, L"VBAudioVACMME",
@@ -215,16 +220,18 @@ DWORD InstallVbCableDriver() {
 
 VbCableSetup PrepareVbCable() {
   if (VbCableRestartPending()) return VbCableSetup::restart_required;
-  if (VirtualMicrophone::HasCableEndpoint()) return VbCableSetup::ready;
+  if (HasActiveCablePlaybackEndpoint()) return VbCableSetup::ready;
   if (HasCableDriver()) return VbCableSetup::check_device;
   const DWORD result = RunSetup(true);
   LOG_INFO("VB-CABLE setup returned {}", result);
   if (result == ERROR_SUCCESS_REBOOT_REQUIRED || result == ERROR_FAIL_REBOOT_REQUIRED)
     return VbCableSetup::restart_required;
   if (result != ERROR_SUCCESS) return VbCableSetup::failed;
-  // PnP can publish the device before SDL enumerates its playback endpoint.
+  // PnP can publish the device before MMDevice enumerates its playback endpoint.
+  // Use native MMDevice COM enumeration rather than SDL so a background setup
+  // job never races with SDL_Quit() during shutdown.
   for (int attempt = 0; attempt < 20; ++attempt) {
-    if (VirtualMicrophone::HasCableEndpoint()) return VbCableSetup::ready;
+    if (HasActiveCablePlaybackEndpoint()) return VbCableSetup::ready;
     Sleep(250);
   }
   return VbCableSetup::check_device;

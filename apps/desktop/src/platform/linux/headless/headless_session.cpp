@@ -336,20 +336,33 @@ void ConfigureHeadlessX11(const std::string& display) {
 
 std::string FindExecutable(const std::string& name) {
   if (name.find('/') != std::string::npos) {
-    return access(name.c_str(), X_OK) == 0 ? name : std::string{};
+    struct stat info{};
+    return stat(name.c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+                   access(name.c_str(), X_OK) == 0
+               ? name
+               : std::string{};
   }
   const char* path = std::getenv("PATH");
   std::string paths = path ? path : "/usr/bin:/bin";
   size_t start = 0;
-  do {
+  while (start < paths.size()) {
     const auto end = paths.find(':', start);
-    const std::string directory = paths.substr(start, end - start);
-    const std::string candidate =
-        (directory.empty() ? "." : directory) + "/" + name;
-    if (access(candidate.c_str(), X_OK) == 0) return candidate;
+    const std::string directory =
+        end == std::string::npos ? paths.substr(start)
+                                 : paths.substr(start, end - start);
+    // Skip empty or relative PATH segments instead of resolving against CWD.
+    if (!directory.empty() && directory.front() == '/') {
+      const std::string candidate =
+          directory.back() == '/' ? directory + name : directory + "/" + name;
+      struct stat info{};
+      if (stat(candidate.c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+          access(candidate.c_str(), X_OK) == 0) {
+        return candidate;
+      }
+    }
     if (end == std::string::npos) break;
     start = end + 1;
-  } while (start <= paths.size());
+  }
   return {};
 }
 

@@ -347,9 +347,31 @@ bool ScreenCapturerGdi::RefreshDisplayBounds(std::vector<DisplayInfo>& slots) {
     slot = next;
     changed = true;
   }
+  // Detect hot-plugged monitors absent from the previous display set.
+  for (const auto& display : current) {
+    const bool exists = std::any_of(
+        slots.begin(), slots.end(),
+        [&](const DisplayInfo& slot) { return slot.name == display.name; });
+    if (!exists) {
+      slots.push_back(display);
+      changed = true;
+    }
+  }
   if (changed) {
     std::lock_guard lock(displays_mutex_);
     display_info_list_ = slots;
+    const int idx = monitor_index_.load(std::memory_order_relaxed);
+    const bool active_valid =
+        idx >= 0 && idx < static_cast<int>(display_info_list_.size()) &&
+        display_info_list_[idx].handle != nullptr;
+    if (!active_valid) {
+      for (int i = 0; i < static_cast<int>(display_info_list_.size()); ++i) {
+        if (display_info_list_[i].handle != nullptr) {
+          monitor_index_.store(i, std::memory_order_relaxed);
+          break;
+        }
+      }
+    }
   }
   return changed;
 }

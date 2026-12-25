@@ -19,12 +19,41 @@ struct RecordedHostCursorPoint {
   double x = 0.0;
   double y = 0.0;
   bool valid = false;
+  // Snapshot of the host cursor state sampled with desktop software-cursor
+  // embedding ignored, so show_cursor == false channels (RemoteApp) never
+  // inherit CursorRenderMode::embedded from the primary desktop capturer.
+  bool has_non_embedded = false;
+  bool non_embedded_visible = false;
+  CursorRenderMode non_embedded_render_mode = CursorRenderMode::unknown;
+  RemoteCursorShape non_embedded_shape = RemoteCursorShape::none;
+  CursorHiddenReason non_embedded_hidden_reason =
+      CursorHiddenReason::unspecified;
 };
 
 RecordedHostCursorPoint& HostCursorPointStore() {
   static RecordedHostCursorPoint store;
   return store;
 }
+
+#if defined(_WIN32)
+void RecordHostNonEmbeddedCursorState(bool has_state,
+                                      const CursorState& state) {
+  auto& store = HostCursorPointStore();
+  std::lock_guard lock(store.mutex);
+  store.has_non_embedded = has_state;
+  if (has_state) {
+    store.non_embedded_visible = state.visible;
+    store.non_embedded_render_mode = state.render_mode;
+    store.non_embedded_shape = state.shape;
+    store.non_embedded_hidden_reason = state.hidden_reason;
+  } else {
+    store.non_embedded_visible = false;
+    store.non_embedded_render_mode = CursorRenderMode::unknown;
+    store.non_embedded_shape = RemoteCursorShape::none;
+    store.non_embedded_hidden_reason = CursorHiddenReason::unspecified;
+  }
+}
+#endif
 
 }  // namespace
 
@@ -113,6 +142,35 @@ bool MapHostCursorStateToRemoteApp(
   state->position_valid = mapping.inside;
   state->x = mapping.x;
   state->y = mapping.y;
+
+  // RemoteApp window capture runs with show_cursor == false, so the host
+  // cursor is never baked into its video frames. Ignore the primary desktop's
+  // CursorRenderMode::embedded state so the native controller cursor does not
+  // disappear when the primary desktop falls back to software-embedded cursor.
+  if (state->render_mode == CursorRenderMode::embedded) {
+    bool applied_snapshot = false;
+    {
+      auto& store = HostCursorPointStore();
+      std::lock_guard lock(store.mutex);
+      if (store.has_non_embedded &&
+          store.non_embedded_render_mode != CursorRenderMode::embedded &&
+          store.non_embedded_render_mode != CursorRenderMode::unknown) {
+        state->render_mode = store.non_embedded_render_mode;
+        state->visible = store.non_embedded_visible;
+        state->shape = store.non_embedded_shape;
+        state->hidden_reason = store.non_embedded_hidden_reason;
+        applied_snapshot = true;
+      }
+    }
+    if (!applied_snapshot) {
+      state->render_mode = CursorRenderMode::separate;
+      state->visible = true;
+      if (state->shape == RemoteCursorShape::none) {
+        state->shape = RemoteCursorShape::default_cursor;
+      }
+      state->hidden_reason = CursorHiddenReason::unspecified;
+    }
+  }
   return true;
 }
 
@@ -147,6 +205,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
 
   SecureDesktopCursorSnapshot secure_cursor{};
   if (SharedSecureDesktopCursorState().Get(&secure_cursor)) {
+    RecordHostNonEmbeddedCursorState(false, {});
     if (!secure_cursor.valid) {
       state->hidden_reason = CursorHiddenReason::secure_desktop_pending;
       return false;
@@ -180,6 +239,13 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   // can arrive before the desktop pixels reflecting it.
   const bool embedded = SharedCapturedCursorState().IsEmbedded(cursor_monitor);
   impl_->cursor.Sample(info, embedded, state);
+  if (embedded) {
+    CursorState non_embedded = *state;
+    impl_->cursor.Sample(info, false, &non_embedded);
+    RecordHostNonEmbeddedCursorState(true, non_embedded);
+  } else {
+    RecordHostNonEmbeddedCursorState(true, *state);
+  }
   if (bitmap && state->visible && info.hCursor) {
     if (info.hCursor != impl_->last_handle) {
       impl_->last_handle = info.hCursor;

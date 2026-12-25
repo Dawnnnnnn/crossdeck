@@ -1,5 +1,16 @@
 #include "virtual_microphone.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <wrl/client.h>
+
+#include "platform/windows/vb_cable_endpoint.h"
+#endif
+
 #ifndef __OHOS__
 #include <SDL3/SDL_audio.h>
 
@@ -56,7 +67,52 @@ SDL_AudioDeviceID FindVirtualCable() {
 #endif
 
 #ifdef _WIN32
-bool VirtualMicrophone::HasCableEndpoint() { return FindVirtualCable() != 0; }
+namespace {
+
+// Enumerates active Windows audio render endpoints through native MMDevice COM
+// instead of SDL_GetAudioPlaybackDevices so background setup/status probes can
+// never race with SDL_Quit() on application shutdown.
+bool HasWindowsMmDeviceCableEndpoint() {
+  const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const bool should_uninit = SUCCEEDED(co_hr);
+  if (FAILED(co_hr) && co_hr != RPC_E_CHANGED_MODE) {
+    return false;
+  }
+
+  bool found = false;
+  {
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                   CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) &&
+        enumerator) {
+      Microsoft::WRL::ComPtr<IMMDeviceCollection> endpoints;
+      UINT count = 0;
+      if (SUCCEEDED(enumerator->EnumAudioEndpoints(
+              eRender, DEVICE_STATE_ACTIVE, &endpoints)) &&
+          endpoints && SUCCEEDED(endpoints->GetCount(&count))) {
+        for (UINT i = 0; i < count; ++i) {
+          Microsoft::WRL::ComPtr<IMMDevice> device;
+          if (SUCCEEDED(endpoints->Item(i, &device)) && device &&
+              IsVbCableEndpoint(device.Get())) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (should_uninit) {
+    CoUninitialize();
+  }
+  return found;
+}
+
+}  // namespace
+
+bool VirtualMicrophone::HasCableEndpoint() {
+  return HasWindowsMmDeviceCableEndpoint();
+}
 #endif
 
 VirtualMicrophone::VirtualMicrophone() = default;
