@@ -4966,7 +4966,7 @@ export component StreamWindow inherits Window {
                         }
                     }
                     if root.displays.length > 0: SurfaceSeparator {
-                        width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                        height: 1px; outline-color: UiSurface.separator;
                     }
                     MoreMenuRow {
                         icon: root.fullscreen-enabled ? FontAwesomeIcons.compress : FontAwesomeIcons.expand;
@@ -5047,7 +5047,7 @@ export component StreamWindow inherits Window {
                         }
                     }
                     SurfaceSeparator {
-                        width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                        height: 1px; outline-color: UiSurface.separator;
                     }
                     MoreMenuRow {
                         icon: FontAwesomeIcons.signal;
@@ -5122,14 +5122,17 @@ export component StreamWindow inherits Window {
                 }
                 settings-scroll := ScrollView {
                     x: 0px; y: 46px;
-                    width: parent.width;
+                    width: root.video-menu-width;
                     height: max(0px, parent.height - 46px);
-                    content-width: self.visible-width;
+                    content-width: root.video-menu-width;
                     content-height: settings-tab-body.preferred-height;
                     horizontal-scrollbar-policy: always-off;
                     vertical-scrollbar-policy: as-needed;
                     settings-tab-body := VerticalLayout {
-                        width: settings-scroll.content-width;
+                        x: 0px; y: 0px;
+                        min-width: 0px;
+                        width: root.video-menu-width;
+                        height: self.preferred-height;
                         padding-left: 10px; padding-right: 16px;
                         padding-top: 4px; padding-bottom: 10px;
                         spacing: 8px;
@@ -5219,32 +5222,38 @@ export component StreamWindow inherits Window {
                                 if root.remote-resolution-visible: VerticalLayout {
                                     horizontal-stretch: 6; min-width: 0px; spacing: 4px;
                                     Text { text: StreamStrings.remote-resolution; color: UiTheme.secondary-text(#5c626c); font-size: 11px; height: 16px; overflow: elide; }
-                                    SettingsSelect {
+                                    Rectangle {
                                         height: StreamSettingsStyle.control-height;
-                                        width: parent.width;
-                                        maximum-popup-height: 220px;
-                                        model: root.remote-resolutions;
-                                        current-index <=> root.resolution-selection;
-                                        enabled: root.remote-resolution-enabled;
-                                        selected(index) => {
-                                            root.change-remote-resolution(index);
-                                            root.restore-confirmed-resolution();
+                                        SettingsSelect {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            maximum-popup-height: 220px;
+                                            model: root.remote-resolutions;
+                                            current-index <=> root.resolution-selection;
+                                            enabled: root.remote-resolution-enabled;
+                                            selected(index) => {
+                                                root.change-remote-resolution(index);
+                                                root.restore-confirmed-resolution();
+                                            }
                                         }
                                     }
                                 }
                                 if root.remote-dpi-visible: VerticalLayout {
                                     horizontal-stretch: 4; min-width: 0px; spacing: 4px;
                                     Text { text: StreamStrings.remote-dpi; color: UiTheme.secondary-text(#5c626c); font-size: 11px; height: 16px; overflow: elide; }
-                                    SettingsSelect {
+                                    Rectangle {
                                         height: StreamSettingsStyle.control-height;
-                                        width: parent.width;
-                                        maximum-popup-height: 220px;
-                                        model: root.remote-dpi-options;
-                                        current-index <=> root.dpi-selection;
-                                        enabled: root.remote-dpi-enabled;
-                                        selected(index) => {
-                                            root.change-remote-dpi(index);
-                                            root.restore-confirmed-dpi();
+                                        SettingsSelect {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            maximum-popup-height: 220px;
+                                            model: root.remote-dpi-options;
+                                            current-index <=> root.dpi-selection;
+                                            enabled: root.remote-dpi-enabled;
+                                            selected(index) => {
+                                                root.change-remote-dpi(index);
+                                                root.restore-confirmed-dpi();
+                                            }
                                         }
                                     }
                                 }
@@ -5259,15 +5268,18 @@ export component StreamWindow inherits Window {
                             }
                             if root.remote-update-action-visible: StreamSettingRow {
                                 label: StreamStrings.remote-update-action;
-                                SettingsButton {
-                                    width: parent.width; height: StreamSettingsStyle.control-height;
-                                    text: root.remote-update-button-text != "" ? root.remote-update-button-text : StreamStrings.remote-update-check-button;
-                                    normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
-                                    text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
-                                    enabled: root.remote-update-action-enabled;
-                                    clicked => {
-                                        root.video-menu-open = false;
-                                        root.trigger-remote-update-button();
+                                Rectangle {
+                                    height: StreamSettingsStyle.control-height;
+                                    SettingsButton {
+                                        width: parent.width; height: parent.height;
+                                        text: root.remote-update-button-text != "" ? root.remote-update-button-text : StreamStrings.remote-update-check-button;
+                                        normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
+                                        text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
+                                        enabled: root.remote-update-action-enabled;
+                                        clicked => {
+                                            root.video-menu-open = false;
+                                            root.trigger-remote-update-button();
+                                        }
                                     }
                                 }
                             }
@@ -5302,21 +5314,24 @@ export component StreamWindow inherits Window {
                                         color: UiTheme.secondary-text(#5c626c);
                                         font-size: 11px; height: 16px; overflow: elide;
                                     }
-                                    SettingsSelect {
+                                    Rectangle {
                                         height: StreamSettingsStyle.control-height;
-                                        width: parent.width;
-                                        maximum-popup-height: 200px;
-                                        model: [
-                                            StreamStrings.quality-low,
-                                            StreamStrings.quality-medium,
-                                            StreamStrings.quality-high,
-                                            StreamStrings.quality-ultra,
-                                            StreamStrings.quality-original,
-                                        ];
-                                        current-index <=> root.video-quality-index;
-                                        enabled: root.video-settings-enabled;
-                                        selected(index) => {
-                                            root.change-video-settings(index, root.frame-rate-index, root.adaptation-policy-index);
+                                        SettingsSelect {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            maximum-popup-height: 200px;
+                                            model: [
+                                                StreamStrings.quality-low,
+                                                StreamStrings.quality-medium,
+                                                StreamStrings.quality-high,
+                                                StreamStrings.quality-ultra,
+                                                StreamStrings.quality-original,
+                                            ];
+                                            current-index <=> root.video-quality-index;
+                                            enabled: root.video-settings-enabled;
+                                            selected(index) => {
+                                                root.change-video-settings(index, root.frame-rate-index, root.adaptation-policy-index);
+                                            }
                                         }
                                     }
                                 }
@@ -5404,14 +5419,17 @@ export component StreamWindow inherits Window {
                                 }
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    for sc in root.shortcuts: SettingsButton {
-                                        horizontal-stretch: 1; height: 28px;
-                                        text: sc; text-size: 11px;
-                                        enabled: root.shortcuts-enabled && (sc != "Ctrl+Alt+Del" || root.secure-attention-available);
-                                        clicked => {
-                                            root.video-menu-open = false;
-                                            input-focus.focus();
-                                            root.send-shortcut(sc);
+                                    for sc in root.shortcuts: Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 28px;
+                                        SettingsButton {
+                                            width: parent.width; height: parent.height;
+                                            text: sc; text-size: 11px;
+                                            enabled: root.shortcuts-enabled && (sc != "Ctrl+Alt+Del" || root.secure-attention-available);
+                                            clicked => {
+                                                root.video-menu-open = false;
+                                                input-focus.focus();
+                                                root.send-shortcut(sc);
+                                            }
                                         }
                                     }
                                 }
@@ -5438,19 +5456,22 @@ export component StreamWindow inherits Window {
                             }
                             StreamSettingRow {
                                 label: StreamStrings.keyboard;
-                                SettingsButton {
-                                    width: parent.width; height: StreamSettingsStyle.control-height;
-                                    text: MappingStrings.title;
-                                    normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
-                                    text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
-                                    enabled: root.mapping-platform != "";
-                                    clicked => { root.mapping-command("open", 0); }
-                                    Text {
-                                        x: parent.width - 30px; width: 20px; height: parent.height;
-                                        text: FontAwesomeIcons.angle-right; font-family: "Font Awesome 6 Free";
-                                        font-weight: 900; font-size: 11px;
-                                        color: parent.enabled ? UiTheme.secondary-text(#5c626c) : UiTheme.disabled-text;
-                                        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                                Rectangle {
+                                    height: StreamSettingsStyle.control-height;
+                                    SettingsButton {
+                                        width: parent.width; height: parent.height;
+                                        text: MappingStrings.title;
+                                        normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
+                                        text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
+                                        enabled: root.mapping-platform != "";
+                                        clicked => { root.mapping-command("open", 0); }
+                                        Text {
+                                            x: parent.width - 30px; width: 20px; height: parent.height;
+                                            text: FontAwesomeIcons.angle-right; font-family: "Font Awesome 6 Free";
+                                            font-weight: 900; font-size: 11px;
+                                            color: parent.enabled ? UiTheme.secondary-text(#5c626c) : UiTheme.disabled-text;
+                                            horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                                        }
                                     }
                                 }
                             }
