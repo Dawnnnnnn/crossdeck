@@ -36,7 +36,8 @@ struct MacSavedDisplayBrightness {
   float brightness = 1.0f;
   uint8_t has_brightness = 0;
   uint8_t backend = 0;
-  uint8_t reserved[2] = {0, 0};
+  uint8_t ddc_powered_off = 0;
+  uint8_t reserved = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<MacGuardPacketHeader>,

@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace crossdesk {
 
@@ -35,6 +36,50 @@ class MacVideoFrameScheduler {
   struct State;
   static void Request(std::shared_ptr<State> state);
   std::shared_ptr<State> state_;
+};
+
+// macOS 14+ CAMetalDisplayLink driver running on a dedicated high-priority
+// presentation thread/RunLoop completely decoupled from the AppKit main queue.
+// Aligns Metal rendering with ProMotion 120Hz VSync targetTimestamp and auto-
+// pauses during static desktop periods. On macOS 13 or when CAMetalDisplayLink
+// is unavailable, Start() returns false so callers fall back seamlessly.
+class MacMetalDisplayLinkScheduler {
+ public:
+  struct Update {
+    // Opaque id<CAMetalDrawable> valid only for the duration of the callback.
+    void* drawable = nullptr;
+    double target_timestamp = 0.0;
+    double target_presentation_timestamp = 0.0;
+  };
+
+  // Runs on the dedicated presentation thread. Return true if a frame was
+  // rendered or work remains pending; return false when idle.
+  using UpdateCallback = std::function<bool(const Update&)>;
+
+  MacMetalDisplayLinkScheduler();
+  ~MacMetalDisplayLinkScheduler();
+  MacMetalDisplayLinkScheduler(const MacMetalDisplayLinkScheduler&) = delete;
+  MacMetalDisplayLinkScheduler& operator=(
+      const MacMetalDisplayLinkScheduler&) = delete;
+
+  static bool IsRuntimeSupported();
+
+  // |opaque_metal_layer| is a CAMetalLayer* kept opaque for C++ callers.
+  bool Start(void* opaque_metal_layer, UpdateCallback callback,
+             float display_max_hz = 60.0f, bool direct_scanout = false);
+  void SetDisplayRefreshRate(float display_max_hz, bool direct_scanout = false);
+  // Thread-safe wakeup callable from decoder, GPU completion, or main thread.
+  void SignalWork();
+  // Synchronously invalidates CAMetalDisplayLink on its RunLoop thread and
+  // joins the presentation thread so zero callbacks can fire after return.
+  void Stop();
+  bool IsActive() const;
+
+ private:
+  struct Impl;
+  std::shared_ptr<Impl> SnapshotImpl() const;
+  mutable std::mutex state_mutex_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace crossdesk

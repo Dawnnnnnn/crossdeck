@@ -7,7 +7,10 @@
 #ifndef _SCK_CAPTURE_POLICY_H_
 #define _SCK_CAPTURE_POLICY_H_
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -239,6 +242,104 @@ inline bool ShouldWaitForWakingDisplay(
   if (current_display_builtin) return true;
   return privacy_exit_grace_until != std::chrono::steady_clock::time_point{} &&
          now < privacy_exit_grace_until;
+}
+
+// Numeric values matching macOS 15+ SCCaptureDynamicRange so compilation stays
+// 100% compatible with both macOS 14 and macOS 15+ SDKs.
+inline constexpr int64_t kSckDynamicRangeSdr = 0;
+inline constexpr int64_t kSckDynamicRangeHdrLocalDisplay = 1;
+inline constexpr int64_t kSckDynamicRangeHdrCanonicalDisplay = 2;
+inline constexpr double kMacEdrHeadroomThreshold = 1.05;
+
+struct MacDisplayHdrMetrics {
+  bool is_hdr = false;
+  uint16_t max_cll = 0;
+  uint16_t max_fall = 0;
+  uint32_t max_display_mastering_luminance = 0;
+  uint32_t min_display_mastering_luminance = 0;
+};
+
+// Derives static HDR10 mastering/CLL estimates from AppKit NSScreen EDR
+// headroom values cached on the main thread. Returns is_hdr=false for SDR
+// panels or invalid/NaN values.
+inline MacDisplayHdrMetrics ComputeMacHdrMetadataFromHeadroom(
+    double current_edr_headroom, double potential_edr_headroom,
+    double reference_edr_headroom = 0.0) {
+  MacDisplayHdrMetrics out{};
+  const auto sanitize = [](double v) -> double {
+    return (std::isfinite(v) && v > 0.0) ? v : 0.0;
+  };
+  const double cur = sanitize(current_edr_headroom);
+  const double pot = sanitize(potential_edr_headroom);
+  const double ref = sanitize(reference_edr_headroom);
+  const double max_headroom = std::max(cur, std::max(pot, ref));
+  if (max_headroom <= kMacEdrHeadroomThreshold) {
+    return out;
+  }
+
+  // Prefer live/reference headroom when available; fall back to potential
+  // headroom (e.g. when XDR brightness temporarily reduces current headroom).
+  const double effective =
+      ref > kMacEdrHeadroomThreshold
+          ? ref
+          : (cur > kMacEdrHeadroomThreshold ? cur : pot);
+  const long peak_raw = std::lround(effective * 100.0);
+  const uint32_t peak_nits =
+      static_cast<uint32_t>(std::clamp<long>(peak_raw, 400L, 1600L));
+  out.is_hdr = true;
+  out.max_display_mastering_luminance = peak_nits;
+  out.min_display_mastering_luminance = 50u;  // 0.005 nits (10^-4 cd/m^2)
+  out.max_cll = static_cast<uint16_t>(peak_nits);
+  out.max_fall = static_cast<uint16_t>(
+      std::min<uint32_t>(peak_nits, std::max<uint32_t>(200u, peak_nits / 2u)));
+  return out;
+}
+
+struct SckHdrCaptureInput {
+  bool os_supports_hdr_dynamic_range = false;
+  bool display_is_hdr = false;
+  bool client_requested_hdr = false;
+  bool target_is_window = false;
+  bool runtime_hdr_failed = false;
+};
+
+struct SckHdrCaptureDecision {
+  bool use_hdr_10bit = false;
+  int64_t dynamic_range = kSckDynamicRangeSdr;
+  bool fallback_to_sdr = false;
+};
+
+// Decides whether ScreenCaptureKit should configure macOS 15+ HDRLocalDisplay
+// with 10-bit 4:2:0 video range or fall back cleanly to 8-bit SDR.
+inline SckHdrCaptureDecision EvaluateSckHdrCapturePolicy(
+    const SckHdrCaptureInput& in) {
+  SckHdrCaptureDecision out{};
+  if (!in.client_requested_hdr) {
+    return out;
+  }
+  if (!in.os_supports_hdr_dynamic_range || !in.display_is_hdr ||
+      in.target_is_window || in.runtime_hdr_failed) {
+    out.fallback_to_sdr = true;
+    return out;
+  }
+  out.use_hdr_10bit = true;
+  out.dynamic_range = kSckDynamicRangeHdrLocalDisplay;
+  return out;
+}
+
+// Rebuilds SCStream cleanly whenever toggling between 8-bit SDR and 10-bit HDR
+// so ScreenCaptureKit allocates a fresh IOSurface pool and color attachments.
+inline bool ShouldRebuildSckStreamForDynamicRange(bool has_stream,
+                                                  bool applied_hdr_10bit,
+                                                  bool desired_hdr_10bit) {
+  return !has_stream || (applied_hdr_10bit != desired_hdr_10bit);
+}
+
+// Returns packed row byte width for bi-planar 4:2:0 CVPixelBuffers:
+// 8-bit NV12 uses 1 byte per component (Y=width, UV=width);
+// 10-bit P010/'x420'/'xf20' uses 2 bytes per component (Y=width*2, UV=width*2).
+inline size_t ComputeBiPlanarRowBytes(size_t width, bool is_10bit) {
+  return width * (is_10bit ? size_t{2} : size_t{1});
 }
 
 }  // namespace crossdesk

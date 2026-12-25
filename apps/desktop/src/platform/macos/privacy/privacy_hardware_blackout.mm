@@ -5,6 +5,7 @@
  */
 
 #include "privacy_hardware_blackout.h"
+#include "privacy_ddcci_mac_policy.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -95,6 +96,163 @@ const CoreDisplayApi& GetCoreDisplayApi() {
   static const CoreDisplayApi api;
   return api;
 }
+
+#if defined(__arm64__) || defined(__aarch64__)
+struct IOAVServiceApi {
+  using CreateFn = CFTypeRef (*)(CFAllocatorRef);
+  using CreateWithServiceFn = CFTypeRef (*)(CFAllocatorRef, io_service_t);
+  using WriteI2CFn = IOReturn (*)(CFTypeRef, uint32_t, uint32_t, void*,
+                                  uint32_t);
+  using ReadI2CFn = IOReturn (*)(CFTypeRef, uint32_t, uint32_t, void*,
+                                 uint32_t);
+
+  void* handle = nullptr;
+  CreateFn create = nullptr;
+  CreateWithServiceFn create_with_service = nullptr;
+  WriteI2CFn write_i2c = nullptr;
+  ReadI2CFn read_i2c = nullptr;
+
+  IOAVServiceApi() {
+    auto lookup = [&](const char* name) -> void* {
+      if (void* sym = dlsym(RTLD_DEFAULT, name)) return sym;
+      if (!handle) {
+        handle = dlopen(
+            "/System/Library/Frameworks/IOKit.framework/IOKit",
+            RTLD_LAZY | RTLD_LOCAL);
+      }
+      return handle ? dlsym(handle, name) : nullptr;
+    };
+    create = reinterpret_cast<CreateFn>(lookup("IOAVServiceCreate"));
+    create_with_service = reinterpret_cast<CreateWithServiceFn>(
+        lookup("IOAVServiceCreateWithService"));
+    write_i2c = reinterpret_cast<WriteI2CFn>(lookup("IOAVServiceWriteI2C"));
+    read_i2c = reinterpret_cast<ReadI2CFn>(lookup("IOAVServiceReadI2C"));
+  }
+
+  bool available() const {
+    return write_i2c != nullptr &&
+           (create_with_service != nullptr || create != nullptr);
+  }
+};
+
+const IOAVServiceApi& GetIOAVServiceApi() {
+  static const IOAVServiceApi api;
+  return api;
+}
+
+// Collects owned IOAVServiceRef handles (caller must CFRelease each) for
+// external displays attached via Apple Silicon DCPAVServiceProxy. Built-in
+// ("Embedded") panels are strictly skipped.
+std::vector<CFTypeRef> CollectExternalAppleSiliconAVServices(
+    bool allow_default_fallback) {
+  std::vector<CFTypeRef> services;
+  const auto& api = GetIOAVServiceApi();
+  if (!api.available()) return services;
+
+  if (api.create_with_service) {
+    io_iterator_t iter = IO_OBJECT_NULL;
+    CFMutableDictionaryRef matching = IOServiceMatching("DCPAVServiceProxy");
+    if (matching && IOServiceGetMatchingServices(kIOMainPortDefault, matching,
+                                                 &iter) == KERN_SUCCESS) {
+      io_service_t entry = IO_OBJECT_NULL;
+      while ((entry = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        bool is_external = false;
+        CFTypeRef loc = IORegistryEntryCreateCFProperty(
+            entry, CFSTR("Location"), kCFAllocatorDefault, 0);
+        if (loc) {
+          if (CFGetTypeID(loc) == CFStringGetTypeID() &&
+              CFEqual(loc, CFSTR("External"))) {
+            is_external = true;
+          }
+          CFRelease(loc);
+        }
+        if (is_external) {
+          CFTypeRef av = api.create_with_service(kCFAllocatorDefault, entry);
+          if (av) {
+            services.push_back(av);
+          }
+        }
+        IOObjectRelease(entry);
+      }
+      IOObjectRelease(iter);
+    }
+  }
+
+  // Fallback for desktop Apple Silicon Macs (Mac Mini / Mac Studio / Mac Pro)
+  // without any built-in panel if DCPAVServiceProxy enumeration returned none.
+  if (services.empty() && allow_default_fallback && api.create) {
+    CFTypeRef av = api.create(kCFAllocatorDefault);
+    if (av) {
+      services.push_back(av);
+    }
+  }
+  return services;
+}
+
+bool WriteAppleSiliconDdcVcp(const IOAVServiceApi& api, CFTypeRef av_service,
+                             uint8_t vcp_code, uint16_t value, int attempts,
+                             int delay_ms) {
+  if (!api.write_i2c || !av_service) return false;
+  auto packet = BuildMacDdcSetVcpPacket(vcp_code, value);
+  bool any_ok = false;
+  for (int i = 0; i < attempts; ++i) {
+    if (i > 0 && delay_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    }
+    if (api.write_i2c(av_service, kMacDdcI2cChipAddress, kMacDdcI2cDataAddress,
+                      packet.data(),
+                      static_cast<uint32_t>(packet.size())) == kIOReturnSuccess) {
+      any_ok = true;
+    }
+  }
+  return any_ok;
+}
+
+MacDdcGetVcpReply ProbeAppleSiliconDdcVcp(const IOAVServiceApi& api,
+                                          CFTypeRef av_service,
+                                          uint8_t vcp_code) {
+  if (!api.write_i2c || !api.read_i2c || !av_service) return {};
+  auto request = BuildMacDdcGetVcpPacket(vcp_code);
+  if (api.write_i2c(av_service, kMacDdcI2cChipAddress, kMacDdcI2cDataAddress,
+                    request.data(),
+                    static_cast<uint32_t>(request.size())) != kIOReturnSuccess) {
+    return {};
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(35));
+  uint8_t reply[12]{};
+  if (api.read_i2c(av_service, kMacDdcI2cChipAddress, kMacDdcI2cDataAddress,
+                   reply, sizeof(reply)) != kIOReturnSuccess) {
+    return {};
+  }
+  return ParseMacDdcGetVcpReply(reply, sizeof(reply), vcp_code);
+}
+
+bool HasEligibleExternalDdcDisplay(bool* all_physical_are_external_non_apple) {
+  std::vector<CGDirectDisplayID> physical;
+  if (!EnumerateOnlinePhysicalMacDisplays(physical) || physical.empty()) {
+    if (all_physical_are_external_non_apple) {
+      *all_physical_are_external_non_apple = false;
+    }
+    return false;
+  }
+  bool any_eligible = false;
+  bool all_eligible = true;
+  for (CGDirectDisplayID id : physical) {
+    const bool eligible = IsMacExternalDdcEligibleDisplay(
+        CGDisplayIsBuiltin(id) == 1, CGDisplayVendorNumber(id),
+        CGDisplayModelNumber(id));
+    if (eligible) {
+      any_eligible = true;
+    } else {
+      all_eligible = false;
+    }
+  }
+  if (all_physical_are_external_non_apple) {
+    *all_physical_are_external_non_apple = any_eligible && all_eligible;
+  }
+  return any_eligible;
+}
+#endif  // defined(__arm64__) || defined(__aarch64__)
 
 io_service_t FindIODisplayService(CGDirectDisplayID id) {
   io_iterator_t iter = IO_OBJECT_NULL;
@@ -267,6 +425,84 @@ bool HasMacHardwareBlackoutSupport() {
   return true;
 }
 
+bool HasMacAppleSiliconDdcSupport() {
+#if defined(__arm64__) || defined(__aarch64__)
+  return GetIOAVServiceApi().available();
+#else
+  return false;
+#endif
+}
+
+size_t PowerOffExternalMacDisplaysDdc() {
+#if defined(__arm64__) || defined(__aarch64__)
+  const auto& api = GetIOAVServiceApi();
+  if (!api.available()) return 0;
+  bool all_external = false;
+  if (!HasEligibleExternalDdcDisplay(&all_external)) return 0;
+
+  std::vector<CFTypeRef> services =
+      CollectExternalAppleSiliconAVServices(/*allow_default_fallback=*/all_external);
+  size_t powered_off = 0;
+  for (CFTypeRef av : services) {
+    const auto probe = ProbeAppleSiliconDdcVcp(api, av, kMacDdcVcpPowerMode);
+    if (probe.status == MacDdcReplyStatus::kUnsupportedVcp) {
+      CFRelease(av);
+      continue;
+    }
+    // Prefer DPMS Standby/Off (0x04) so the monitor's I2C MCU stays awake for
+    // deterministic VCP 0xD6 = 0x01 wake; fall back to 0x05 if rejected.
+    bool ok = WriteAppleSiliconDdcVcp(api, av, kMacDdcVcpPowerMode,
+                                      kMacDdcPowerStandby, /*attempts=*/2,
+                                      /*delay_ms=*/10);
+    if (!ok) {
+      ok = WriteAppleSiliconDdcVcp(api, av, kMacDdcVcpPowerMode,
+                                   kMacDdcPowerOff, /*attempts=*/2,
+                                   /*delay_ms=*/10);
+    }
+    if (ok) {
+      ++powered_off;
+    }
+    CFRelease(av);
+  }
+  if (powered_off > 0) {
+    LOG_INFO("macOS privacy: Apple Silicon IOAVService DDC/CI VCP 0xD6 "
+             "power-off sent to {} external display(s)",
+             powered_off);
+  }
+  return powered_off;
+#else
+  return 0;
+#endif
+}
+
+size_t WakeExternalMacDisplaysDdc() {
+#if defined(__arm64__) || defined(__aarch64__)
+  const auto& api = GetIOAVServiceApi();
+  if (!api.available()) return 0;
+  bool all_external = false;
+  (void)HasEligibleExternalDdcDisplay(&all_external);
+
+  std::vector<CFTypeRef> services =
+      CollectExternalAppleSiliconAVServices(/*allow_default_fallback=*/all_external);
+  size_t woken = 0;
+  for (CFTypeRef av : services) {
+    if (WriteAppleSiliconDdcVcp(api, av, kMacDdcVcpPowerMode, kMacDdcPowerOn,
+                                /*attempts=*/2, /*delay_ms=*/15)) {
+      ++woken;
+    }
+    CFRelease(av);
+  }
+  if (woken > 0) {
+    LOG_INFO("macOS privacy: Apple Silicon IOAVService DDC/CI VCP 0xD6=0x01 "
+             "wake sent to {} external display(s)",
+             woken);
+  }
+  return woken;
+#else
+  return 0;
+#endif
+}
+
 bool TryGetMacDisplayBrightness(CGDirectDisplayID id, float& brightness,
                                 MacBrightnessBackend& backend) {
   backend = MacBrightnessBackend::kNone;
@@ -371,6 +607,14 @@ void WakeMacDisplaysAfterPrivacy(const char* reason) {
 void RestoreMacHardwareBlackoutDisplays(
     const std::vector<MacSavedDisplayBrightness>& saved,
     const char* wake_reason) {
+  const bool had_ddc_power_off = std::any_of(
+      saved.begin(), saved.end(),
+      [](const MacSavedDisplayBrightness& e) { return e.ddc_powered_off != 0; });
+  if (had_ddc_power_off) {
+    // Symmetrically wake external HDMI/DP monitors via Apple Silicon IOAVService
+    // DDC/CI VCP 0xD6 = 0x01 on both normal exit and crash-guard recovery.
+    (void)WakeExternalMacDisplaysDdc();
+  }
   // Wake displays FIRST so display brightness commands are not dropped while
   // a display is still asleep.
   WakeMacDisplaysAfterPrivacy(wake_reason);
@@ -378,9 +622,13 @@ void RestoreMacHardwareBlackoutDisplays(
   auto restore_pass = [&](bool only_unrestored, bool log_failure) -> bool {
     bool needs_retry = false;
     for (const auto& entry : saved) {
-      if (!entry.has_brightness || entry.display_id == 0) continue;
+      if (entry.display_id == 0) continue;
       const auto id = static_cast<CGDirectDisplayID>(entry.display_id);
       if (CGDisplayIsOnline(id) != 1) continue;
+      if (entry.ddc_powered_off != 0 && CGDisplayIsAsleep(id) == 1) {
+        needs_retry = true;
+      }
+      if (!entry.has_brightness) continue;
       const float expected = ClampMacBrightness(entry.brightness);
       if (only_unrestored) {
         float current = 0.0f;
@@ -419,6 +667,9 @@ void RestoreMacHardwareBlackoutDisplays(
 
   if (restore_pass(/*only_unrestored=*/false, /*log_failure=*/false)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    if (had_ddc_power_off) {
+      (void)WakeExternalMacDisplaysDdc();
+    }
     WakeMacDisplaysAfterPrivacy(wake_reason);
     (void)restore_pass(/*only_unrestored=*/true, /*log_failure=*/true);
   }
@@ -684,6 +935,8 @@ bool MacPrivacyHardwareBlackout::Engage(std::string& error) {
     return false;
   }
 
+  const bool ddc_supported = HasMacAppleSiliconDdcSupport();
+  bool any_ddc_candidate = false;
   saved_.clear();
   saved_.reserve(std::min<size_t>(online.size(), kMacGuardMaxDisplays));
   for (CGDirectDisplayID id : online) {
@@ -697,10 +950,19 @@ bool MacPrivacyHardwareBlackout::Engage(std::string& error) {
       entry.has_brightness = 1;
       entry.backend = static_cast<uint8_t>(backend);
     }
+    if (ddc_supported &&
+        IsMacExternalDdcEligibleDisplay(CGDisplayIsBuiltin(id) == 1,
+                                        CGDisplayVendorNumber(id),
+                                        CGDisplayModelNumber(id))) {
+      // Mark before arming the crash guard so an unexpected parent death right
+      // after DDC/CI VCP 0xD6 power-off always triggers symmetric 0xD6 = 0x01.
+      entry.ddc_powered_off = 1;
+      any_ddc_candidate = true;
+    }
     saved_.push_back(entry);
   }
 
-  // Arm crash guard BEFORE dimming any physical display.
+  // Arm crash guard BEFORE dimming or powering off any physical display.
   if (!SyncSavedDisplaysToGuard(2000)) {
     saved_.clear();
     error = "Could not arm macOS hardware blackout recovery guard";
@@ -723,7 +985,12 @@ bool MacPrivacyHardwareBlackout::Engage(std::string& error) {
     }
   }
 
-  if (brightness_dimmed == 0 && gamma_blacked == 0) {
+  // Best-effort Apple Silicon IOAVService DDC/CI VCP 0xD6 power-off for
+  // external non-Apple monitors; failures silently keep Gamma=0 + black cover.
+  const size_t ddc_powered_off =
+      any_ddc_candidate ? PowerOffExternalMacDisplaysDdc() : 0;
+
+  if (brightness_dimmed == 0 && gamma_blacked == 0 && ddc_powered_off == 0) {
     RestoreMacHardwareBlackoutDisplays(
         saved_, "CrossDeck privacy hardware blackout rollback");
     saved_.clear();
@@ -734,8 +1001,8 @@ bool MacPrivacyHardwareBlackout::Engage(std::string& error) {
 
   engaged_ = true;
   LOG_INFO(
-      "macOS zero-topology hardware blackout engaged: displays={}, backlight_zeroed={}, gamma_zeroed={}",
-      saved_.size(), brightness_dimmed, gamma_blacked);
+      "macOS zero-topology hardware blackout engaged: displays={}, backlight_zeroed={}, gamma_zeroed={}, ddc_powered_off={}",
+      saved_.size(), brightness_dimmed, gamma_blacked, ddc_powered_off);
   return true;
 }
 
@@ -750,7 +1017,9 @@ bool MacPrivacyHardwareBlackout::Maintain() {
   std::vector<CGDirectDisplayID> online;
   if (!EnumerateOnlinePhysicalMacDisplays(online)) return true;
 
+  const bool ddc_supported = HasMacAppleSiliconDdcSupport();
   bool added_display = false;
+  bool added_ddc_display = false;
   for (CGDirectDisplayID id : online) {
     const auto it = std::find_if(
         saved_.begin(), saved_.end(),
@@ -765,6 +1034,13 @@ bool MacPrivacyHardwareBlackout::Maintain() {
         entry.has_brightness = 1;
         entry.backend = static_cast<uint8_t>(backend);
       }
+      if (ddc_supported &&
+          IsMacExternalDdcEligibleDisplay(CGDisplayIsBuiltin(id) == 1,
+                                          CGDisplayVendorNumber(id),
+                                          CGDisplayModelNumber(id))) {
+        entry.ddc_powered_off = 1;
+        added_ddc_display = true;
+      }
       saved_.push_back(entry);
       added_display = true;
     }
@@ -774,6 +1050,9 @@ bool MacPrivacyHardwareBlackout::Maintain() {
     LOG_WARN("macOS hardware blackout guard failed to sync hotplugged display");
     Stop();
     return false;
+  }
+  if (added_ddc_display) {
+    (void)PowerOffExternalMacDisplaysDdc();
   }
 
   for (const auto& entry : saved_) {

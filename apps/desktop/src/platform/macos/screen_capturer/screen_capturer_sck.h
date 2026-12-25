@@ -89,6 +89,11 @@ class ScreenCapturerSck : public ScreenCapturer {
   std::vector<DisplayInfo> GetDisplayInfoList() override;
 
   bool RefreshIdleDisplays(const std::function<bool(size_t)>& accept) override;
+  bool SetHdrPassthroughEnabled(bool enabled) override;
+  bool IsHdrPassthroughEnabled() const override;
+  bool IsCurrentDisplayHdr() const override;
+  bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const override;
 
   // RemoteApp single-window capture controls (0 reverts to display capture).
   int SetTargetWindow(uint64_t window_id);
@@ -109,6 +114,7 @@ class ScreenCapturerSck : public ScreenCapturer {
   unsigned char* nv12_frame_ = nullptr;
   bool inited_ = false;
   uint64_t pending_target_window_id_ = 0;
+  bool pending_hdr_passthrough_enabled_ = false;
 
   // thread
   std::thread capture_thread_;

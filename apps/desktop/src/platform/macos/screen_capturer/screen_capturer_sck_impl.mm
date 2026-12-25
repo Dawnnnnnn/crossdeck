@@ -19,6 +19,7 @@
 #include <IOKit/graphics/IOGraphicsLib.h>
 #include <IOSurface/IOSurface.h>
 #include <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <VideoToolbox/VideoToolbox.h>
 #include <unistd.h>
 #include <chrono>
 #include <cmath>
@@ -111,6 +112,67 @@ static void ReleaseCapturedPixelBuffer(void *owner) {
   }
 }
 
+static bool IsSck8BitBiPlanarFormat(OSType pixel_format) {
+  return pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+         pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+}
+
+static bool IsSck10BitBiPlanarFormat(OSType pixel_format) {
+  return pixel_format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+         pixel_format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+}
+
+static bool IsSupportedSckPixelFormat(OSType pixel_format) {
+  return IsSck8BitBiPlanarFormat(pixel_format) ||
+         IsSck10BitBiPlanarFormat(pixel_format);
+}
+
+// Runtime-only probe for macOS 15+ SCStreamConfiguration.captureDynamicRange.
+// Uses NSSelectorFromString + respondsToSelector: so builds on both macOS 14
+// SDK and macOS 15/26 SDK compile with zero warnings or errors.
+static bool SupportsSckHdrDynamicRangeRuntime() {
+  if (@available(macOS 15.0, *)) {
+    static const bool supported = []() -> bool {
+      @autoreleasepool {
+        SCStreamConfiguration* probe = [[SCStreamConfiguration alloc] init];
+        if (!probe) return false;
+        SEL getter = NSSelectorFromString(@"captureDynamicRange");
+        SEL setter = NSSelectorFromString(@"setCaptureDynamicRange:");
+        return [probe respondsToSelector:getter] &&
+               [probe respondsToSelector:setter];
+      }
+    }();
+    return supported;
+  }
+  return false;
+}
+
+static bool ApplySckCaptureDynamicRange(SCStreamConfiguration* config,
+                                        int64_t dynamic_range) {
+  if (!config) return false;
+  if (@available(macOS 15.0, *)) {
+    SEL setter = NSSelectorFromString(@"setCaptureDynamicRange:");
+    if (![config respondsToSelector:setter]) return false;
+    @try {
+      using SetDynamicRangeImp = void (*)(id, SEL, NSInteger);
+      auto imp = reinterpret_cast<SetDynamicRangeImp>(
+          [config methodForSelector:setter]);
+      if (imp) {
+        imp(config, setter, static_cast<NSInteger>(dynamic_range));
+        return true;
+      }
+      [config setValue:@(static_cast<NSInteger>(dynamic_range))
+                forKey:@"captureDynamicRange"];
+      return true;
+    } @catch (NSException* exception) {
+      LOG_WARN("ScreenCaptureKit captureDynamicRange update failed: {}",
+               exception.name ? exception.name.UTF8String : "unknown");
+      return false;
+    }
+  }
+  return false;
+}
+
 static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
                                          size_t destination_size) {
   auto pixel_buffer = static_cast<CVPixelBufferRef>(owner);
@@ -120,8 +182,7 @@ static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
     return -1;
   }
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
-  if (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-      pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+  if (!IsSupportedSckPixelFormat(pixel_format)) {
     return -1;
   }
 
@@ -135,27 +196,62 @@ static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
     return -1;
   }
 
-  const auto *y_plane = static_cast<const uint8_t *>(
-      CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
-  const auto *uv_plane = static_cast<const uint8_t *>(
-      CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
-  const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
-  const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1);
   int result = 0;
-  if (!y_plane || !uv_plane || y_stride < width || uv_stride < width) {
-    result = -1;
-  } else {
-    for (size_t row = 0; row < height; ++row) {
-      std::memcpy(destination + row * width, y_plane + row * y_stride, width);
+  const bool is_10bit = IsSck10BitBiPlanarFormat(pixel_format);
+  if (is_10bit) {
+    const auto* y_plane = static_cast<const uint8_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
+    const auto* uv_plane = static_cast<const uint8_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
+    const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
+    const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1);
+    const size_t row_bytes = ComputeBiPlanarRowBytes(width, true);
+    if (!y_plane || !uv_plane || y_stride < row_bytes ||
+        uv_stride < row_bytes) {
+      result = -1;
+    } else {
+      // P010 / 'x420' / 'xf20' stores 10-bit samples in the upper bits of each
+      // little-endian uint16_t; shifting right by 8 extracts the 8-bit MSB.
+      for (size_t row = 0; row < height; ++row) {
+        const auto* src = reinterpret_cast<const uint16_t*>(
+            y_plane + row * y_stride);
+        uint8_t* dst = destination + row * width;
+        for (size_t col = 0; col < width; ++col) {
+          dst[col] = static_cast<uint8_t>(src[col] >> 8);
+        }
+      }
+      uint8_t* uv_destination = destination + width * height;
+      for (size_t row = 0; row < height / 2U; ++row) {
+        const auto* src = reinterpret_cast<const uint16_t*>(
+            uv_plane + row * uv_stride);
+        uint8_t* dst = uv_destination + row * width;
+        for (size_t col = 0; col < width; ++col) {
+          dst[col] = static_cast<uint8_t>(src[col] >> 8);
+        }
+      }
     }
-    uint8_t *uv_destination = destination + width * height;
-    for (size_t row = 0; row < height / 2U; ++row) {
-      std::memcpy(uv_destination + row * width,
-                  uv_plane + row * uv_stride, width);
+  } else {
+    const auto *y_plane = static_cast<const uint8_t *>(
+        CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
+    const auto *uv_plane = static_cast<const uint8_t *>(
+        CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
+    const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
+    const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1);
+    if (!y_plane || !uv_plane || y_stride < width || uv_stride < width) {
+      result = -1;
+    } else {
+      for (size_t row = 0; row < height; ++row) {
+        std::memcpy(destination + row * width, y_plane + row * y_stride, width);
+      }
+      uint8_t *uv_destination = destination + width * height;
+      for (size_t row = 0; row < height / 2U; ++row) {
+        std::memcpy(uv_destination + row * width,
+                    uv_plane + row * uv_stride, width);
+      }
     }
   }
   CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
-  if (result == 0) {
+  if (result == 0 && !is_10bit) {
     CFTypeRef matrix = CVBufferCopyAttachment(
         pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
     const minirtc::SdrColor color{
@@ -167,73 +263,141 @@ static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
   return result;
 }
 
-// Copies a ScreenCaptureKit CVPixelBuffer into an app-owned IOSurface-backed
-// CVPixelBuffer so idle keepalive snapshots never pin SCK's internal pool.
-static id CreateIndependentPixelBufferCopy(CVPixelBufferRef source) {
-  if (!source || !CVPixelBufferIsPlanar(source) ||
-      CVPixelBufferGetPlaneCount(source) < 2) {
-    return nil;
+// GPU-accelerated IOSurface-to-IOSurface idle snapshot blitter using
+// VTPixelTransferSession (supports both 8-bit NV12 and 10-bit 420YpCbCr10),
+// with a safe CPU plane-copy fallback if VideoToolbox transfer is unavailable.
+class SckGpuPixelBufferBlitter {
+ public:
+  SckGpuPixelBufferBlitter() = default;
+  ~SckGpuPixelBufferBlitter() { Reset(); }
+  SckGpuPixelBufferBlitter(const SckGpuPixelBufferBlitter&) = delete;
+  SckGpuPixelBufferBlitter& operator=(const SckGpuPixelBufferBlitter&) = delete;
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (transfer_session_) {
+      VTPixelTransferSessionInvalidate(transfer_session_);
+      CFRelease(transfer_session_);
+      transfer_session_ = nullptr;
+    }
   }
-  const size_t width = CVPixelBufferGetWidth(source);
-  const size_t height = CVPixelBufferGetHeight(source);
-  const OSType pixel_format = CVPixelBufferGetPixelFormatType(source);
-  if (width == 0 || height == 0 || (width & 1U) != 0 || (height & 1U) != 0 ||
-      (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
-    return nil;
+
+  id CreateIndependentCopy(CVPixelBufferRef source) {
+    if (!source || !CVPixelBufferIsPlanar(source) ||
+        CVPixelBufferGetPlaneCount(source) < 2) {
+      return nil;
+    }
+    const size_t width = CVPixelBufferGetWidth(source);
+    const size_t height = CVPixelBufferGetHeight(source);
+    const OSType pixel_format = CVPixelBufferGetPixelFormatType(source);
+    if (width == 0 || height == 0 || (width & 1U) != 0 || (height & 1U) != 0 ||
+        !IsSupportedSckPixelFormat(pixel_format)) {
+      return nil;
+    }
+    NSDictionary* attrs = @{
+      (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+      (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
+    };
+    CVPixelBufferRef copy = nullptr;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixel_format,
+                            (__bridge CFDictionaryRef)attrs, &copy) !=
+            kCVReturnSuccess ||
+        !copy) {
+      return nil;
+    }
+
+    // Fast path: GPU/Media-Engine IOSurface-to-IOSurface blit (zero CPU memcpy).
+    if (TryGpuBlit(source, copy)) {
+      CVBufferPropagateAttachments(source, copy);
+      return CFBridgingRelease(copy);
+    }
+
+    // Safe fallback: CPU plane copy supporting both 8-bit and 10-bit formats.
+    if (!CopyPlanesCpuFallback(source, copy, width,
+                               IsSck10BitBiPlanarFormat(pixel_format))) {
+      CVPixelBufferRelease(copy);
+      return nil;
+    }
+    CVBufferPropagateAttachments(source, copy);
+    return CFBridgingRelease(copy);
   }
-  NSDictionary* attrs = @{
-    (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
-  };
-  CVPixelBufferRef copy = nullptr;
-  if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixel_format,
-                          (__bridge CFDictionaryRef)attrs, &copy) !=
-          kCVReturnSuccess ||
-      !copy) {
-    return nil;
+
+ private:
+  bool TryGpuBlit(CVPixelBufferRef source, CVPixelBufferRef destination) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!transfer_session_) {
+      if (VTPixelTransferSessionCreate(kCFAllocatorDefault,
+                                       &transfer_session_) != noErr ||
+          !transfer_session_) {
+        transfer_session_ = nullptr;
+        return false;
+      }
+    }
+    const OSStatus status =
+        VTPixelTransferSessionTransferImage(transfer_session_, source,
+                                            destination);
+    if (status == noErr) {
+      return true;
+    }
+    if (!blit_fallback_logged_) {
+      blit_fallback_logged_ = true;
+      LOG_WARN("ScreenCaptureKit VTPixelTransferSession blit failed ({}); "
+               "falling back to CPU plane copy for idle snapshots",
+               static_cast<int>(status));
+    }
+    VTPixelTransferSessionInvalidate(transfer_session_);
+    CFRelease(transfer_session_);
+    transfer_session_ = nullptr;
+    return false;
   }
-  if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) !=
-      kCVReturnSuccess) {
-    CVPixelBufferRelease(copy);
-    return nil;
-  }
-  if (CVPixelBufferLockBaseAddress(copy, 0) != kCVReturnSuccess) {
+
+  static bool CopyPlanesCpuFallback(CVPixelBufferRef source,
+                                    CVPixelBufferRef destination, size_t width,
+                                    bool is_10bit) {
+    if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) !=
+        kCVReturnSuccess) {
+      return false;
+    }
+    if (CVPixelBufferLockBaseAddress(destination, 0) != kCVReturnSuccess) {
+      CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+      return false;
+    }
+    bool copied_ok = true;
+    const size_t expected_row_bytes = ComputeBiPlanarRowBytes(width, is_10bit);
+    const size_t plane_count = std::min<size_t>(
+        2, std::min(CVPixelBufferGetPlaneCount(source),
+                    CVPixelBufferGetPlaneCount(destination)));
+    for (size_t plane = 0; plane < plane_count; ++plane) {
+      const auto* src_base = static_cast<const uint8_t*>(
+          CVPixelBufferGetBaseAddressOfPlane(source, plane));
+      auto* dst_base = static_cast<uint8_t*>(
+          CVPixelBufferGetBaseAddressOfPlane(destination, plane));
+      const size_t src_bpr = CVPixelBufferGetBytesPerRowOfPlane(source, plane);
+      const size_t dst_bpr =
+          CVPixelBufferGetBytesPerRowOfPlane(destination, plane);
+      const size_t rows =
+          std::min(CVPixelBufferGetHeightOfPlane(source, plane),
+                   CVPixelBufferGetHeightOfPlane(destination, plane));
+      const size_t row_bytes =
+          std::min(expected_row_bytes, std::min(src_bpr, dst_bpr));
+      if (!src_base || !dst_base || row_bytes == 0 || rows == 0) {
+        copied_ok = false;
+        break;
+      }
+      for (size_t row = 0; row < rows; ++row) {
+        std::memcpy(dst_base + row * dst_bpr, src_base + row * src_bpr,
+                    row_bytes);
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(destination, 0);
     CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
-    CVPixelBufferRelease(copy);
-    return nil;
+    return copied_ok;
   }
-  bool copied_ok = true;
-  const size_t plane_count = std::min<size_t>(
-      2, std::min(CVPixelBufferGetPlaneCount(source),
-                  CVPixelBufferGetPlaneCount(copy)));
-  for (size_t plane = 0; plane < plane_count; ++plane) {
-    const auto* src_base = static_cast<const uint8_t*>(
-        CVPixelBufferGetBaseAddressOfPlane(source, plane));
-    auto* dst_base = static_cast<uint8_t*>(
-        CVPixelBufferGetBaseAddressOfPlane(copy, plane));
-    const size_t src_bpr = CVPixelBufferGetBytesPerRowOfPlane(source, plane);
-    const size_t dst_bpr = CVPixelBufferGetBytesPerRowOfPlane(copy, plane);
-    const size_t rows = std::min(CVPixelBufferGetHeightOfPlane(source, plane),
-                                 CVPixelBufferGetHeightOfPlane(copy, plane));
-    const size_t row_bytes = std::min(width, std::min(src_bpr, dst_bpr));
-    if (!src_base || !dst_base || row_bytes == 0 || rows == 0) {
-      copied_ok = false;
-      break;
-    }
-    for (size_t row = 0; row < rows; ++row) {
-      std::memcpy(dst_base + row * dst_bpr, src_base + row * src_bpr,
-                  row_bytes);
-    }
-  }
-  CVPixelBufferUnlockBaseAddress(copy, 0);
-  CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
-  if (!copied_ok) {
-    CVPixelBufferRelease(copy);
-    return nil;
-  }
-  CVBufferPropagateAttachments(source, copy);
-  return CFBridgingRelease(copy);
-}
+
+  std::mutex mutex_;
+  VTPixelTransferSessionRef transfer_session_ = nullptr;
+  bool blit_fallback_logged_ = false;
+};
 
 // The ScreenCaptureKit API was available in macOS 12.3, but full-screen capture
 // was reported to be broken before macOS 13 - see http://crbug.com/40234870.
@@ -302,6 +466,11 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   }
   int ResetToInitialMonitor() override;
   bool RefreshIdleDisplays(const std::function<bool(size_t)>& accept) override;
+  bool SetHdrPassthroughEnabled(bool enabled) override;
+  bool IsHdrPassthroughEnabled() const override;
+  bool IsCurrentDisplayHdr() const override;
+  bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const override;
   int SetTargetWindow(uint64_t window_id) override;
   uint64_t TargetWindowId() const override;
   bool GetWindowState(MacRemoteAppWindowState* out_state) const override;
@@ -378,6 +547,11 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   CGDirectDisplayID applied_display_id_ = kCGNullDirectDisplay;
   uint64_t applied_target_window_id_ = 0;
   uint64_t applied_filter_revision_ = 0;
+  bool hdr_passthrough_requested_ = false;
+  bool applied_hdr_10bit_ = false;
+  bool pending_hdr_10bit_ = false;
+  CGDirectDisplayID hdr_failed_display_id_ = kCGNullDirectDisplay;
+  SckGpuPixelBufferBlitter gpu_blitter_;
 
  public:
   // Called by SckHelper when shareable content is returned by ScreenCaptureKit. `content` will be
@@ -478,6 +652,9 @@ static std::string NSStringToUtf8(NSString *value) {
 struct MacCachedScreenMetadata {
   double max_fps = 0.0;
   double backing_scale = 0.0;
+  double edr_headroom = 1.0;
+  double potential_edr_headroom = 1.0;
+  double reference_edr_headroom = 0.0;
   std::string localized_name;
   CGRect visible_frame_quartz = CGRectZero;
   bool has_visible_frame = false;
@@ -507,6 +684,12 @@ static void RefreshMacScreenMetadataCacheNow() {
       }
       if (@available(macOS 10.15, *)) {
         entry.localized_name = NSStringToUtf8(screen.localizedName);
+        entry.edr_headroom = static_cast<double>(
+            screen.maximumExtendedDynamicRangeColorComponentValue);
+        entry.potential_edr_headroom = static_cast<double>(
+            screen.maximumPotentialExtendedDynamicRangeColorComponentValue);
+        entry.reference_edr_headroom = static_cast<double>(
+            screen.maximumReferenceExtendedDynamicRangeColorComponentValue);
       }
       const NSRect vf = screen.visibleFrame;
       if (vf.size.width >= 2.0 && vf.size.height >= 2.0) {
@@ -554,6 +737,21 @@ static bool LookupCachedMacScreenMetadata(CGDirectDisplayID display_id,
     RequestMacScreenMetadataCacheRefresh();
   }
   return found;
+}
+
+static MacDisplayHdrMetrics QueryMacDisplayHdrMetrics(
+    CGDirectDisplayID display_id) {
+  if (display_id == kCGNullDirectDisplay ||
+      MacHeadlessDisplay::IsPrivacyDisplay(display_id)) {
+    return {};
+  }
+  MacCachedScreenMetadata meta{};
+  if (!LookupCachedMacScreenMetadata(display_id, &meta)) {
+    return {};
+  }
+  return ComputeMacHdrMetadataFromHeadroom(
+      meta.edr_headroom, meta.potential_edr_headroom,
+      meta.reference_edr_headroom);
 }
 
 static double GetDisplayRefreshRate(CGDirectDisplayID display_id,
@@ -1517,6 +1715,99 @@ bool ScreenCapturerSckImpl::RefreshIdleDisplays(const std::function<bool(size_t)
   return true;
 }
 
+bool ScreenCapturerSckImpl::SetHdrPassthroughEnabled(bool enabled) {
+  bool should_reconfigure = false;
+  bool accepted = !enabled;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (!enabled) {
+      const bool changed = hdr_passthrough_requested_ || applied_hdr_10bit_;
+      hdr_passthrough_requested_ = false;
+      hdr_failed_display_id_ = kCGNullDirectDisplay;
+      should_reconfigure = changed && capture_requested_;
+      accepted = true;
+    } else {
+      const CGDirectDisplayID display_id =
+          current_display_ != kCGNullDirectDisplay ? current_display_
+                                                   : CGMainDisplayID();
+      const auto hdr_metrics = QueryMacDisplayHdrMetrics(display_id);
+      const SckHdrCaptureDecision decision = EvaluateSckHdrCapturePolicy({
+          /*os_supports_hdr_dynamic_range=*/SupportsSckHdrDynamicRangeRuntime(),
+          /*display_is_hdr=*/hdr_metrics.is_hdr,
+          /*client_requested_hdr=*/true,
+          /*target_is_window=*/target_window_id_ != 0,
+          /*runtime_hdr_failed=*/hdr_failed_display_id_ != kCGNullDirectDisplay &&
+              hdr_failed_display_id_ == display_id,
+      });
+      if (!decision.use_hdr_10bit) {
+        hdr_passthrough_requested_ = false;
+        accepted = false;
+      } else {
+        const bool changed = !hdr_passthrough_requested_ || !applied_hdr_10bit_;
+        hdr_passthrough_requested_ = true;
+        should_reconfigure = changed && capture_requested_;
+        accepted = true;
+      }
+    }
+  }
+  if (should_reconfigure) {
+    StartOrReconfigureCapturer();
+  }
+  return accepted;
+}
+
+bool ScreenCapturerSckImpl::IsHdrPassthroughEnabled() const {
+  std::lock_guard<std::mutex> lock(lock_);
+  return hdr_passthrough_requested_ && applied_hdr_10bit_;
+}
+
+bool ScreenCapturerSckImpl::IsCurrentDisplayHdr() const {
+  CGDirectDisplayID display_id = kCGNullDirectDisplay;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (target_window_id_ != 0) return false;
+    display_id = current_display_;
+    if (display_id == kCGNullDirectDisplay) {
+      auto it = display_id_map_.find(current_monitor_index_);
+      if (it != display_id_map_.end()) display_id = it->second;
+    }
+  }
+  if (display_id == kCGNullDirectDisplay) {
+    display_id = CGMainDisplayID();
+  }
+  return SupportsSckHdrDynamicRangeRuntime() &&
+         QueryMacDisplayHdrMetrics(display_id).is_hdr;
+}
+
+bool ScreenCapturerSckImpl::GetCurrentDisplayHdrMetadata(
+    MiniRtcHdrMetadata* out_metadata) const {
+  if (!out_metadata) return false;
+  *out_metadata = {};
+  CGDirectDisplayID display_id = kCGNullDirectDisplay;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (target_window_id_ != 0) return false;
+    display_id = current_display_;
+    if (display_id == kCGNullDirectDisplay) {
+      auto it = display_id_map_.find(current_monitor_index_);
+      if (it != display_id_map_.end()) display_id = it->second;
+    }
+  }
+  if (display_id == kCGNullDirectDisplay) {
+    display_id = CGMainDisplayID();
+  }
+  const auto metrics = QueryMacDisplayHdrMetrics(display_id);
+  if (!metrics.is_hdr) return false;
+  out_metadata->max_cll = metrics.max_cll;
+  out_metadata->max_fall = metrics.max_fall;
+  out_metadata->max_display_mastering_luminance =
+      metrics.max_display_mastering_luminance;
+  out_metadata->min_display_mastering_luminance =
+      metrics.min_display_mastering_luminance;
+  out_metadata->valid = true;
+  return true;
+}
+
 int ScreenCapturerSckImpl::Start(bool show_cursor) {
   SckHelper* helper;
   uint64_t session;
@@ -1540,6 +1831,8 @@ int ScreenCapturerSckImpl::Start(bool show_cursor) {
     privacy_exit_grace_until_ = {};
     applied_display_id_ = kCGNullDirectDisplay;
     applied_target_window_id_ = 0;
+    applied_hdr_10bit_ = false;
+    pending_hdr_10bit_ = false;
     ResetAppliedPopupStateLocked();
     popup_tracker_.Reset();
     ClearIdleBuffersLocked();
@@ -1751,6 +2044,8 @@ void ScreenCapturerSckImpl::HandleWindowClosedLocked(
   applied_configuration_ = nil;
   applied_display_id_ = kCGNullDirectDisplay;
   applied_target_window_id_ = 0;
+  applied_hdr_10bit_ = false;
+  pending_hdr_10bit_ = false;
   ResetAppliedPopupStateLocked();
   popup_tracker_.Reset();
   pid_bundle_cache_.clear();
@@ -1775,6 +2070,7 @@ int ScreenCapturerSckImpl::Destroy() {
   }
 
   [helper_to_release releaseCapturer];
+  gpu_blitter_.Reset();
 
   return 0;
 }
@@ -1806,6 +2102,8 @@ int ScreenCapturerSckImpl::Stop() {
   applied_configuration_ = nil;
   applied_display_id_ = kCGNullDirectDisplay;
   applied_target_window_id_ = 0;
+  applied_hdr_10bit_ = false;
+  pending_hdr_10bit_ = false;
   ResetAppliedPopupStateLocked();
   popup_tracker_.Reset();
   pid_bundle_cache_.clear();
@@ -2270,6 +2568,8 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       applied_configuration_ = nil;
       applied_display_id_ = kCGNullDirectDisplay;
       applied_target_window_id_ = 0;
+      applied_hdr_10bit_ = false;
+      pending_hdr_10bit_ = false;
       ResetAppliedPopupStateLocked();
       stream_running_ = false;
       received_frame_ = false;
@@ -2303,6 +2603,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     if (stream_) {
       SckHelper* helper = helper_;
       SCStream* source = stream_;
+      pending_hdr_10bit_ = false;
       pending_popup_signature_ = desired_signature;
       pending_popup_signature_valid_ = true;
       pending_frame_bounds_ = desired_frame_bounds;
@@ -2340,6 +2641,8 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
                                         delegate:helper_];
       applied_display_id_ = use_popup_filter ? display_id : kCGNullDirectDisplay;
       applied_target_window_id_ = target_window_id;
+      applied_hdr_10bit_ = false;
+      pending_hdr_10bit_ = false;
       applied_popup_signature_ = desired_signature;
       pending_popup_signature_ = desired_signature;
       pending_popup_signature_valid_ = true;
@@ -2581,15 +2884,44 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     return;
   }
 
-  config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-  config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
-  config.colorSpaceName = kCGColorSpaceSRGB;
-  config.showsCursor = show_cursor;
-  config.queueDepth = kSckStreamQueueDepth;
   // Replaces SCContentFilter.contentRect / pointPixelScale (macOS 14+):
   // CGDisplayBounds is the full-display logical size in points, and the ratio
   // between the mode's pixel width and point width is the backing scale.
   const CGDirectDisplayID display_id = captured_display.displayID;
+  const auto display_hdr_metrics = QueryMacDisplayHdrMetrics(display_id);
+  bool hdr_requested = false;
+  bool hdr_previously_failed = false;
+  {
+    std::lock_guard<std::mutex> hdr_lock(lock_);
+    hdr_requested = hdr_passthrough_requested_;
+    hdr_previously_failed =
+        (hdr_failed_display_id_ != kCGNullDirectDisplay &&
+         hdr_failed_display_id_ == display_id);
+  }
+  const SckHdrCaptureDecision hdr_decision = EvaluateSckHdrCapturePolicy({
+      /*os_supports_hdr_dynamic_range=*/SupportsSckHdrDynamicRangeRuntime(),
+      /*display_is_hdr=*/display_hdr_metrics.is_hdr,
+      /*client_requested_hdr=*/hdr_requested,
+      /*target_is_window=*/false,
+      /*runtime_hdr_failed=*/hdr_previously_failed,
+  });
+  bool actual_hdr_10bit = false;
+  if (hdr_decision.use_hdr_10bit &&
+      ApplySckCaptureDynamicRange(config, hdr_decision.dynamic_range)) {
+    config.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+    config.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
+    actual_hdr_10bit = true;
+  } else {
+    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+    config.colorSpaceName = kCGColorSpaceSRGB;
+    if (SupportsSckHdrDynamicRangeRuntime()) {
+      ApplySckCaptureDynamicRange(config, kSckDynamicRangeSdr);
+    }
+  }
+  config.showsCursor = show_cursor;
+  config.queueDepth = kSckStreamQueueDepth;
   const CGSize points = CGDisplayBounds(display_id).size;
   CGFloat scale = 1.0;
   double display_hz = 60.0;
@@ -2660,18 +2992,24 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
              width, height, physical_width, physical_height);
   }
 
-  const bool rebuild_stream = ShouldRebuildSckStream(
-      stream_ != nil, static_cast<uint32_t>(applied_display_id_),
-      static_cast<uint32_t>(display_id), applied_target_window_id_, 0,
-      applied_popup_signature_.applied_popup_filter_active, false);
+  const bool rebuild_stream =
+      ShouldRebuildSckStream(
+          stream_ != nil, static_cast<uint32_t>(applied_display_id_),
+          static_cast<uint32_t>(display_id), applied_target_window_id_, 0,
+          applied_popup_signature_.applied_popup_filter_active, false) ||
+      ShouldRebuildSckStreamForDynamicRange(stream_ != nil, applied_hdr_10bit_,
+                                            actual_hdr_10bit);
   if (rebuild_stream && stream_) {
     SCStream* old_stream = stream_;
     const CGDirectDisplayID old_display_id = applied_display_id_;
+    const bool old_hdr_10bit = applied_hdr_10bit_;
     stream_ = nil;
     sample_queue_ = nil;
     applied_configuration_ = nil;
     applied_display_id_ = kCGNullDirectDisplay;
     applied_target_window_id_ = 0;
+    applied_hdr_10bit_ = false;
+    pending_hdr_10bit_ = false;
     ResetAppliedPopupStateLocked();
     stream_running_ = false;
     received_frame_ = false;
@@ -2681,8 +3019,8 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     last_reconfigure_time_ = now;
     suspended_since_ = {};
     ClearIdleBuffersLocked();
-    LOG_INFO("Rebuilding ScreenCaptureKit SCStream for display switch: old_display={}, new_display={}",
-             old_display_id, display_id);
+    LOG_INFO("Rebuilding ScreenCaptureKit SCStream: display={}->{}, hdr10={}->{}",
+             old_display_id, display_id, old_hdr_10bit, actual_hdr_10bit);
     lock.unlock();
     [old_stream stopCaptureWithCompletionHandler:nil];
     lock.lock();
@@ -2691,6 +3029,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     }
   }
 
+  pending_hdr_10bit_ = actual_hdr_10bit;
   if (stream_) {
     SckHelper* helper = helper_;
     SCStream* source = stream_;
@@ -2702,7 +3041,8 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
         applied_configuration_.showsCursor == config.showsCursor &&
         applied_configuration_.pixelFormat == config.pixelFormat &&
         applied_configuration_.scalesToFit == config.scalesToFit &&
-        applied_configuration_.queueDepth == config.queueDepth;
+        applied_configuration_.queueDepth == config.queueDepth &&
+        applied_hdr_10bit_ == actual_hdr_10bit;
     const bool requires_fresh_frame =
         !same_image_config || applied_filter_revision_ != revision;
     if (requires_fresh_frame) {
@@ -2817,6 +3157,8 @@ void ScreenCapturerSckImpl::OnPrivacyCoversChanged() {
       applied_configuration_ = nil;
       applied_display_id_ = kCGNullDirectDisplay;
       applied_target_window_id_ = 0;
+      applied_hdr_10bit_ = false;
+      pending_hdr_10bit_ = false;
       ResetAppliedPopupStateLocked();
       stream_running_ = false;
       received_frame_ = false;
@@ -2852,7 +3194,7 @@ void ScreenCapturerSckImpl::PromoteIdleSnapshot(uint64_t generation) {
     idle_promote_scheduled_ = false;
     if (!capture_requested_ || !stream_ || !pending_idle_source_) return;
     const auto now = Clock::now();
-    // Skip CPU copy while real frames are actively flowing at 60/120fps.
+    // Skip idle snapshot blit while real frames are actively flowing at 60/120fps.
     if (last_real_frame_time_ != Clock::time_point{} &&
         now - last_real_frame_time_ < std::chrono::milliseconds(100)) {
       idle_promote_scheduled_ = true;
@@ -2878,7 +3220,7 @@ void ScreenCapturerSckImpl::PromoteIdleSnapshot(uint64_t generation) {
     return;
   }
   if (!source) return;
-  id copied = CreateIndependentPixelBufferCopy((__bridge CVPixelBufferRef)source);
+  id copied = gpu_blitter_.CreateIndependentCopy((__bridge CVPixelBufferRef)source);
   source = nil;
   if (!copied) return;
   std::lock_guard lock(lock_);
@@ -2905,6 +3247,9 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
                                                   NSError* error) {
   bool refresh = false;
   bool is_window_capture = false;
+  bool fallback_from_hdr = false;
+  bool hdr_transition_logged = false;
+  bool hdr_now_active = false;
   {
     std::lock_guard lock(lock_);
     if (!capture_requested_ || source != stream_ ||
@@ -2918,6 +3263,12 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
       stream_running_ = true;
       applied_configuration_ = configuration;
       applied_filter_revision_ = revision;
+      const bool prev_hdr = applied_hdr_10bit_;
+      applied_hdr_10bit_ = !is_window_capture && pending_hdr_10bit_;
+      if (applied_hdr_10bit_ != prev_hdr) {
+        hdr_transition_logged = true;
+        hdr_now_active = applied_hdr_10bit_;
+      }
       if (pending_popup_signature_valid_) {
         applied_popup_signature_ = pending_popup_signature_;
         pending_popup_signature_valid_ = false;
@@ -2950,13 +3301,35 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
     } else {
       pending_popup_signature_valid_ = false;
       pending_frame_bounds_valid_ = false;
+      if (pending_hdr_10bit_) {
+        hdr_failed_display_id_ =
+            applied_display_id_ != kCGNullDirectDisplay ? applied_display_id_
+                                                        : current_display_;
+        hdr_passthrough_requested_ = false;
+        applied_hdr_10bit_ = false;
+        pending_hdr_10bit_ = false;
+        fallback_from_hdr = true;
+      }
     }
-    LOG_INFO("macOS privacy filter completed: generation={}, revision={}, complete={}, refresh={}, error={}",
-             generation, revision, complete, refresh, NSErrorToString(error));
+    LOG_INFO("macOS privacy filter completed: generation={}, revision={}, complete={}, refresh={}, hdr10={}, error={}",
+             generation, revision, complete, refresh, applied_hdr_10bit_,
+             NSErrorToString(error));
+  }
+  if (hdr_transition_logged) {
+    LOG_INFO("macOS ScreenCaptureKit dynamic range active: {}",
+             hdr_now_active ? "HDR10 (10-bit 420YpCbCr10 BT.2020 PQ)"
+                            : "SDR (8-bit NV12 sRGB)");
   }
   if (error) {
+    if (fallback_from_hdr) {
+      LOG_WARN("macOS ScreenCaptureKit 10-bit HDR configuration rejected ({}); "
+               "falling back cleanly to 8-bit SDR",
+               NSErrorToString(error));
+    }
     RecoverCapture(generation, "ScreenCaptureKit configuration failed: " +
-                                  NSErrorToString(error), ClassifyCaptureError(error));
+                                  NSErrorToString(error),
+                   fallback_from_hdr ? CaptureInterruption::stream_stall
+                                     : ClassifyCaptureError(error));
     return;
   }
   if (refresh) {
@@ -2989,6 +3362,8 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
     applied_configuration_ = nil;
     applied_display_id_ = kCGNullDirectDisplay;
     applied_target_window_id_ = 0;
+    applied_hdr_10bit_ = false;
+    pending_hdr_10bit_ = false;
     ResetAppliedPopupStateLocked();
     popup_tracker_.Reset();
     last_real_frame_time_ = {};
@@ -3037,10 +3412,65 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
   [old_stream stopCaptureWithCompletionHandler:nil];
 }
 
+static MiniRtcVideoColorSpace ResolveCapturedPixelBufferColorSpace(
+    CVPixelBufferRef image, const MiniRtcHdrMetadata* display_hdr_metadata) {
+  MiniRtcVideoColorSpace cs{};
+  cs.matrix = MiniRtcColorMatrixBt601;
+  cs.range = MiniRtcColorRangeLimited;
+  cs.transfer = MiniRtcColorTransferSdr;
+  cs.bit_depth = MiniRtcVideoBitDepth8;
+  if (!image) return cs;
+
+  const OSType pixel_format = CVPixelBufferGetPixelFormatType(image);
+  const bool is_10bit = IsSck10BitBiPlanarFormat(pixel_format);
+  if (is_10bit) {
+    cs.bit_depth = MiniRtcVideoBitDepth10;
+  }
+  if (pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+      pixel_format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+    cs.range = MiniRtcColorRangeFull;
+  }
+
+  CFTypeRef matrix =
+      CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, nullptr);
+  if (matrix) {
+    if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
+      cs.matrix = MiniRtcColorMatrixBt2020;
+    } else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
+      cs.matrix = MiniRtcColorMatrixBt709;
+    } else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
+      cs.matrix = MiniRtcColorMatrixBt601;
+    }
+    CFRelease(matrix);
+  } else if (is_10bit) {
+    cs.matrix = MiniRtcColorMatrixBt2020;
+  }
+
+  CFTypeRef transfer =
+      CVBufferCopyAttachment(image, kCVImageBufferTransferFunctionKey, nullptr);
+  if (transfer) {
+    if (CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) {
+      cs.transfer = MiniRtcColorTransferPqSt2084;
+    } else if (CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) {
+      cs.transfer = MiniRtcColorTransferHlg;
+    }
+    CFRelease(transfer);
+  } else if (is_10bit) {
+    cs.transfer = MiniRtcColorTransferPqSt2084;
+  }
+
+  if (is_10bit && cs.transfer != MiniRtcColorTransferSdr &&
+      display_hdr_metadata && display_hdr_metadata->valid) {
+    cs.hdr_metadata = *display_hdr_metadata;
+  }
+  return cs;
+}
+
 static void DeliverPixelBuffer(
     const ScreenCapturer::cb_desktop_data& callback,
     const std::string& stream_id, CVPixelBufferRef image,
-    const MacRemoteAppFrameBounds* remote_app_bounds = nullptr) {
+    const MacRemoteAppFrameBounds* remote_app_bounds = nullptr,
+    const MiniRtcHdrMetadata* display_hdr_metadata = nullptr) {
   MiniRtcNativeVideoFrame frame{};
   frame.struct_size = sizeof(frame);
   frame.type = MiniRtcNativeVideoFrameCVPixelBuffer;
@@ -3051,6 +3481,8 @@ static void DeliverPixelBuffer(
   frame.retain = &RetainCapturedPixelBuffer;
   frame.release = &ReleaseCapturedPixelBuffer;
   frame.copy_to_nv12 = &CopyCapturedPixelBufferToNv12;
+  MiniRtcNativeVideoFrameSetColorSpace(
+      &frame, ResolveCapturedPixelBufferColorSpace(image, display_hdr_metadata));
   const size_t size = static_cast<size_t>(frame.width) * frame.height * 3U / 2U;
   const MacRemoteAppFrameBounds scoped_bounds =
       remote_app_bounds ? *remote_app_bounds : MacRemoteAppFrameBounds{};
@@ -3365,7 +3797,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
     }
   }
   if (unpromoted_source) {
-    image = CreateIndependentPixelBufferCopy(
+    image = gpu_blitter_.CreateIndependentCopy(
         (__bridge CVPixelBufferRef)unpromoted_source);
     unpromoted_source = nil;
     if (image) {
@@ -3379,6 +3811,11 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
   if (failure) RecoverCapture(generation, failure, failure_cause);
   if (retry) StartOrReconfigureCapturer();
   if (image && callback) {
+    MiniRtcHdrMetadata hdr_meta{};
+    const bool has_hdr_meta =
+        IsSck10BitBiPlanarFormat(
+            CVPixelBufferGetPixelFormatType((__bridge CVPixelBufferRef)image)) &&
+        GetCurrentDisplayHdrMetadata(&hdr_meta);
     std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
     bool still_current = false;
     {
@@ -3389,7 +3826,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
     if (still_current) {
       if (note_hw_display_off_frame && privacy_) privacy_->NoteDisplayOffFrame();
       DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image,
-                         &idle_bounds);
+                         &idle_bounds, has_hdr_meta ? &hdr_meta : nullptr);
     }
   }
   return true;
@@ -3478,8 +3915,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   if (width == 0 || height == 0 || (width & 1U) != 0 ||
       (height & 1U) != 0 || !CVPixelBufferIsPlanar(pixelBuffer) ||
       CVPixelBufferGetPlaneCount(pixelBuffer) < 2 ||
-      (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+      !IsSupportedSckPixelFormat(pixel_format)) {
     LOG_ERROR("Invalid CVPixelBuffer: width={}, height={}, format={}, planes={}",
               width, height, pixel_format,
               CVPixelBufferGetPlaneCount(pixelBuffer));
@@ -3716,11 +4152,16 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   // In window-capture mode (RemoteApp), normal first-frame delivery and stream
   // restarts must NOT emit kBackendReset, which RemoteAppRuntime treats as a
   // fatal backend error and tears down the session.
+  MiniRtcHdrMetadata hdr_meta{};
+  const bool has_hdr_meta =
+      !is_window_capture && IsSck10BitBiPlanarFormat(pixel_format) &&
+      GetCurrentDisplayHdrMetadata(&hdr_meta);
   std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
   if (restarted && !is_window_capture) {
     callback(nullptr, kBackendReset, 0, 0, "", nullptr);
   }
-  DeliverPixelBuffer(callback, stream_id, pixelBuffer, &frame_bounds);
+  DeliverPixelBuffer(callback, stream_id, pixelBuffer, &frame_bounds,
+                     has_hdr_meta ? &hdr_meta : nullptr);
 }
 
 void ScreenCapturerSckImpl::FlushDeferredFrame(uint64_t generation) {
@@ -3761,9 +4202,14 @@ void ScreenCapturerSckImpl::FlushDeferredFrame(uint64_t generation) {
     last_delivery_ = now;
   }
   if (image && callback) {
+    MiniRtcHdrMetadata hdr_meta{};
+    const bool has_hdr_meta =
+        IsSck10BitBiPlanarFormat(
+            CVPixelBufferGetPixelFormatType((__bridge CVPixelBufferRef)image)) &&
+        GetCurrentDisplayHdrMetadata(&hdr_meta);
     std::lock_guard<std::mutex> delivery_guard(delivery_lock_);
     DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image,
-                       &frame_bounds);
+                       &frame_bounds, has_hdr_meta ? &hdr_meta : nullptr);
   }
 }
 

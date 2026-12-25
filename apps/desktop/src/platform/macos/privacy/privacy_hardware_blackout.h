@@ -21,6 +21,9 @@ bool IsPhysicalMacDisplay(CGDirectDisplayID id);
 bool EnumerateOnlinePhysicalMacDisplays(std::vector<CGDirectDisplayID>& out);
 bool HasOnlinePhysicalMacDisplays();
 bool HasMacHardwareBlackoutSupport();
+bool HasMacAppleSiliconDdcSupport();
+size_t PowerOffExternalMacDisplaysDdc();
+size_t WakeExternalMacDisplaysDdc();
 
 bool TryGetMacDisplayBrightness(CGDirectDisplayID id, float& brightness,
                                 MacBrightnessBackend& backend);

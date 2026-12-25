@@ -1,4 +1,6 @@
 #include "platform/macos/gui/metal_video_renderer.h"
+#include "platform/macos/gui/metal_display_link_policy.h"
+#include "platform/macos/gui/video_frame_scheduler.h"
 #include "platform/macos/gui/window_colors.h"
 
 #import <AppKit/AppKit.h>
@@ -1569,6 +1571,20 @@ void QueryScreenEdrState(NSWindow* window, bool* out_hdr_capable,
   if (out_edr_headroom) *out_edr_headroom = (std::max)(1.0f, headroom);
 }
 
+float QueryScreenMaxRefreshHz(NSWindow* window) {
+  NSScreen* screen = (window != nil && window.screen != nil) ? window.screen
+                                                             : NSScreen.mainScreen;
+  if (screen != nil) {
+    if (@available(macOS 12.0, *)) {
+      const NSInteger max_fps = screen.maximumFramesPerSecond;
+      if (max_fps >= 24 && max_fps <= 240) {
+        return static_cast<float>(max_fps);
+      }
+    }
+  }
+  return 60.0f;
+}
+
 Nv12Color ResolveCvPixelBufferColor(CVPixelBufferRef pixel_buffer,
                                     OSType pixel_format,
                                     const MiniRtcNativeVideoFrame* native) {
@@ -1767,6 +1783,12 @@ struct SharedFrameState {
   std::atomic<bool> local_display_hdr_capable_atomic{false};
   std::atomic<bool> hdr_output_active_atomic{false};
   std::atomic<bool> receiving_hdr_atomic{false};
+  // macOS 14+ CAMetalDisplayLink ProMotion VSync scheduler (off-main-thread).
+  std::shared_ptr<MacMetalDisplayLinkScheduler> display_link_scheduler;
+  bool display_link_active = false;
+  std::atomic<bool> display_link_active_atomic{false};
+  double last_display_link_target_ts = 0.0;
+  double last_display_link_present_ts = 0.0;
 
   ~SharedFrameState() {
     if (srgb_colorspace != nullptr) {
@@ -1848,10 +1870,10 @@ struct SharedFrameState {
   }
 
   // Called with mutex held. Returns a non-zero render_epoch when the caller
-  // must dispatch ExecuteRenderOnQueue after unlocking mutex.
+  // must dispatch ExecuteRenderOnQueue (or wake CAMetalDisplayLink) after
+  // unlocking mutex.
   uint64_t TryScheduleLocked(bool allow_cached) {
     if (allow_cached) allow_cached_redraw = true;
-    if (pipeline_state != PipelineState::kIdle) return 0;
     if (!attached || metal_layer == nil || command_queue == nil ||
         pipeline == nil || render_queue == nil) {
       return 0;
@@ -1860,6 +1882,10 @@ struct SharedFrameState {
       return 0;
     }
     if (!HasPendingWorkLocked()) return 0;
+    if (display_link_active) {
+      return render_epoch;
+    }
+    if (pipeline_state != PipelineState::kIdle) return 0;
     pipeline_state = PipelineState::kScheduled;
     return render_epoch;
   }
@@ -1990,7 +2016,10 @@ void DispatchLayerConfigSync(const std::shared_ptr<SharedFrameState>& frames) {
 }
 
 void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
-                          uint64_t epoch) {
+                          uint64_t epoch,
+                          id<CAMetalDrawable> provided_drawable = nil,
+                          double target_timestamp = 0.0,
+                          double target_presentation_timestamp = 0.0) {
   if (!frames) return;
   std::string remote_id;
   uint64_t content_generation = 0;
@@ -2120,6 +2149,10 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     {
       std::lock_guard lock(frames->mutex);
       frames->layer_edr_active = want_edr;
+      if (provided_drawable != nil) {
+        frames->native_surface_needs_redraw->store(true,
+                                                   std::memory_order_release);
+      }
     }
     if (want_edr) {
       LOG_INFO("macOS Metal output switched to native EDR "
@@ -2145,6 +2178,10 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     [CATransaction setDisableActions:YES];
     layer.drawableSize = physical_drawable_size;
     [CATransaction commit];
+    if (provided_drawable != nil) {
+      frames->native_surface_needs_redraw->store(true,
+                                                 std::memory_order_release);
+    }
   }
 
   NSString* desired_gravity = kCAGravityResize;
@@ -2170,10 +2207,20 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     transaction_present.active = true;
   }
 
-  const auto start = VideoLatencyFrame::Clock::now();
-  id<CAMetalDrawable> drawable = [layer nextDrawable];
-  const double drawable_wait_ms = std::chrono::duration<double, std::milli>(
-      VideoLatencyFrame::Clock::now() - start).count();
+  id<CAMetalDrawable> drawable = provided_drawable;
+  double drawable_wait_ms = 0.0;
+  if (drawable == nil) {
+    const auto start = VideoLatencyFrame::Clock::now();
+    drawable = [layer nextDrawable];
+    drawable_wait_ms = std::chrono::duration<double, std::milli>(
+        VideoLatencyFrame::Clock::now() - start).count();
+  } else if (target_timestamp > 0.0 || target_presentation_timestamp > 0.0) {
+    std::lock_guard lock(frames->mutex);
+    if (epoch == frames->render_epoch) {
+      frames->last_display_link_target_ts = target_timestamp;
+      frames->last_display_link_present_ts = target_presentation_timestamp;
+    }
+  }
   if (!drawable) {
     std::lock_guard lock(frames->mutex);
     if (epoch == frames->render_epoch) {
@@ -2534,7 +2581,20 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
 
 void DispatchRender(const std::shared_ptr<SharedFrameState>& frames,
                     uint64_t epoch) {
-  if (epoch == 0 || !frames || frames->render_queue == nil) return;
+  if (epoch == 0 || !frames) return;
+  std::shared_ptr<MacMetalDisplayLinkScheduler> display_link;
+  {
+    std::lock_guard lock(frames->mutex);
+    if (epoch != frames->render_epoch || !frames->attached) return;
+    if (frames->display_link_active && frames->display_link_scheduler) {
+      display_link = frames->display_link_scheduler;
+    }
+  }
+  if (display_link) {
+    display_link->SignalWork();
+    return;
+  }
+  if (frames->render_queue == nil) return;
   std::shared_ptr<SharedFrameState> state = frames;
   dispatch_async(frames->render_queue, ^{
     @autoreleasepool {
@@ -3940,6 +4000,7 @@ struct MacMetalVideoRenderer::Impl {
                                                    /*mark_dead=*/false);
       attached.store(false, std::memory_order_release);
       dispatch_queue_t queue_to_drain = nil;
+      std::shared_ptr<MacMetalDisplayLinkScheduler> display_link_to_stop;
       if (frames) {
         std::lock_guard lock(frames->mutex);
         ++frames->render_epoch;
@@ -3947,6 +4008,12 @@ struct MacMetalVideoRenderer::Impl {
         frames->attached = false;
         frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
         frames->metal_layer = nil;
+        display_link_to_stop = std::move(frames->display_link_scheduler);
+        frames->display_link_active = false;
+        frames->display_link_active_atomic.store(false,
+                                                 std::memory_order_release);
+        frames->last_display_link_target_ts = 0.0;
+        frames->last_display_link_present_ts = 0.0;
         frames->notify_ui = {};
         frames->surface_visible = false;
         frames->direct_scanout_active = false;
@@ -3968,6 +4035,13 @@ struct MacMetalVideoRenderer::Impl {
         frames->allow_cached_redraw = true;
         frames->native_surface_needs_redraw->store(true, std::memory_order_release);
         queue_to_drain = frames->render_queue;
+      }
+      // Always invalidate CAMetalDisplayLink and join its RunLoop thread BEFORE
+      // draining render_queue so any in-flight tick completes cleanly with zero
+      // deadlock or use-after-free.
+      if (display_link_to_stop) {
+        display_link_to_stop->Stop();
+        display_link_to_stop.reset();
       }
       // Drain any in-flight ExecuteRenderOnQueue block before mutating
       // CAMetalLayer or detaching the view on the main thread. render_queue
@@ -4186,6 +4260,7 @@ struct MacMetalVideoRenderer::Impl {
     // regular triple-buffering.
     if (frames) {
       bool should_sync = false;
+      std::shared_ptr<MacMetalDisplayLinkScheduler> display_link;
       {
         std::lock_guard lock(frames->mutex);
         if (frames->desired_direct_scanout != enable) {
@@ -4193,6 +4268,14 @@ struct MacMetalVideoRenderer::Impl {
           frames->layer_config_dirty = true;
           should_sync = frames->attached && frames->metal_layer != nil;
         }
+        if (frames->display_link_active && frames->display_link_scheduler) {
+          display_link = frames->display_link_scheduler;
+        }
+      }
+      if (display_link) {
+        display_link->SetDisplayRefreshRate(
+            QueryScreenMaxRefreshHz(slint_view ? slint_view.window : nil),
+            enable);
       }
       if (should_sync) {
         DispatchLayerConfigSync(frames);
@@ -4252,6 +4335,8 @@ struct MacMetalVideoRenderer::Impl {
     bool hdr_capable = false;
     float edr_headroom = 1.0f;
     QueryScreenEdrState(slint_view.window, &hdr_capable, &edr_headroom);
+    const float screen_max_hz = QueryScreenMaxRefreshHz(slint_view.window);
+    std::shared_ptr<MacMetalDisplayLinkScheduler> display_link;
     if (frames) {
       std::lock_guard lock(frames->mutex);
       const bool scale_changed =
@@ -4271,6 +4356,12 @@ struct MacMetalVideoRenderer::Impl {
       if (hdr_changed) {
         geometry_dirty = true;
       }
+      if (frames->display_link_active && frames->display_link_scheduler) {
+        display_link = frames->display_link_scheduler;
+      }
+    }
+    if (display_link) {
+      display_link->SetDisplayRefreshRate(screen_max_hz, direct_scanout_active);
     }
     if (changed) *changed = geometry_dirty;
     const NSSize limit = [video_view updateViewport];
@@ -5101,7 +5192,7 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     const bool visible = impl_->IsSurfaceVisibleOnMainThread();
     const bool direct_scanout = impl_->direct_scanout_active;
     const bool attached = impl_->video_view.superview != nil;
-    uint64_t dispatch_epoch = 0;
+    const float screen_max_hz = QueryScreenMaxRefreshHz(window);
     {
       std::lock_guard lock(impl_->frames->mutex);
       ++impl_->frames->render_epoch;
@@ -5109,6 +5200,10 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
       impl_->frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
       impl_->frames->attached = attached;
       impl_->frames->metal_layer = attached ? impl_->metal_layer : nil;
+      impl_->frames->display_link_scheduler.reset();
+      impl_->frames->display_link_active = false;
+      impl_->frames->display_link_active_atomic.store(false,
+                                                      std::memory_order_release);
       impl_->frames->notify_ui = std::move(drawable_ready);
       impl_->frames->raster_width = raster_limit.width;
       impl_->frames->raster_height = raster_limit.height;
@@ -5118,6 +5213,98 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
       impl_->frames->desired_contents_scale = static_cast<double>(initial_scale);
       impl_->frames->layer_config_dirty = true;
       impl_->frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+    }
+
+    // On macOS 14+, bind CAMetalDisplayLink on a dedicated presentation thread
+    // to pace frames directly against ProMotion 120Hz VSync targetTimestamp.
+    // Older macOS versions fall back seamlessly to the async render_queue path.
+    if (attached && impl_->metal_layer != nil &&
+        MacMetalDisplayLinkScheduler::IsRuntimeSupported()) {
+      auto scheduler = std::make_shared<MacMetalDisplayLinkScheduler>();
+      std::weak_ptr<SharedFrameState> weak_frames = impl_->frames;
+      auto on_display_link_update =
+          [weak_frames](const MacMetalDisplayLinkScheduler::Update& update) -> bool {
+            auto state = weak_frames.lock();
+            if (!state) return false;
+            uint64_t tick_epoch = 0;
+            dispatch_queue_t queue = nil;
+            bool gpu_busy = false;
+            {
+              std::lock_guard lock(state->mutex);
+              if (!state->attached || !state->display_link_active ||
+                  state->metal_layer == nil || state->command_queue == nil ||
+                  state->pipeline == nil || state->render_queue == nil) {
+                return false;
+              }
+              if (!state->surface_visible || state->raster_width <= 0.0 ||
+                  state->raster_height <= 0.0 ||
+                  state->selected_stream.empty()) {
+                return false;
+              }
+              if (!state->HasPendingWorkLocked()) {
+                return false;
+              }
+              if (state->pipeline_state !=
+                  SharedFrameState::PipelineState::kIdle) {
+                gpu_busy = true;
+              } else {
+                state->pipeline_state =
+                    SharedFrameState::PipelineState::kScheduled;
+                tick_epoch = state->render_epoch;
+                queue = state->render_queue;
+              }
+            }
+            if (gpu_busy) {
+              return true;
+            }
+            if (tick_epoch == 0 || queue == nil) {
+              return false;
+            }
+            id<CAMetalDrawable> drawable =
+                update.drawable
+                    ? (__bridge id<CAMetalDrawable>)update.drawable
+                    : nil;
+            if (drawable == nil) {
+              std::lock_guard lock(state->mutex);
+              if (tick_epoch == state->render_epoch &&
+                  state->pipeline_state ==
+                      SharedFrameState::PipelineState::kScheduled) {
+                state->pipeline_state =
+                    SharedFrameState::PipelineState::kIdle;
+              }
+              return true;
+            }
+            const double target_ts = update.target_timestamp;
+            const double present_ts = update.target_presentation_timestamp;
+            dispatch_sync(queue, ^{
+              @autoreleasepool {
+                ExecuteRenderOnQueue(state, tick_epoch, drawable, target_ts,
+                                     present_ts);
+              }
+            });
+            return true;
+          };
+      if (scheduler->Start((__bridge void*)impl_->metal_layer,
+                           std::move(on_display_link_update), screen_max_hz,
+                           direct_scanout)) {
+        {
+          std::lock_guard lock(impl_->frames->mutex);
+          impl_->frames->display_link_scheduler = std::move(scheduler);
+          impl_->frames->display_link_active = true;
+          impl_->frames->display_link_active_atomic.store(
+              true, std::memory_order_release);
+        }
+        const auto range = ComputeMetalDisplayLinkFrameRateRange(
+            screen_max_hz, direct_scanout);
+        LOG_INFO("macOS CAMetalDisplayLink ProMotion pacing active: "
+                 "display_max_hz={:.0f}, range=[{:.0f},{:.0f}]Hz",
+                 screen_max_hz, range.minimum, range.maximum);
+      }
+    }
+
+    uint64_t dispatch_epoch = 0;
+    {
+      std::lock_guard lock(impl_->frames->mutex);
       dispatch_epoch = impl_->frames->TryScheduleLocked(true);
     }
     impl_->attached.store(attached, std::memory_order_release);
@@ -5154,6 +5341,12 @@ MacMetalVideoRenderer::DisplayTabHover MacMetalVideoRenderer::HoveredDisplayTab(
 
 bool MacMetalVideoRenderer::IsAttached() const {
   return impl_ && impl_->attached.load(std::memory_order_acquire);
+}
+
+bool MacMetalVideoRenderer::IsMetalDisplayLinkActive() const {
+  return impl_ && impl_->frames &&
+         impl_->frames->display_link_active_atomic.load(
+             std::memory_order_acquire);
 }
 
 bool MacMetalVideoRenderer::NeedsSurfaceRedraw() const {

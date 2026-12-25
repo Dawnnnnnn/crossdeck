@@ -26,6 +26,9 @@ int ScreenCapturerSck::Init(const int fps, cb_desktop_data cb) {
   if (pending_target_window_id_ != 0) {
     screen_capturer_sck_impl_->SetTargetWindow(pending_target_window_id_);
   }
+  if (pending_hdr_passthrough_enabled_) {
+    screen_capturer_sck_impl_->SetHdrPassthroughEnabled(true);
+  }
   const int ret = screen_capturer_sck_impl_->Init(fps, on_data_);
   if (ret != 0) {
     screen_capturer_sck_impl_.reset();
@@ -100,6 +103,40 @@ std::vector<DisplayInfo> ScreenCapturerSck::GetDisplayInfoList() {
 
 bool ScreenCapturerSck::RefreshIdleDisplays(const std::function<bool(size_t)>& accept) {
   return screen_capturer_sck_impl_ && screen_capturer_sck_impl_->RefreshIdleDisplays(accept);
+}
+
+bool ScreenCapturerSck::SetHdrPassthroughEnabled(bool enabled) {
+  pending_hdr_passthrough_enabled_ = enabled;
+  if (screen_capturer_sck_impl_) {
+    const bool applied =
+        screen_capturer_sck_impl_->SetHdrPassthroughEnabled(enabled);
+    pending_hdr_passthrough_enabled_ = applied && enabled;
+    return applied;
+  }
+  return !enabled;
+}
+
+bool ScreenCapturerSck::IsHdrPassthroughEnabled() const {
+  if (screen_capturer_sck_impl_) {
+    return screen_capturer_sck_impl_->IsHdrPassthroughEnabled();
+  }
+  return pending_hdr_passthrough_enabled_;
+}
+
+bool ScreenCapturerSck::IsCurrentDisplayHdr() const {
+  if (screen_capturer_sck_impl_) {
+    return screen_capturer_sck_impl_->IsCurrentDisplayHdr();
+  }
+  return false;
+}
+
+bool ScreenCapturerSck::GetCurrentDisplayHdrMetadata(
+    MiniRtcHdrMetadata* out_metadata) const {
+  if (screen_capturer_sck_impl_) {
+    return screen_capturer_sck_impl_->GetCurrentDisplayHdrMetadata(
+        out_metadata);
+  }
+  return false;
 }
 
 int ScreenCapturerSck::SetTargetWindow(uint64_t window_id) {

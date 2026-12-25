@@ -205,20 +205,43 @@ inline bool ApplyMacDisplayResolution(const std::vector<DisplayInfo> &displays,
            (!pixel_size || MacDisplayPixelSize(mode) == pixel_size);
   };
   if (matches(modes.current)) return true;
-  for (auto mode : modes.Choices(pixel_size)) {
-    if (!(MacDisplayResolution(mode) == change.resolution))
-      continue;
-    // A synchronous, application-lifetime change; never persist remote choices
-    // in the user's permanent display configuration.
-    if (CGDisplaySetDisplayMode(id, mode, nullptr) != kCGErrorSuccess)
-      return false;
-    CGDisplayModeRef applied = CGDisplayCopyDisplayMode(id);
-    const bool accepted = matches(applied);
-    if (applied)
-      CGDisplayModeRelease(applied);
-    if (!accepted)
-      CGDisplaySetDisplayMode(id, modes.current, nullptr);
-    return accepted;
+  const auto try_apply_from_modes = [&](const MacResolutionModes &available) -> bool {
+    for (auto mode : available.Choices(pixel_size)) {
+      if (!(MacDisplayResolution(mode) == change.resolution))
+        continue;
+      // A synchronous, application-lifetime change; never persist remote choices
+      // in the user's permanent display configuration.
+      if (CGDisplaySetDisplayMode(id, mode, nullptr) != kCGErrorSuccess)
+        return false;
+      CGDisplayModeRef applied = CGDisplayCopyDisplayMode(id);
+      const bool accepted = matches(applied);
+      if (applied)
+        CGDisplayModeRelease(applied);
+      if (!accepted)
+        CGDisplaySetDisplayMode(id, modes.current, nullptr);
+      return accepted;
+    }
+    return false;
+  };
+  if (try_apply_from_modes(modes)) return true;
+  // On CrossDeck's own headless virtual display, dynamically inject arbitrary
+  // client aspect ratios / HiDPI 2x modes on demand and retry mode selection.
+  if (MacHeadlessDisplay::NameFor(id) != nullptr) {
+    const bool want_hidpi =
+        pixel_size && (pixel_size->width > change.resolution.width ||
+                       pixel_size->height > change.resolution.height);
+    const int current_hz =
+        modes.current
+            ? static_cast<int>(std::lround(CGDisplayModeGetRefreshRate(modes.current)))
+            : 60;
+    if (MacHeadlessDisplay::InjectCustomModeForDisplay(
+            id, static_cast<uint32_t>(change.resolution.width),
+            static_cast<uint32_t>(change.resolution.height),
+            current_hz > 0 ? current_hz : 60, want_hidpi)) {
+      MacResolutionModes refreshed(id);
+      if (matches(refreshed.current)) return true;
+      return try_apply_from_modes(refreshed);
+    }
   }
   return false;
 }

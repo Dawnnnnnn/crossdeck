@@ -52,6 +52,7 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   bool IsLocalDisplayHdrCapable() const override;
   bool IsHdrOutputActive() const override;
   bool IsReceivingHdrContent() const override;
+  bool IsMetalDisplayLinkActive() const;
 
   // Copies one tightly packed NV12 frame into a free shared Metal slot.
   SubmitResult SubmitNv12(std::string_view remote_id, const uint8_t* data,
