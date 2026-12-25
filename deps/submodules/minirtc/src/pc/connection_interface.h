@@ -112,6 +112,14 @@ class ConnectionInterface {
 
   virtual int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                              const char* stream_id) = 0;
+  virtual int SetNextVideoDirtyRects(const char* stream_id,
+                                     const MiniRtcDirtyRect* rects,
+                                     size_t rect_count) {
+    (void)stream_id;
+    (void)rects;
+    (void)rect_count;
+    return 0;
+  }
   virtual int RequestRemoteVideoKeyFrame(const char*) { return -1; }
   virtual int RequestVideoKeyFrame(const char* stream_id) = 0;
   virtual int RequestAllVideoKeyFrames() = 0;

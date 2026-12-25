@@ -302,6 +302,17 @@ MINIRTC_API int MiniRtcSendVideoFrame(
     MiniRtcPeerPtr* peer_ptr, const MiniRtcVideoFrame* video_frame, const char* stream_id);
 
 /**
+ * @brief Supply source-pixel dirty rectangles for the next video frame on
+ * stream_id to guide hardware ROI QP-delta encoding (sharper active/text
+ * regions, lower bitrate on static areas). Passing rect_count == 0 clears any
+ * pending hints.
+ * @return 0 on success, -1 for invalid arguments.
+ */
+MINIRTC_API int MiniRtcSetNextVideoDirtyRects(
+    MiniRtcPeerPtr* peer_ptr, const char* stream_id,
+    const MiniRtcDirtyRect* rects, size_t rect_count);
+
+/**
  * @brief Submit video to one current peer using MiniRtcSendVideoFrame's frame contract.
  * @param remote_peer_id Non-null buffer holding the exact connection ID,
  * without login credentials.

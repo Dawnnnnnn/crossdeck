@@ -154,6 +154,12 @@ void NvidiaVideoEncoder::ReleaseEncoderResources() {
   }
   active_chroma_444_.store(false, std::memory_order_release);
   active_hdr_10bit_.store(false, std::memory_order_release);
+  ltr_enabled_.store(false, std::memory_order_release);
+  qp_delta_map_enabled_ = false;
+  {
+    std::lock_guard<std::mutex> lk(ltr_mutex_);
+    ltr_controller_.SetEnabled(false);
+  }
   buffer_format_ = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
 }
 
@@ -176,7 +182,8 @@ bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
                                     [[maybe_unused]] bool use_directx,
                                     bool allow_444, bool allow_10bit,
-                                    bool allow_aq) {
+                                    bool allow_aq, bool allow_ltr,
+                                    bool allow_qp_map) {
   frame_width_ = config.init_width;
   frame_height_ = config.init_height;
   key_frame_interval_ = config.key_frame_interval;
@@ -464,6 +471,17 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     const uint32_t intra_refresh_period = std::max<uint32_t>(max_fps_ * 5u, 300u);
     const uint32_t intra_refresh_cnt =
         std::min(intra_refresh_period - 1u, std::max<uint32_t>(max_fps_ / 2u, 30u));
+    const bool enable_ltr_rpi =
+        allow_ltr &&
+        (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265) &&
+        encoder_->GetCapabilityValue(
+            codec_guid_, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
+    const bool enable_qp_delta_map = allow_qp_map;
+    if (enable_qp_delta_map) {
+      encodeConfig.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
+    } else {
+      encodeConfig.rcParams.qpMapMode = NV_ENC_QP_MAP_DISABLED;
+    }
     // Tag VUI / sequence-header colorimetry explicitly from the active frame
     // color metadata (BT.709 full-range for upgraded GPU capture, BT.601
     // limited-range by default for legacy/CPU NV12 inputs) so decoders never
@@ -530,6 +548,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         hevc.intraRefreshPeriod = intra_refresh_period;
         hevc.intraRefreshCnt = intra_refresh_cnt;
       }
+      if (enable_ltr_rpi) {
+        hevc.enableLTR = 1;
+        hevc.ltrTrustMode = 0;  // Per-picture LTR marking/use
+        hevc.ltrNumFrames = 2;
+        if (hevc.maxNumRefFramesInDPB < 4) hevc.maxNumRefFramesInDPB = 4;
+      }
     } else {
       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
       h264.idrPeriod = encodeConfig.gopLength;
@@ -543,9 +567,25 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         h264.intraRefreshPeriod = intra_refresh_period;
         h264.intraRefreshCnt = intra_refresh_cnt;
       }
+      if (enable_ltr_rpi) {
+        h264.enableLTR = 1;
+        h264.ltrTrustMode = 0;  // Per-picture LTR marking/use
+        h264.ltrNumFrames = 2;
+        if (h264.maxNumRefFrames < 4) h264.maxNumRefFrames = 4;
+      }
     }
 
     encoder_->CreateEncoder(&init_params);
+    qp_delta_map_enabled_ = enable_qp_delta_map;
+    ltr_enabled_.store(enable_ltr_rpi, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(ltr_mutex_);
+      ltr_controller_.SetEnabled(enable_ltr_rpi);
+    }
+    if (enable_ltr_rpi) {
+      LOG_INFO("{}: hardware LTR + RPI enabled (slots=2, qpMapDelta={})",
+               GetEncoderName(), qp_delta_map_enabled_ ? "on" : "off");
+    }
     if (active_hdr_10bit_.load(std::memory_order_acquire)) {
       LOG_INFO(
           "{}: initialized 10-bit HDR ({}, P010) {}x{} @ {} fps, color={}/{}/{}",
@@ -569,12 +609,29 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         desktop_codec, initial_config_.UseDesktopRealtimeRateControl(),
         allow_aq);
     ReleaseEncoderResources();
+    if (allow_ltr &&
+        (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265)) {
+      LOG_WARN(
+          "NVENC init with LTR/RPI failed (status={}: {}); retrying without LTR",
+          static_cast<int>(exception.getErrorCode()), exception.what());
+      return InitBackend(config, use_directx, allow_444, allow_10bit, allow_aq,
+                         false, allow_qp_map);
+    }
+    if (allow_qp_map) {
+      LOG_WARN(
+          "NVENC init with qpDeltaMap failed (status={}: {}); retrying without "
+          "qpDeltaMap",
+          static_cast<int>(exception.getErrorCode()), exception.what());
+      return InitBackend(config, use_directx, allow_444, allow_10bit, allow_aq,
+                         allow_ltr, false);
+    }
     if (aq_cfg.retry_without_aq_on_init_error && allow_aq) {
       LOG_WARN(
           "NVENC init with Spatial AQ failed (status={}: {}); retrying without "
           "Spatial AQ",
           static_cast<int>(exception.getErrorCode()), exception.what());
-      return InitBackend(config, use_directx, allow_444, allow_10bit, false);
+      return InitBackend(config, use_directx, allow_444, allow_10bit, false,
+                         allow_ltr, allow_qp_map);
     }
     if (was_10bit) {
       hdr_10bit_disabled_ = true;
@@ -776,7 +833,15 @@ int NvidiaVideoEncoder::EncodeHardware(
       !initial_config_.UseDesktopRealtimeRateControl() &&
       key_frame_interval_ > 0 &&
       seq_ % key_frame_interval_ == 0;
-  const bool key_frame = next_frame_is_key_ || seq_ == 0 || periodic_idr;
+  const bool requested_key_frame =
+      next_frame_is_key_ || seq_ == 0 || periodic_idr;
+  LtrFramePlan ltr_plan;
+  {
+    std::lock_guard<std::mutex> lk(ltr_mutex_);
+    ltr_plan = ltr_controller_.PlanNextFrame(requested_key_frame,
+                                             clock_->CurrentTimeMs());
+  }
+  const bool key_frame = requested_key_frame || ltr_plan.force_idr;
   if (UsesDesktopFrameBudget()) UpdateDesktopDetail(raw_frame, key_frame);
   const VideoFrameType frame_type =
       key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta;
@@ -855,6 +920,7 @@ int NvidiaVideoEncoder::EncodeHardware(
   const auto submit_start = sample_timings ? StageClock::now() : StageClock::time_point{};
 #endif
   NV_ENC_PIC_PARAMS picture{};
+  picture.inputTimeStamp = ltr_plan.frame_id;
   std::array<uint8_t, 24> hdr_mastering_sei{};
   std::array<uint8_t, 4> hdr_cll_sei{};
   NV_ENC_SEI_PAYLOAD hdr_sei_payloads[2]{};
@@ -879,6 +945,46 @@ int NvidiaVideoEncoder::EncodeHardware(
       picture.codecPicParams.hevcPicParams.seiPayloadArrayCnt = 2;
     }
   }
+  if (ltr_enabled_.load(std::memory_order_acquire)) {
+    if (ltr_plan.use_ltr_recovery) {
+      for (uint64_t invalid_ts : ltr_plan.invalidate_frame_ids) {
+        encoder_->InvalidateRefFrames(invalid_ts);
+      }
+      if (codec_ == VideoCodecType::H264) {
+        picture.codecPicParams.h264PicParams.ltrUseFrames = 1;
+        picture.codecPicParams.h264PicParams.ltrUseFrameBitmap =
+            (1u << ltr_plan.ltr_use_slot);
+      } else if (codec_ == VideoCodecType::H265) {
+        picture.codecPicParams.hevcPicParams.ltrUseFrames = 1;
+        picture.codecPicParams.hevcPicParams.ltrUseFrameBitmap =
+            (1u << ltr_plan.ltr_use_slot);
+      }
+    }
+    if (ltr_plan.mark_as_ltr) {
+      if (codec_ == VideoCodecType::H264) {
+        picture.codecPicParams.h264PicParams.ltrMarkFrame = 1;
+        picture.codecPicParams.h264PicParams.ltrMarkFrameIdx =
+            ltr_plan.ltr_mark_slot;
+      } else if (codec_ == VideoCodecType::H265) {
+        picture.codecPicParams.hevcPicParams.ltrMarkFrame = 1;
+        picture.codecPicParams.hevcPicParams.ltrMarkFrameIdx =
+            ltr_plan.ltr_mark_slot;
+      }
+    }
+  }
+  if (qp_delta_map_enabled_ && !pending_dirty_rects_.empty() && !key_frame) {
+    const uint32_t block_size = NvencRoiBlockSizePixels(
+        codec_ == VideoCodecType::H265, codec_ == VideoCodecType::AV1);
+    const auto roi = BuildDirtyRectQpDeltaMap(
+        frame_width_, frame_height_, block_size, pending_dirty_rects_.data(),
+        pending_dirty_rects_.size(), &qp_delta_map_buffer_);
+    if (roi.applied && !qp_delta_map_buffer_.empty()) {
+      picture.qpDeltaMap = qp_delta_map_buffer_.data();
+      picture.qpDeltaMapSize =
+          static_cast<uint32_t>(qp_delta_map_buffer_.size());
+    }
+  }
+  pending_dirty_rects_.clear();
   encoder_->EncodeFrame(encoded_packets_, &picture, &encoded_packet_qps_);
 #ifdef _WIN32
   if (directx_) directx_->Finish();
@@ -925,6 +1031,9 @@ int NvidiaVideoEncoder::EncodeHardware(
       encoded_frame.SetEncodedHeight(encoder_->GetEncodeHeight());
       encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
       encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
+      encoded_frame.SetEncoderFrameId(ltr_plan.frame_id);
+      encoded_frame.SetLtrMarked(ltr_plan.mark_as_ltr);
+      encoded_frame.SetLtrRecovery(ltr_plan.use_ltr_recovery);
       if (codec_ != VideoCodecType::AV1 && packet_index < encoded_packet_qps_.size()) {
         encoded_frame.SetQp(static_cast<int>(encoded_packet_qps_[packet_index]),
                             0, 51, true);
@@ -951,6 +1060,48 @@ int NvidiaVideoEncoder::ForceIdr() {
   next_frame_is_key_ = true;
 
   return 0;
+}
+
+bool NvidiaVideoEncoder::SupportsLtrRpi() const {
+  if (auto fallback = std::atomic_load(&fallback_)) {
+    return fallback->SupportsLtrRpi();
+  }
+  return ltr_enabled_.load(std::memory_order_acquire);
+}
+
+int NvidiaVideoEncoder::NotifyFrameAcknowledged(uint64_t frame_id) {
+  if (auto fallback = std::atomic_load(&fallback_)) {
+    return fallback->NotifyFrameAcknowledged(frame_id);
+  }
+  if (!ltr_enabled_.load(std::memory_order_acquire)) return -1;
+  std::lock_guard<std::mutex> lk(ltr_mutex_);
+  ltr_controller_.OnFrameAcknowledged(frame_id);
+  return 0;
+}
+
+int NvidiaVideoEncoder::RequestLtrRecovery(uint64_t damaged_frame_id) {
+  if (auto fallback = std::atomic_load(&fallback_)) {
+    return fallback->RequestLtrRecovery(damaged_frame_id);
+  }
+  if (!ltr_enabled_.load(std::memory_order_acquire) || !clock_) return -1;
+  std::lock_guard<std::mutex> lk(ltr_mutex_);
+  return ltr_controller_.RequestRecovery(damaged_frame_id,
+                                         clock_->CurrentTimeMs())
+             ? 0
+             : -1;
+}
+
+void NvidiaVideoEncoder::SetNextDirtyRects(const MiniRtcDirtyRect* rects,
+                                           size_t rect_count) {
+  if (auto fallback = std::atomic_load(&fallback_)) {
+    fallback->SetNextDirtyRects(rects, rect_count);
+    return;
+  }
+  pending_dirty_rects_.clear();
+  if (rects && rect_count > 0) {
+    const size_t clamped = (std::min)(rect_count, kMaxDirtyRectsPerFrame);
+    pending_dirty_rects_.assign(rects, rects + clamped);
+  }
 }
 
 int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {

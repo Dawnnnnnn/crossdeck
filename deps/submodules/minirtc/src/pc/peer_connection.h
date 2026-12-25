@@ -123,6 +123,8 @@ class PeerConnection {
 
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame, const char* stream_id);
+  int SetNextVideoDirtyRects(const char* stream_id,
+                             const MiniRtcDirtyRect* rects, size_t rect_count);
   int RequestRemoteVideoKeyFrame(const std::string& remote_id, const char* stream_id);
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();

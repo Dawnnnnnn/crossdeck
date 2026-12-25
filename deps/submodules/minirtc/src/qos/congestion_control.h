@@ -13,6 +13,7 @@
 #include "bitrate_limits.h"
 #include "delay_based_bwe.h"
 #include "delivery_rate_limiter.h"
+#include "pacing_policy.h"
 #include "packet_loss_tracker.h"
 #include "probe_bitrate_estimator.h"
 #include "probe_controller.h"
@@ -74,6 +75,11 @@ class CongestionControl {
     return delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
   }
 
+  double L4sEcnAlpha() const { return l4s_ecn_controller_.alpha(); }
+  uint64_t L4sEcnCePackets() const {
+    return l4s_ecn_controller_.total_ce_packets();
+  }
+
   void MaybeTriggerOnNetworkChanged(NetworkControlUpdate* update,
                                     Timestamp at_time);
 
@@ -127,6 +133,8 @@ class CongestionControl {
   Timestamp burst_hold_until_ = Timestamp::MinusInfinity();
   Timestamp alr_queue_until_ = Timestamp::MinusInfinity();
   DeliveryRateLimiter delivery_limiter_;
+  L4sEcnController l4s_ecn_controller_;
+  L4sEcnDecision last_l4s_ecn_decision_;
   DataRate alr_pacing_limit_ = DataRate::PlusInfinity();
   bool burst_hold_active_ = false;
   TimeDelta last_estimated_round_trip_time_ = TimeDelta::PlusInfinity();

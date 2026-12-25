@@ -138,6 +138,9 @@ class IceTransportController
 
   int SendVideo(const MiniRtcVideoFrame* video_frame,
                 const std::string& channel_name);
+  int SetNextVideoDirtyRects(const std::string& channel_name,
+                             const MiniRtcDirtyRect* rects,
+                             size_t rect_count);
   int SendAudio(const MiniRtcAudioFrame* audio_frame,
                 const std::string& channel_name);
   int SendData(const char* data, size_t size, const std::string& channel_name);
@@ -164,6 +167,8 @@ class IceTransportController
     force_i_frame_streams_.insert(channel_name);
   }
   void FullIntraRequest(uint32_t media_ssrc);
+  void OnPictureLossIndication(uint32_t media_ssrc, bool prefer_ltr = true,
+                               uint64_t damaged_frame_id = 0);
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
@@ -175,7 +180,9 @@ class IceTransportController
   int DecryptIncomingRtcpPacket(uint8_t* buffer, int* size);
   int SendRtcpPacket(const char* data, size_t size);
 
-  int OnReceiveVideoRtpPacket(const char* data, size_t size, uint32_t ssrc);
+  int OnReceiveVideoRtpPacket(
+      const char* data, size_t size, uint32_t ssrc,
+      webrtc::EcnMarking ecn = webrtc::EcnMarking::kNotEct);
   int OnReceiveAudioRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveDataRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveDataAckRtpPacket(const char* data, size_t size, uint32_t ssrc,
@@ -431,6 +438,25 @@ class IceTransportController
       uint64_t timing_generation = 0;
 #endif
     };
+    // Pending dirty rectangles (source-frame coordinates) for the next frame
+    // encoded on this stream. Protected by dirty_rects_mutex.
+    std::mutex dirty_rects_mutex;
+    std::vector<MiniRtcDirtyRect> pending_dirty_rects;
+
+    // Lightweight per-frame RTP tracking for hardware LTR+RPI ACK/NACK feedback.
+    struct SentFrameLtrRecord {
+      uint64_t encoder_frame_id = 0;
+      uint32_t rtp_timestamp = 0;
+      std::optional<uint16_t> first_seq;
+      std::optional<uint16_t> last_seq;
+      bool marker_seen = false;
+      bool nacked = false;
+      bool acked = false;
+      uint32_t nack_hits = 0;
+    };
+    std::mutex ltr_track_mutex;
+    std::deque<SentFrameLtrRecord> sent_frames_ltr;
+
     // Single-slot latest-frame-wins mailbox protected by stream_senders_mutex_.
     std::optional<PendingEncodeFrame> pending_encode_frame;
     bool encode_task_scheduled = false;

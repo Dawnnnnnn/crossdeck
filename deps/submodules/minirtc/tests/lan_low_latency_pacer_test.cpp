@@ -266,8 +266,11 @@ int main() {
                      1380,
                  "confirmed 1472B IPv6 LAN with FEC inactive should allow 1380B payload");
     ok &= Expect(ComputeVideoRtpMaxPayloadSize(1472, 28, true, true, 1400) ==
+                     1320,
+                 "confirmed 1472B PMTU with active RS-FEC should relax payload cap to 1320B");
+    ok &= Expect(ComputeVideoRtpMaxPayloadSize(1200, 28, true, true, 1400) ==
                      1100,
-                 "active RS-FEC must clamp RTP payload to 1100B regardless of path MTU");
+                 "baseline 1200B MTU with active RS-FEC must retain 1100B safety cap");
     ok &= Expect(ComputeVideoRtpMaxPayloadSize(1200, 28, true, false, 1400) ==
                      1128,
                  "baseline 1200B IPv4 direct path should derive 1128B payload");

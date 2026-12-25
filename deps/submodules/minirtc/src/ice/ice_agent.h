@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "api/transport/ecn_marking.h"
 #include "direct_ice_policy.h"
 #include "dtls_handshake_timer.h"
 #include "glib.h"
@@ -110,6 +111,10 @@ using nice_cb_gathering_done_t = void (*)(NiceAgent* agent, guint stream_id,
 using nice_cb_recv_t = void (*)(NiceAgent* agent, guint stream_id,
                                 guint component_id, guint size, gchar* buffer,
                                 gpointer data);
+using nice_cb_recv_ex_t = void (*)(NiceAgent* agent, guint stream_id,
+                                   guint component_id, guint size,
+                                   gchar* buffer, webrtc::EcnMarking ecn,
+                                   gpointer data);
 // Return zero on success or the SRTP setup error to fail this transport.
 using nice_cb_dtls_done_t = int (*)(gpointer data);
 
@@ -138,6 +143,36 @@ class IceAgent {
                      nice_cb_new_selected_pair_t on_new_selected_pair,
                      nice_cb_recv_t on_recv,
                      nice_cb_dtls_done_t on_cb_dtls_done, void* user_ptr);
+
+  void SetRecvWithEcnCallback(nice_cb_recv_ex_t on_recv_ex) {
+    on_recv_ex_ = on_recv_ex;
+  }
+
+  static webrtc::EcnMarking DecodeIpEcnBits(uint8_t tos_or_tclass) {
+    switch (tos_or_tclass & 0x03u) {
+      case 0x01u:
+        return webrtc::EcnMarking::kEct1;
+      case 0x02u:
+        return webrtc::EcnMarking::kEct0;
+      case 0x03u:
+        return webrtc::EcnMarking::kCe;
+      default:
+        return webrtc::EcnMarking::kNotEct;
+    }
+  }
+
+  static webrtc::EcnMarking ExtractEcnFromExtraData(
+      NiceMessageExtraData* exdata);
+
+  uint64_t EcnEct1RxCount() const {
+    return ecn_ect1_rx_.load(std::memory_order_relaxed);
+  }
+  uint64_t EcnEct0RxCount() const {
+    return ecn_ect0_rx_.load(std::memory_order_relaxed);
+  }
+  uint64_t EcnCeRxCount() const {
+    return ecn_ce_rx_.load(std::memory_order_relaxed);
+  }
 
   int DestroyIceAgent();
   void StopSending();
@@ -252,8 +287,12 @@ class IceAgent {
   nice_cb_new_candidate_t on_new_candidate_{};
   nice_cb_gathering_done_t on_gathering_done_{};
   nice_cb_recv_t on_recv_{};
+  nice_cb_recv_ex_t on_recv_ex_{};
   nice_cb_dtls_done_t on_cb_dtls_done_{};
   void* user_ptr_{};
+  std::atomic<uint64_t> ecn_ect1_rx_{0};
+  std::atomic<uint64_t> ecn_ect0_rx_{0};
+  std::atomic<uint64_t> ecn_ce_rx_{0};
 
   UserPtrSt user_prt_st_{};
 
@@ -515,7 +554,7 @@ class IceAgent {
 
   static void OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
                                guint component_id, guint size, gchar* buffer,
-                               gpointer data);
+                               NiceMessageExtraData* exdata, gpointer data);
   static void OnNiceStateChangedStatic(NiceAgent* agent, guint stream_id,
                                        guint component_id,
                                        NiceComponentState state, gpointer data);
@@ -528,7 +567,8 @@ class IceAgent {
   void OnNiceStateChanged(guint stream_id, guint component_id,
                           NiceComponentState state);
   void OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
-                  guint size, gchar* buffer);
+                  guint size, gchar* buffer,
+                  webrtc::EcnMarking ecn = webrtc::EcnMarking::kNotEct);
 
   static bool IsDtlsRecord(const uint8_t* data, size_t len);
 

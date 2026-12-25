@@ -76,6 +76,15 @@ class EncodedFrame : public VideoFrame {
     quality_stats_.is_average_qp = is_average_qp;
   }
 
+  uint64_t EncoderFrameId() const { return encoder_frame_id_; }
+  void SetEncoderFrameId(uint64_t frame_id) { encoder_frame_id_ = frame_id; }
+
+  bool IsLtrMarked() const { return is_ltr_marked_; }
+  void SetLtrMarked(bool marked) { is_ltr_marked_ = marked; }
+
+  bool IsLtrRecovery() const { return is_ltr_recovery_; }
+  void SetLtrRecovery(bool recovery) { is_ltr_recovery_ = recovery; }
+
  private:
   int64_t captured_timestamp_us_ = 0;
   int64_t encoded_timestamp_us_ = 0;
@@ -83,6 +92,9 @@ class EncodedFrame : public VideoFrame {
   uint32_t encoded_width_ = 0;
   uint32_t encoded_height_ = 0;
   EncoderQualityStats quality_stats_;
+  uint64_t encoder_frame_id_ = 0;
+  bool is_ltr_marked_ = false;
+  bool is_ltr_recovery_ = false;
 };
 }  // namespace minirtc
 

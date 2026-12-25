@@ -29,6 +29,8 @@
 #include "d3d11_capture_feedback.h"
 #include "encoder_input_timing.h"
 #include "h264_bitstream_parser.h"
+#include "ltr_rpi_controller.h"
+#include "roi_qp_map.h"
 #include "../../../../shared/sdr_color.h"
 #include "wmf/wmf_utils.h"
 
@@ -446,6 +448,36 @@ class AmfVideoEncoder final : public MediaCodec {
     return 0;
   }
 
+  bool SupportsLtrRpi() const override {
+    return ltr_enabled_.load(std::memory_order_acquire);
+  }
+
+  int NotifyFrameAcknowledged(uint64_t frame_id) override {
+    if (!ltr_enabled_.load(std::memory_order_acquire)) return -1;
+    std::lock_guard lock(ltr_mutex_);
+    ltr_controller_.OnFrameAcknowledged(frame_id);
+    return 0;
+  }
+
+  int RequestLtrRecovery(uint64_t damaged_frame_id = 0) override {
+    if (!ltr_enabled_.load(std::memory_order_acquire) || !clock_) return -1;
+    std::lock_guard lock(ltr_mutex_);
+    return ltr_controller_.RequestRecovery(damaged_frame_id,
+                                           clock_->CurrentTimeMs())
+               ? 0
+               : -1;
+  }
+
+  void SetNextDirtyRects(const MiniRtcDirtyRect* rects,
+                         size_t rect_count) override {
+    std::lock_guard lock(mutex_);
+    pending_dirty_rects_.clear();
+    if (rects && rect_count > 0) {
+      const size_t clamped = (std::min)(rect_count, kMaxDirtyRectsPerFrame);
+      pending_dirty_rects_.assign(rects, rects + clamped);
+    }
+  }
+
   int SetTargetBitrate(int bitrate) override {
     if (bitrate <= 0) return -1;
     std::lock_guard lock(mutex_);
@@ -595,9 +627,23 @@ class AmfVideoEncoder final : public MediaCodec {
         !config_.UseDesktopRealtimeRateControl() &&
         config_.key_frame_interval > 0 &&
         frame_number_ % config_.key_frame_interval == 0;
-    const bool key_requested =
+    const bool requested_idr =
         force_idr_ || frame_number_ == 0 || periodic_idr;
+    LtrFramePlan ltr_plan;
+    {
+      std::lock_guard ltr_lock(ltr_mutex_);
+      ltr_plan = ltr_controller_.PlanNextFrame(requested_idr,
+                                               clock_->CurrentTimeMs());
+    }
+    const bool key_requested = requested_idr || ltr_plan.force_idr;
     if (key_requested && !RequestKeyFrame(surface)) return FailEncoder("keyframe request failed");
+    if (!key_requested && ltr_enabled_.load(std::memory_order_acquire)) {
+      ApplyLtrProperties(surface.GetPtr(), ltr_plan);
+    }
+    if (!key_requested && !pending_dirty_rects_.empty()) {
+      ApplyDirtyRectRoi(surface.GetPtr(), width, height);
+    }
+    pending_dirty_rects_.clear();
     if (component_->SubmitInput(surface) != AMF_OK) return FailEncoder("input submission failed");
     ++submitted_frame_count_;
     amf::AMFDataPtr data;
@@ -624,6 +670,9 @@ class AmfVideoEncoder final : public MediaCodec {
     encoded.SetCapturedTimestamp(raw.CapturedTimestamp());
     encoded.SetEncodedTimestamp(clock_->CurrentTimeUs());
     encoded.SetFrameType(key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta);
+    encoded.SetEncoderFrameId(ltr_plan.frame_id);
+    encoded.SetLtrMarked(ltr_plan.mark_as_ltr);
+    encoded.SetLtrRecovery(ltr_plan.use_ltr_recovery);
     if (codec_ == VideoCodecType::H264) {
       h264_parser_.ParseBitstream(bytes, buffer->GetSize());
       if (const auto qp = h264_parser_.GetLastSliceQp()) encoded.SetQp(*qp, 0, 51, false);
@@ -947,7 +996,37 @@ class AmfVideoEncoder final : public MediaCodec {
     // tight 1.5-frame HRD/VBV + MaxAUSize ceiling, Periodic Intra Refresh, and
     // zero-reorder VUI/temporal signaling.
     SetProperty(component, properties_.quality_preset, properties_.speed_preset);
-    SetProperty(component, properties_.max_num_reframes, amf_int64(1));
+    bool ltr_configured = false;
+    if (codec_ == VideoCodecType::H264) {
+#if defined(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES) && \
+    defined(AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX) && \
+    defined(AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD)
+      if (component->SetProperty(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES,
+                                 amf_int64(2)) == AMF_OK) {
+#ifdef AMF_VIDEO_ENCODER_LTR_MODE
+        component->SetProperty(AMF_VIDEO_ENCODER_LTR_MODE,
+                               amf_int64(AMF_VIDEO_ENCODER_LTR_MODE_KEEP_UNUSED));
+#endif
+        ltr_configured = true;
+      }
+#endif
+    } else if (codec_ == VideoCodecType::H265) {
+#if defined(AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES) && \
+    defined(AMF_VIDEO_ENCODER_HEVC_MARK_CURRENT_WITH_LTR_INDEX) && \
+    defined(AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD)
+      if (component->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES,
+                                 amf_int64(2)) == AMF_OK) {
+#ifdef AMF_VIDEO_ENCODER_HEVC_LTR_MODE
+        component->SetProperty(
+            AMF_VIDEO_ENCODER_HEVC_LTR_MODE,
+            amf_int64(AMF_VIDEO_ENCODER_HEVC_LTR_MODE_KEEP_UNUSED));
+#endif
+        ltr_configured = true;
+      }
+#endif
+    }
+    SetProperty(component, properties_.max_num_reframes,
+                amf_int64(ltr_configured ? 3 : 1));
     SetProperty(component, properties_.skip_frame, false);
     const auto rc = ComputeAmfScreenRateControl(
         bitrate, config_.max_bitrate, fps, screen_content);
@@ -1022,6 +1101,11 @@ class AmfVideoEncoder final : public MediaCodec {
     terminate_on_failure.release();
     submitted_frame_count_ = 0;
     active_hdr_10bit_.store(use_10bit, std::memory_order_release);
+    ltr_enabled_.store(ltr_configured, std::memory_order_release);
+    {
+      std::lock_guard ltr_lock(ltr_mutex_);
+      ltr_controller_.SetEnabled(ltr_configured);
+    }
     size_ = {width, height};
     frame_rate_ = fps;
     config_.init_bitrate = bitrate;
@@ -1201,7 +1285,14 @@ class AmfVideoEncoder final : public MediaCodec {
     }
     component_.Release();
     dx11_surface_pool_.clear();
+    roi_surface_.Release();
+    roi_surface_dims_ = {0, 0};
     surface_pool_size_ = {0, 0};
+    ltr_enabled_.store(false, std::memory_order_release);
+    {
+      std::lock_guard ltr_lock(ltr_mutex_);
+      ltr_controller_.SetEnabled(false);
+    }
     FlushImmediateContext();
     size_ = {};
     frame_number_ = 0;
@@ -1356,6 +1447,98 @@ class AmfVideoEncoder final : public MediaCodec {
            (codec_ != VideoCodecType::H264 || surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true) == AMF_OK);
   }
 
+  void ApplyLtrProperties(amf::AMFSurface* surface,
+                          const LtrFramePlan& plan) const {
+    if (!surface) return;
+    if (codec_ == VideoCodecType::H264) {
+#ifdef AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD
+      if (plan.use_ltr_recovery) {
+        surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD,
+                             amf_int64(1LL << plan.ltr_use_slot));
+      }
+#endif
+#ifdef AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX
+      if (plan.mark_as_ltr) {
+        surface->SetProperty(AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX,
+                             amf_int64(plan.ltr_mark_slot));
+      }
+#endif
+    } else if (codec_ == VideoCodecType::H265) {
+#ifdef AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD
+      if (plan.use_ltr_recovery) {
+        surface->SetProperty(
+            AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD,
+            amf_int64(1LL << plan.ltr_use_slot));
+      }
+#endif
+#ifdef AMF_VIDEO_ENCODER_HEVC_MARK_CURRENT_WITH_LTR_INDEX
+      if (plan.mark_as_ltr) {
+        surface->SetProperty(
+            AMF_VIDEO_ENCODER_HEVC_MARK_CURRENT_WITH_LTR_INDEX,
+            amf_int64(plan.ltr_mark_slot));
+      }
+#endif
+    }
+  }
+
+  void ApplyDirtyRectRoi(amf::AMFSurface* surface, int width, int height) {
+    if (!surface || !context_ || pending_dirty_rects_.empty() ||
+        width <= 0 || height <= 0) {
+      return;
+    }
+    const wchar_t* roi_prop = nullptr;
+    if (codec_ == VideoCodecType::H264) {
+#ifdef AMF_VIDEO_ENCODER_ROI_DATA
+      roi_prop = AMF_VIDEO_ENCODER_ROI_DATA;
+#endif
+    } else if (codec_ == VideoCodecType::H265) {
+#ifdef AMF_VIDEO_ENCODER_HEVC_ROI_DATA
+      roi_prop = AMF_VIDEO_ENCODER_HEVC_ROI_DATA;
+#endif
+    } else if (codec_ == VideoCodecType::AV1) {
+#ifdef AMF_VIDEO_ENCODER_AV1_ROI_DATA
+      roi_prop = AMF_VIDEO_ENCODER_AV1_ROI_DATA;
+#endif
+    }
+    if (!roi_prop) return;
+
+    const uint32_t block_size = AmfRoiBlockSizePixels(
+        codec_ == VideoCodecType::H265, codec_ == VideoCodecType::AV1);
+    const auto roi = BuildAmfRoiImportanceMap(
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height), block_size,
+        pending_dirty_rects_.data(), pending_dirty_rects_.size(),
+        &roi_importance_scratch_);
+    if (!roi.applied || roi.cols == 0 || roi.rows == 0) return;
+
+    const std::pair<int, int> dims{static_cast<int>(roi.cols),
+                                   static_cast<int>(roi.rows)};
+    if (!roi_surface_ || roi_surface_dims_ != dims) {
+      roi_surface_.Release();
+      if (context_->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32,
+                                 dims.first, dims.second, &roi_surface_) !=
+              AMF_OK ||
+          !roi_surface_) {
+        return;
+      }
+      roi_surface_dims_ = dims;
+    }
+    auto* plane = roi_surface_->GetPlaneAt(0);
+    if (!plane || !plane->GetNative()) return;
+    auto* dst = static_cast<uint8_t*>(plane->GetNative());
+    const int pitch = plane->GetHPitch();
+    if (pitch < dims.first * static_cast<int>(sizeof(uint32_t))) return;
+    for (int row = 0; row < dims.second; ++row) {
+      std::memcpy(
+          dst + static_cast<size_t>(row) * static_cast<size_t>(pitch),
+          roi_importance_scratch_.data() +
+              static_cast<size_t>(row) * static_cast<size_t>(dims.first),
+          static_cast<size_t>(dims.first) * sizeof(uint32_t));
+    }
+    surface->SetProperty(
+        roi_prop, amf::AMFVariant(static_cast<amf::AMFInterface*>(
+                      roi_surface_.GetPtr())));
+  }
+
   bool ValidateBitstream(const uint8_t* bytes, size_t size, bool& key) {
     if (codec_ == VideoCodecType::AV1) {
       Av1TemporalUnit unit;
@@ -1423,6 +1606,13 @@ class AmfVideoEncoder final : public MediaCodec {
   std::atomic<bool> active_hdr_10bit_{false};
   bool hdr_10bit_disabled_ = false;
   VideoColorInfo active_color_{};
+  mutable std::mutex ltr_mutex_;
+  LtrRpiController ltr_controller_;
+  std::atomic<bool> ltr_enabled_{false};
+  std::vector<MiniRtcDirtyRect> pending_dirty_rects_;
+  std::vector<uint32_t> roi_importance_scratch_;
+  amf::AMFSurfacePtr roi_surface_;
+  std::pair<int, int> roi_surface_dims_{0, 0};
 };
 }  // namespace
 

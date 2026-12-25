@@ -82,29 +82,55 @@ void ClearSocketErrorCode() {
 }
 
 // Best-effort interactive video traffic class marking (DSCP AF41 = 34 << 2 =
-// 0x88; macOS/iOS WMM AC_VI via SO_NET_SERVICE_TYPE). Failures are silently
-// ignored so ICE/STUN/TURN connectivity is never disrupted.
+// 0x88, plus L4S ECT(1) = 0x01 -> 0x89; macOS/iOS WMM AC_VI via
+// SO_NET_SERVICE_TYPE) and ancillary IP_RECVTOS / IPV6_RECVTCLASS reception so
+// libnice 0.1.24 exposes incoming 2-bit ECN marks via NiceMessageExtraData.
+// Failures are silently ignored so ICE/STUN/TURN connectivity is never
+// disrupted.
 void ConfigureSocketInteractiveQos(intptr_t sock_fd, bool is_ipv6) {
-  constexpr int kDscpAf41Tos = 34 << 2;  // 0x88 (AF41, ECN bits cleared)
+  constexpr int kDscpAf41Tos = 34 << 2;          // 0x88 (AF41, Not-ECT)
+  constexpr int kDscpAf41Ect1Tos = kDscpAf41Tos | 0x01;  // 0x89 (AF41 + ECT(1))
 #if defined(_WIN32)
   const SOCKET s = static_cast<SOCKET>(sock_fd);
   if (s == INVALID_SOCKET) return;
   const int saved_err = WSAGetLastError();
+  int dscp_ecn_tos = kDscpAf41Ect1Tos;
   int dscp_tos = kDscpAf41Tos;
+  int recv_tos = 1;
   if (!is_ipv6) {
 #ifdef IP_TOS
-    (void)::setsockopt(s, IPPROTO_IP, IP_TOS,
-                       reinterpret_cast<const char*>(&dscp_tos),
-                       static_cast<int>(sizeof(dscp_tos)));
+    if (::setsockopt(s, IPPROTO_IP, IP_TOS,
+                     reinterpret_cast<const char*>(&dscp_ecn_tos),
+                     static_cast<int>(sizeof(dscp_ecn_tos))) != 0) {
+      (void)::setsockopt(s, IPPROTO_IP, IP_TOS,
+                         reinterpret_cast<const char*>(&dscp_tos),
+                         static_cast<int>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IP_RECVTOS
+    (void)::setsockopt(s, IPPROTO_IP, IP_RECVTOS,
+                       reinterpret_cast<const char*>(&recv_tos),
+                       static_cast<int>(sizeof(recv_tos)));
 #endif
   } else {
 #ifdef IPV6_TCLASS
-    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
-                       reinterpret_cast<const char*>(&dscp_tos),
-                       static_cast<int>(sizeof(dscp_tos)));
+    if (::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
+                     reinterpret_cast<const char*>(&dscp_ecn_tos),
+                     static_cast<int>(sizeof(dscp_ecn_tos))) != 0) {
+      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
+                         reinterpret_cast<const char*>(&dscp_tos),
+                         static_cast<int>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IPV6_RECVTCLASS
+    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_RECVTCLASS,
+                       reinterpret_cast<const char*>(&recv_tos),
+                       static_cast<int>(sizeof(recv_tos)));
 #endif
   }
+  (void)dscp_ecn_tos;
   (void)dscp_tos;
+  (void)recv_tos;
   WSASetLastError(saved_err);
 #else
   if (sock_fd < 0) return;
@@ -116,19 +142,37 @@ void ConfigureSocketInteractiveQos(intptr_t sock_fd, bool is_ipv6) {
   (void)::setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type,
                      static_cast<socklen_t>(sizeof(service_type)));
 #endif
+  int dscp_ecn_tos = kDscpAf41Ect1Tos;
   int dscp_tos = kDscpAf41Tos;
+  int recv_tos = 1;
   if (!is_ipv6) {
 #ifdef IP_TOS
-    (void)::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_tos,
-                       static_cast<socklen_t>(sizeof(dscp_tos)));
+    if (::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_ecn_tos,
+                     static_cast<socklen_t>(sizeof(dscp_ecn_tos))) != 0) {
+      (void)::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_tos,
+                         static_cast<socklen_t>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IP_RECVTOS
+    (void)::setsockopt(s, IPPROTO_IP, IP_RECVTOS, &recv_tos,
+                       static_cast<socklen_t>(sizeof(recv_tos)));
 #endif
   } else {
 #ifdef IPV6_TCLASS
-    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_tos,
-                       static_cast<socklen_t>(sizeof(dscp_tos)));
+    if (::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_ecn_tos,
+                     static_cast<socklen_t>(sizeof(dscp_ecn_tos))) != 0) {
+      (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_tos,
+                         static_cast<socklen_t>(sizeof(dscp_tos)));
+    }
+#endif
+#ifdef IPV6_RECVTCLASS
+    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_RECVTCLASS, &recv_tos,
+                       static_cast<socklen_t>(sizeof(recv_tos)));
 #endif
   }
+  (void)dscp_ecn_tos;
   (void)dscp_tos;
+  (void)recv_tos;
   errno = saved_errno;
 #endif
 }
@@ -987,9 +1031,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       g_object_set(agent, "force-relay", true, NULL);
     }
 
-    nice_agent_attach_recv(agent, stream_id_, NICE_COMPONENT_TYPE_RTP,
-                           g_main_loop_get_context(loop),
-                           &IceAgent::OnNiceRecvStatic, this);
+    nice_agent_attach_recv_ex(agent, stream_id_, NICE_COMPONENT_TYPE_RTP,
+                              g_main_loop_get_context(loop),
+                              &IceAgent::OnNiceRecvStatic, this, nullptr);
     StartRoamWatch();
 
     nice_inited_.store(true);
@@ -2606,21 +2650,55 @@ bool IceAgent::ShouldUseDtls() const {
          (enable_srtp_ || punch_remote_supported_);
 }
 
+webrtc::EcnMarking IceAgent::ExtractEcnFromExtraData(
+    NiceMessageExtraData* exdata) {
+  if (!exdata) return webrtc::EcnMarking::kNotEct;
+  GSocketControlMessage* tos_msg = nice_message_extra_data_get_tos(exdata);
+  if (!tos_msg) return webrtc::EcnMarking::kNotEct;
+  uint8_t tos_byte = 0;
+  const gsize sz = g_socket_control_message_get_size(tos_msg);
+  if (sz == 1) {
+    g_socket_control_message_serialize(tos_msg, &tos_byte);
+  } else if (sz == sizeof(int)) {
+    int val = 0;
+    g_socket_control_message_serialize(tos_msg, &val);
+    tos_byte = static_cast<uint8_t>(val & 0xFF);
+  } else if (sz == sizeof(uint16_t)) {
+    uint16_t val = 0;
+    g_socket_control_message_serialize(tos_msg, &val);
+    tos_byte = static_cast<uint8_t>(val & 0xFFu);
+  } else if (sz > 0 && sz <= 16) {
+    uint8_t raw[16]{};
+    g_socket_control_message_serialize(tos_msg, raw);
+    tos_byte = raw[0];
+  }
+  g_object_unref(tos_msg);
+  return DecodeIpEcnBits(tos_byte);
+}
+
 void IceAgent::OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
                                 guint component_id, guint size, gchar* buffer,
-                                gpointer data) {
+                                NiceMessageExtraData* exdata, gpointer data) {
   IceAgent* self = reinterpret_cast<IceAgent*>(data);
   if (!self) return;
-  self->OnNiceRecv(agent, stream_id, component_id, size, buffer);
+  const webrtc::EcnMarking ecn = ExtractEcnFromExtraData(exdata);
+  self->OnNiceRecv(agent, stream_id, component_id, size, buffer, ecn);
 }
 
 void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
-                          guint size, gchar* buffer) {
+                          guint size, gchar* buffer, webrtc::EcnMarking ecn) {
 #ifdef SAVE_IO_STREAM
   if (file_in_) fwrite(buffer, 1, size, file_in_);
 #endif
 
   if (dtls_failed_ || send_disabled_ || destroyed_) return;
+  if (ecn == webrtc::EcnMarking::kEct1) {
+    ecn_ect1_rx_.fetch_add(1, std::memory_order_relaxed);
+  } else if (ecn == webrtc::EcnMarking::kEct0) {
+    ecn_ect0_rx_.fetch_add(1, std::memory_order_relaxed);
+  } else if (ecn == webrtc::EcnMarking::kCe) {
+    ecn_ce_rx_.fetch_add(1, std::memory_order_relaxed);
+  }
   const int64_t recv_now_ms = g_get_monotonic_time() / 1000;
   last_app_rx_ms_.store(recv_now_ms, std::memory_order_relaxed);
   app_rx_count_.fetch_add(1, std::memory_order_relaxed);
@@ -2696,7 +2774,9 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
     return;
   }
 
-  if (on_recv_) {
+  if (on_recv_ex_) {
+    on_recv_ex_(agent, stream_id, component_id, size, buffer, ecn, user_ptr_);
+  } else if (on_recv_) {
     on_recv_(agent, stream_id, component_id, size, buffer, user_ptr_);
   }
 }

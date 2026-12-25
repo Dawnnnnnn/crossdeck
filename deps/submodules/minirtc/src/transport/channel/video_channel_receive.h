@@ -44,6 +44,8 @@ class VideoChannelReceive : public MediaChannel {
       std::optional<uint8_t> extension_id) override;
 
   int OnReceiveRtpPacket(const char *data, size_t size) override;
+  int OnReceiveRtpPacket(const char *data, size_t size,
+                         webrtc::EcnMarking ecn) override;
 
   bool RequestRefreshFrame() {
     return rtp_video_receiver_ && rtp_video_receiver_->RequestRefreshFrame();

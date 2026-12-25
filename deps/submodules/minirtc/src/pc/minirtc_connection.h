@@ -33,6 +33,9 @@ class MiniRtcConnection : public ConnectionInterface {
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                      const char* stream_id) override;
+  int SetNextVideoDirtyRects(const char* stream_id,
+                             const MiniRtcDirtyRect* rects,
+                             size_t rect_count) override;
   int RequestRemoteVideoKeyFrame(const char* stream_id) override;
   int RequestVideoKeyFrame(const char* stream_id) override;
   int RequestAllVideoKeyFrames() override;

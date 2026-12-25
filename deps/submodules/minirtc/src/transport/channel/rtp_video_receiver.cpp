@@ -434,7 +434,8 @@ void RtpVideoReceiver::SetFecEnabled(bool enabled) {
         remote_ssrc_.load(), rtx_ssrc_.load(), uint8_t(media_payload_type_));
 }
 
-void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
+void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet,
+                                       webrtc::EcnMarking ecn) {
   // Count each received RTP packet before RTX restoration or FEC reconstruction.
   if (io_statistics_) {
     io_statistics_->UpdateVideoInboundBytes(static_cast<uint32_t>(packet.Size()));
@@ -476,6 +477,7 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
     webrtc::RtpPacketReceived received;
     if (received.Build(packet.Buffer().data(), packet.Size())) {
       received.set_arrival_time(clock_->CurrentTime());
+      received.set_ecn(ecn);
       received.set_payload_type_frequency(kVideoPayloadTypeFrequency);
       received.SetAbsoluteSendTimeExtensionId(abs_send_time_ext_id_);
       feedback_->Report(received);
@@ -484,14 +486,16 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
   for (const auto& bytes : recovered) {
     RtpPacket restored;
     if (restored.Build(bytes.data(), static_cast<uint32_t>(bytes.size())))
-      InsertMediaPacket(restored, Source::kFec);
+      InsertMediaPacket(restored, Source::kFec, webrtc::EcnMarking::kNotEct);
   }
   if (!repair && valid_media)
-    InsertMediaPacket(media, rtx ? Source::kRtx : Source::kOriginal);
+    InsertMediaPacket(media, rtx ? Source::kRtx : Source::kOriginal,
+                      rtx ? webrtc::EcnMarking::kNotEct : ecn);
 }
 
 void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
-                                         NackRequester::PacketSource source) {
+                                         NackRequester::PacketSource source,
+                                         webrtc::EcnMarking ecn) {
   const bool is_rtx = source == NackRequester::PacketSource::kRtx;
   const bool is_recovered = source != NackRequester::PacketSource::kOriginal;
   const rtp::PAYLOAD_TYPE payload_type = media_packet.PayloadType();
@@ -507,7 +511,7 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
     return;
   }
   rtp_packet_received.set_arrival_time(clock_->CurrentTime());
-  // ICE does not expose IP ECN marks. Keep the same Not-ECT default as RTX/FEC.
+  rtp_packet_received.set_ecn(is_recovered ? webrtc::EcnMarking::kNotEct : ecn);
   rtp_packet_received.set_recovered(is_recovered);
   rtp_packet_received.set_payload_type_frequency(kVideoPayloadTypeFrequency);
   rtp_packet_received.SetAbsoluteSendTimeExtensionId(

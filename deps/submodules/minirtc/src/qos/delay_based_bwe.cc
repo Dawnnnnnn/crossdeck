@@ -165,6 +165,13 @@ DataRate DelayBasedBwe::TriggerOveruse(Timestamp at_time,
   return rate_control_.Update(input, at_time);
 }
 
+DataRate DelayBasedBwe::OnEcnCongestion(Timestamp at_time,
+                                        DataRate target_bitrate) {
+  rate_control_.SetEstimate(target_bitrate, at_time);
+  prev_bitrate_ = rate_control_.LatestEstimate();
+  return prev_bitrate_;
+}
+
 DelayBasedBwe::Result DelayBasedBwe::MaybeUpdateEstimate(
     std::optional<DataRate> acked_bitrate,
     std::optional<DataRate> probe_bitrate, bool recovered_from_overuse,

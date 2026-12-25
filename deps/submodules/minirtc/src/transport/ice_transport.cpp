@@ -478,6 +478,12 @@ int IceTransport::InitIceTransmission(
     if (is_closed_) return;
     SendLocalCandidateLocked(wire);
   });
+  ice_agent_->SetRecvWithEcnCallback(
+      [](NiceAgent* agent, guint stream_id, guint component_id, guint size,
+         gchar* buffer, webrtc::EcnMarking ecn, gpointer user_ptr) {
+        static_cast<IceTransport*>(user_ptr)->OnReceiveBuffer(
+            agent, stream_id, component_id, size, buffer, user_ptr, ecn);
+      });
   const int init_result = ice_agent_->CreateIceAgent(
       [](NiceAgent* agent, guint stream_id, guint component_id,
          NiceComponentState state, gpointer user_ptr) {
@@ -931,7 +937,8 @@ uint32_t GetRtpSsrc(const char* buffer, size_t size) {
 
 void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
                                    guint component_id, guint size,
-                                   gchar* buffer, gpointer user_ptr) {
+                                   gchar* buffer, gpointer user_ptr,
+                                   webrtc::EcnMarking ecn) {
   if (is_closed_ || !buffer || !ice_transport_controller_) {
     return;
   }
@@ -997,7 +1004,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
   }
 
   if (CheckIsVideoPacket(buffer, size)) {
-    ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc);
+    ice_transport_controller_->OnReceiveVideoRtpPacket(buffer, size, ssrc, ecn);
   } else if (CheckIsAudioPacket(buffer, size)) {
     ice_transport_controller_->OnReceiveAudioRtpPacket(buffer, size, ssrc);
   } else if (CheckIsDataPacket(buffer, size)) {
@@ -1061,6 +1068,8 @@ bool IceTransport::ParseRtcpPacket(const uint8_t* buffer, size_t size,
         if (rtcp_block.fmt() ==
             webrtc::rtcp::Fir::kFeedbackMessageType) {
           block_valid = HandleFir(rtcp_block, rtcp_packet_info);
+        } else if (rtcp_block.fmt() == 1) {  // RFC 4585 PLI
+          block_valid = HandlePli(rtcp_block);
         }
         break;
       default:
@@ -1173,11 +1182,30 @@ bool IceTransport::HandleFir(const RtcpCommonHeader& rtcp_block,
 
   if (ice_transport_controller_) {
     for (const auto& request : fir.requests()) {
-      ice_transport_controller_->FullIntraRequest(request.ssrc);
+      ice_transport_controller_->OnPictureLossIndication(request.ssrc,
+                                                         /*prefer_ltr=*/true);
     }
     return true;
   }
 
+  return false;
+}
+
+bool IceTransport::HandlePli(const RtcpCommonHeader& rtcp_block) {
+  if (rtcp_block.payload_size_bytes() < 8) {
+    return false;
+  }
+  const uint8_t* payload = rtcp_block.payload();
+  const uint32_t media_ssrc =
+      (static_cast<uint32_t>(payload[4]) << 24) |
+      (static_cast<uint32_t>(payload[5]) << 16) |
+      (static_cast<uint32_t>(payload[6]) << 8) |
+      static_cast<uint32_t>(payload[7]);
+  if (ice_transport_controller_) {
+    ice_transport_controller_->OnPictureLossIndication(media_ssrc,
+                                                       /*prefer_ltr=*/true);
+    return true;
+  }
   return false;
 }
 
@@ -2190,6 +2218,16 @@ int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     return ice_transport_controller_->SendVideo(video_frame, stream_name);
   }
 
+  return -1;
+}
+
+int IceTransport::SetNextVideoDirtyRects(const std::string& stream_name,
+                                         const MiniRtcDirtyRect* rects,
+                                         size_t rect_count) {
+  if (ice_transport_controller_) {
+    return ice_transport_controller_->SetNextVideoDirtyRects(stream_name, rects,
+                                                             rect_count);
+  }
   return -1;
 }
 

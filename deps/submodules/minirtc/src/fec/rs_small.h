@@ -10,11 +10,10 @@
 #include "fec_encoder.h"
 
 namespace minirtc {
-// Bounded fast path for the live RTP configuration. Larger offline blocks keep
-// using OpenFEC. The repair coefficients are obtained through its public API,
-// so rs-v1 retains the exact same systematic code and symbol IDs.
-constexpr size_t kRsSmallMaxSources = 16;
-constexpr size_t kRsSmallMaxRepairs = 4;
+// Bounded fast path alias backed by the lock-free SIMD GF(2^8) Cauchy RS
+// engine. Supports up to k <= 128, r <= 64 with zero global locking.
+constexpr size_t kRsSmallMaxSources = 128;
+constexpr size_t kRsSmallMaxRepairs = 64;
 bool SupportsSmallRs(size_t k, size_t r);
 // Internal entry points: sizes/IDs/ownership have been validated by the owning
 // FecEncoder/FecDecoder wrapper. No caller memory is retained in the cache.

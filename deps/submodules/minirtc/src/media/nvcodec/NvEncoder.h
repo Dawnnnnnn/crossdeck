@@ -127,6 +127,8 @@ class NvEncoder {
    *  data, which has been copied to an input buffer obtained from the
    *  GetNextInputFrame() function.
    */
+  bool InvalidateRefFrames(uint64_t invalidRefFrameTimeStamp);
+
   virtual void EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
                            NV_ENC_PIC_PARAMS* pPicParams = nullptr,
                            std::vector<uint32_t>* vPacketQp = nullptr);

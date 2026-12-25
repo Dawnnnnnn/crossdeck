@@ -20,6 +20,7 @@
 #include "opus_red.h"
 #include "pacing_policy.h"
 #include "resolution_adapter.h"
+#include "roi_qp_map.h"
 #include "video_adaptation_policy.h"
 #include "video_recovery_timing.h"
 #include "video_resolution_limit.h"
@@ -1464,6 +1465,28 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         std::unique_lock lock(self->stream_senders_mutex_);
         context->applied_input_frame_rate = *input_frame_rate;
       }
+      {
+        std::vector<MiniRtcDirtyRect> dirty_rects;
+        {
+          std::lock_guard<std::mutex> dirty_lock(context->dirty_rects_mutex);
+          dirty_rects.swap(context->pending_dirty_rects);
+        }
+        if (!dirty_rects.empty()) {
+          const uint32_t src_w = source_width > 0
+                                     ? static_cast<uint32_t>(source_width)
+                                     : frame.Width();
+          const uint32_t src_h = source_height > 0
+                                     ? static_cast<uint32_t>(source_height)
+                                     : frame.Height();
+          const auto scaled_rects = ScaleDirtyRects(
+              dirty_rects, src_w, src_h, frame.Width(), frame.Height());
+          context->codec->SetNextDirtyRects(
+              scaled_rects.empty() ? nullptr : scaled_rects.data(),
+              scaled_rects.size());
+        } else {
+          context->codec->SetNextDirtyRects(nullptr, 0);
+        }
+      }
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
       const auto encode_start = sample_timings ? StageClock::now() : StageClock::time_point{};
 #endif
@@ -2672,6 +2695,67 @@ void IceTransportController::FullIntraRequestAllVideoStreams() {
   }
 }
 
+void IceTransportController::OnPictureLossIndication(
+    uint32_t media_ssrc, bool prefer_ltr, uint64_t damaged_frame_id) {
+  if (!media_ssrc) {
+    FullIntraRequestAllVideoStreams();
+    return;
+  }
+
+  std::shared_ptr<MediaCodec> codec;
+  std::string matched_name;
+  {
+    std::shared_lock lock(stream_senders_mutex_);
+    for (const auto& [name, context] : stream_senders_) {
+      if (!context || context->type != StreamType::kVideo ||
+          context->ssrc.value_or(0) != media_ssrc || name.empty()) {
+        continue;
+      }
+      const int64_t now_ms = clock_->CurrentTimeMs();
+      if (now_ms < context->startup.guard_until_ms) return;
+      matched_name = name;
+      codec = context->codec;
+      break;
+    }
+  }
+
+  if (matched_name.empty()) {
+    LOG_WARN("Ignoring PLI/FIR for unknown media SSRC {}", media_ssrc);
+    return;
+  }
+
+  if (prefer_ltr && codec && codec->SupportsLtrRpi() &&
+      codec->RequestLtrRecovery(damaged_frame_id) == 0) {
+    LOG_DEBUG("LTR/RPI recovery scheduled for stream [{}] ssrc={} damaged={}",
+              matched_name, media_ssrc, damaged_frame_id);
+    return;
+  }
+
+  FullIntraRequest(media_ssrc);
+}
+
+int IceTransportController::SetNextVideoDirtyRects(
+    const std::string& channel_name, const MiniRtcDirtyRect* rects,
+    size_t rect_count) {
+  if (channel_name.empty() || (rect_count > 0 && !rects)) {
+    return -1;
+  }
+  std::shared_lock lock(stream_senders_mutex_);
+  auto it = stream_senders_.find(channel_name);
+  if (it == stream_senders_.end() || !it->second ||
+      it->second->type != StreamType::kVideo) {
+    return 0;
+  }
+  auto& context = it->second;
+  std::lock_guard<std::mutex> dirty_lock(context->dirty_rects_mutex);
+  context->pending_dirty_rects.clear();
+  if (rect_count > 0) {
+    const size_t clamped = std::min(rect_count, kMaxDirtyRectsPerFrame);
+    context->pending_dirty_rects.assign(rects, rects + clamped);
+  }
+  return 0;
+}
+
 void IceTransportController::FullIntraRequest(uint32_t media_ssrc) {
   if (!media_ssrc) {
     FullIntraRequestAllVideoStreams();
@@ -2733,6 +2817,15 @@ int IceTransportController::OnVideoEncoded(
                channel_name, context->ssrc.value_or(0), encoded_frame.CapturedTimestamp(),
                encoded_frame.Size());
       FullIntraRequest(channel_name);
+    } else if (encoded_frame.EncoderFrameId() > 0 && rtp_timestamp) {
+      std::lock_guard<std::mutex> ltr_lock(context->ltr_track_mutex);
+      StreamContext::SentFrameLtrRecord rec;
+      rec.encoder_frame_id = encoded_frame.EncoderFrameId();
+      rec.rtp_timestamp = *rtp_timestamp;
+      context->sent_frames_ltr.push_back(rec);
+      while (context->sent_frames_ltr.size() > 64) {
+        context->sent_frames_ltr.pop_front();
+      }
     }
     return result;
   };
@@ -3547,8 +3640,8 @@ int IceTransportController::DecryptIncomingPacket(uint8_t* buffer, int* size,
 }
 
 int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
-                                                    size_t size,
-                                                    uint32_t ssrc) {
+                                                    size_t size, uint32_t ssrc,
+                                                    webrtc::EcnMarking ecn) {
   std::shared_ptr<MediaChannel> transceiver;
   {
     std::shared_lock lock(stream_receivers_mutex_);
@@ -3562,7 +3655,7 @@ int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
     }
     transceiver = it->second->transceiver;
   }
-  return transceiver ? transceiver->OnReceiveRtpPacket(data, size) : -1;
+  return transceiver ? transceiver->OnReceiveRtpPacket(data, size, ecn) : -1;
 }
 
 int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
@@ -5191,20 +5284,122 @@ void IceTransportController::OnCongestionControlFeedback(
         }
       });
     }
+    // Notify LTR-capable hardware video encoders whenever all RTP packets of a
+    // tracked frame are confirmed received in RFC 8888 CCFB.
+    std::unordered_map<uint32_t, std::vector<uint16_t>> acked_by_ssrc;
+    std::unordered_map<uint32_t, std::unordered_set<uint16_t>> lost_by_ssrc;
+    for (const auto& info : feedback.packets()) {
+      if (info.received) {
+        acked_by_ssrc[info.ssrc].push_back(info.sequence_number);
+      } else {
+        lost_by_ssrc[info.ssrc].insert(info.sequence_number);
+      }
+    }
+    if (!acked_by_ssrc.empty()) {
+      std::vector<std::pair<std::shared_ptr<MediaCodec>, uint64_t>> acks_to_send;
+      {
+        std::shared_lock lock(stream_senders_mutex_);
+        for (const auto& [_, context] : stream_senders_) {
+          if (!context || context->type != StreamType::kVideo ||
+              !context->codec || !context->ssrc) {
+            continue;
+          }
+          auto ack_it = acked_by_ssrc.find(*context->ssrc);
+          if (ack_it == acked_by_ssrc.end() || ack_it->second.empty()) {
+            continue;
+          }
+          const auto& acked_seqs = ack_it->second;
+          const auto lost_it = lost_by_ssrc.find(*context->ssrc);
+          std::lock_guard<std::mutex> ltr_lock(context->ltr_track_mutex);
+          for (auto& rec : context->sent_frames_ltr) {
+            if (rec.acked || !rec.marker_seen || !rec.first_seq ||
+                !rec.last_seq) {
+              continue;
+            }
+            const uint16_t first = *rec.first_seq;
+            const uint16_t last = *rec.last_seq;
+            const uint16_t span = static_cast<uint16_t>(last - first);
+            if (span > 1024) continue;
+            bool any_lost = false;
+            if (lost_it != lost_by_ssrc.end()) {
+              for (uint16_t seq : lost_it->second) {
+                if (static_cast<uint16_t>(seq - first) <= span) {
+                  any_lost = true;
+                  rec.nacked = true;
+                  break;
+                }
+              }
+            }
+            if (any_lost || rec.nacked) continue;
+            // Confirm that the frame's marker packet (or a later packet
+            // without any reported loss in [first, last]) was acknowledged.
+            bool tail_acked = false;
+            for (uint16_t seq : acked_seqs) {
+              if (seq == last ||
+                  (static_cast<uint16_t>(seq - last) < 0x8000u &&
+                   static_cast<uint16_t>(seq - last) < 512u)) {
+                tail_acked = true;
+                break;
+              }
+            }
+            if (tail_acked) {
+              rec.acked = true;
+              acks_to_send.emplace_back(context->codec, rec.encoder_frame_id);
+            }
+          }
+        }
+      }
+      for (const auto& [codec, frame_id] : acks_to_send) {
+        codec->NotifyFrameAcknowledged(frame_id);
+      }
+    }
   });
 }
 
 void IceTransportController::OnReceiveNack(
     uint32_t media_ssrc,
     const std::vector<uint16_t>& nack_sequence_numbers) {
-  std::shared_lock lock(stream_senders_mutex_);
-  if (video_send_paused_) return;
-  for (auto& [channel_name, context] : stream_senders_) {
-    if (context && context->type == StreamType::kVideo &&
-        context->transceiver && context->ssrc.value_or(0) == media_ssrc) {
-      context->transceiver->OnReceiveNack(nack_sequence_numbers);
-      return;
+  std::optional<uint64_t> unrecoverable_frame_id;
+  {
+    std::shared_lock lock(stream_senders_mutex_);
+    if (video_send_paused_) return;
+    for (auto& [channel_name, context] : stream_senders_) {
+      if (context && context->type == StreamType::kVideo &&
+          context->transceiver && context->ssrc.value_or(0) == media_ssrc) {
+        context->transceiver->OnReceiveNack(nack_sequence_numbers);
+        if (context->codec && context->codec->SupportsLtrRpi() &&
+            !nack_sequence_numbers.empty()) {
+          std::lock_guard<std::mutex> ltr_lock(context->ltr_track_mutex);
+          for (auto& rec : context->sent_frames_ltr) {
+            if (!rec.first_seq || !rec.last_seq) continue;
+            const uint16_t first = *rec.first_seq;
+            const uint16_t span = static_cast<uint16_t>(*rec.last_seq - first);
+            if (span > 1024) continue;
+            for (uint16_t seq : nack_sequence_numbers) {
+              if (static_cast<uint16_t>(seq - first) <= span) {
+                rec.nacked = true;
+                ++rec.nack_hits;
+                // Persistent repeated NACKs (>= 4 rounds) signal unrecoverable
+                // reference loss—trigger LTR+RPI early before hard timeout.
+                if (rec.nack_hits >= 4 && !unrecoverable_frame_id) {
+                  unrecoverable_frame_id = rec.encoder_frame_id;
+                }
+                break;
+              }
+            }
+          }
+        }
+        if (unrecoverable_frame_id) {
+          break;
+        }
+        return;
+      }
     }
+  }
+  if (unrecoverable_frame_id) {
+    OnPictureLossIndication(media_ssrc, /*prefer_ltr=*/true,
+                            *unrecoverable_frame_id);
+    return;
   }
   LOG_WARN("Ignoring NACK for unknown media SSRC {}", media_ssrc);
 }
@@ -5275,6 +5470,29 @@ void IceTransportController::OnSentPacket(
     std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
     transport_feedback_adapter_.ProcessSentPacket(sent_packet,
                                                    registration.send_time);
+  }
+
+  if (packet.packet_type() == webrtc::RtpPacketMediaType::kVideo &&
+      !packet.retransmitted_sequence_number().has_value()) {
+    std::shared_lock lock(stream_senders_mutex_);
+    for (const auto& [_, context] : stream_senders_) {
+      if (!context || context->type != StreamType::kVideo ||
+          context->ssrc.value_or(0) != packet.Ssrc()) {
+        continue;
+      }
+      std::lock_guard<std::mutex> ltr_lock(context->ltr_track_mutex);
+      for (auto it = context->sent_frames_ltr.rbegin();
+           it != context->sent_frames_ltr.rend(); ++it) {
+        if (it->rtp_timestamp == packet.Timestamp()) {
+          const uint16_t seq = packet.SequenceNumber();
+          if (!it->first_seq) it->first_seq = seq;
+          it->last_seq = seq;
+          if (packet.Marker()) it->marker_seen = true;
+          break;
+        }
+      }
+      break;
+    }
   }
 
   if (task_queue_cc_) {

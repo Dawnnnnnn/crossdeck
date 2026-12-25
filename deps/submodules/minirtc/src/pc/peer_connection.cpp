@@ -710,6 +710,19 @@ int PeerConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   return 0;
 }
 
+int PeerConnection::SetNextVideoDirtyRects(const char* stream_id,
+                                           const MiniRtcDirtyRect* rects,
+                                           size_t rect_count) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  for (auto& peer_connection : peer_connection_map_) {
+    if (peer_connection.second) {
+      peer_connection.second->SetNextVideoDirtyRects(stream_id, rects,
+                                                     rect_count);
+    }
+  }
+  return 0;
+}
+
 int PeerConnection::RequestRemoteVideoKeyFrame(const std::string& remote_id,
                                               const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);

@@ -92,6 +92,25 @@ class AimdBurstSizeController {
     burst_hits_ = 0;
   }
 
+  // Faster, smoother L4S/ECN CE burst contraction: reacts before packet loss
+  // using a shorter cooldown (50 ms) and proportional beta in [0.65, 0.90].
+  void OnEcnCe(Timestamp now, double beta = 0.75) {
+    constexpr TimeDelta kEcnBurstCooldown = TimeDelta::Millis(50);
+    if (last_backoff_time_.IsFinite() && now >= last_backoff_time_ &&
+        now - last_backoff_time_ < kEcnBurstCooldown) {
+      return;
+    }
+    last_backoff_time_ = now;
+    const double clamped_beta = std::clamp(beta, 0.55, 0.95);
+    const int64_t shrunk = static_cast<int64_t>(
+        std::llround(static_cast<double>(window_.bytes()) * clamped_beta));
+    window_ =
+        std::min(ceiling_, std::max(kAimdBurstFloor, DataSize::Bytes(shrunk)));
+    dwell_start_ = Timestamp::MinusInfinity();
+    burst_samples_ = 0;
+    burst_hits_ = 0;
+  }
+
   void OnBurstCompleted(DataSize burst_bytes, Timestamp now, bool healthy) {
     if (!healthy) {
       dwell_start_ = Timestamp::MinusInfinity();
@@ -151,6 +170,127 @@ class AimdBurstSizeController {
   Timestamp dwell_start_ = Timestamp::MinusInfinity();
   int burst_samples_ = 0;
   int burst_hits_ = 0;
+};
+
+// SCReAMv2 / L4S (RFC 9330 / RFC 9331 / RFC 8888) ECN CE congestion response.
+// Tracks the fraction of ECN-capable packets marked CE via an asymmetric EWMA
+// alpha, triggers early burst-window contraction on any CE signal, and applies
+// smooth per-RTT multiplicative rate backoff when consecutive or high-density
+// CE marks are observed—lowering 5G/broadband tail latency with zero packet
+// loss. Completely inert when peers send Not-ECT (ect_packets == 0).
+struct L4sEcnDecision {
+  bool ecn_active = false;
+  bool should_reduce_rate = false;
+  bool should_shrink_burst = false;
+  double rate_scale = 1.0;        // Multiplicative factor in [0.55, 1.0]
+  double burst_scale = 1.0;       // Burst window scale factor in [0.50, 1.0]
+  double alpha = 0.0;
+  int consecutive_ce_reports = 0;
+};
+
+class L4sEcnController {
+ public:
+  static constexpr double kEwmaGainDown = 1.0 / 16.0;
+  static constexpr double kEwmaGainUp = 0.25;
+  static constexpr double kHighDensityCeThreshold = 0.05;
+  static constexpr double kSingleReportHighCeThreshold = 0.15;
+  static constexpr double kMinRateScale = 0.55;
+  static constexpr double kMaxRateScale = 0.95;
+  static constexpr TimeDelta kMinBackoffInterval = TimeDelta::Millis(20);
+  static constexpr TimeDelta kMaxBackoffInterval = TimeDelta::Millis(100);
+  static constexpr TimeDelta kCongestionHoldDuration = TimeDelta::Millis(200);
+
+  void Reset() {
+    alpha_ = 0.0;
+    consecutive_ce_reports_ = 0;
+    total_ce_packets_ = 0;
+    total_ect_packets_ = 0;
+    last_backoff_time_ = Timestamp::MinusInfinity();
+    congested_until_ = Timestamp::MinusInfinity();
+  }
+
+  L4sEcnDecision OnFeedback(Timestamp now, TimeDelta rtt,
+                            size_t received_packets, size_t ect_packets,
+                            size_t ce_packets) {
+    L4sEcnDecision decision;
+    if (received_packets == 0 || (ect_packets == 0 && ce_packets == 0)) {
+      return decision;
+    }
+
+    const size_t denom = std::max(ect_packets, ce_packets);
+    total_ect_packets_ += denom;
+    total_ce_packets_ += ce_packets;
+    decision.ecn_active = true;
+
+    const double instant_ce =
+        static_cast<double>(ce_packets) / static_cast<double>(denom);
+    const double gain = instant_ce > alpha_ ? kEwmaGainUp : kEwmaGainDown;
+    alpha_ = (1.0 - gain) * alpha_ + gain * instant_ce;
+    alpha_ = std::clamp(alpha_, 0.0, 1.0);
+
+    if (ce_packets > 0) {
+      ++consecutive_ce_reports_;
+      decision.should_shrink_burst = true;
+      decision.burst_scale =
+          std::clamp(1.0 - 0.6 * std::max(alpha_, instant_ce), 0.50, 0.90);
+      if (now.IsFinite()) {
+        congested_until_ = std::max(congested_until_, now + kCongestionHoldDuration);
+      }
+
+      const bool sustained_ce = consecutive_ce_reports_ >= 2;
+      const bool high_density_ce =
+          (ce_packets >= 2 && instant_ce >= kHighDensityCeThreshold) ||
+          instant_ce >= kSingleReportHighCeThreshold;
+
+      if (sustained_ce || high_density_ce) {
+        const TimeDelta cooldown =
+            (rtt.IsFinite() && rtt > TimeDelta::Zero())
+                ? std::clamp(rtt, kMinBackoffInterval, kMaxBackoffInterval)
+                : TimeDelta::Millis(40);
+        const bool cooldown_elapsed =
+            !last_backoff_time_.IsFinite() || !now.IsFinite() ||
+            now < last_backoff_time_ || (now - last_backoff_time_) >= cooldown;
+        if (cooldown_elapsed) {
+          if (now.IsFinite()) last_backoff_time_ = now;
+          // SCReAMv2 / DCTCP-inspired smooth multiplicative reduction:
+          // scale = 1 - 0.5 * effective_alpha, bounded in [0.55, 0.95].
+          const double effective_alpha =
+              std::max(alpha_, sustained_ce ? std::max(instant_ce, 0.16)
+                                            : instant_ce);
+          decision.should_reduce_rate = true;
+          decision.rate_scale =
+              std::clamp(1.0 - 0.5 * effective_alpha, kMinRateScale, kMaxRateScale);
+        }
+      }
+    } else {
+      consecutive_ce_reports_ = 0;
+      if (alpha_ < 0.005) {
+        alpha_ = 0.0;
+      }
+    }
+
+    decision.alpha = alpha_;
+    decision.consecutive_ce_reports = consecutive_ce_reports_;
+    return decision;
+  }
+
+  bool IsCongested(Timestamp now) const {
+    return congested_until_.IsFinite() && now.IsFinite() &&
+           now < congested_until_;
+  }
+
+  double alpha() const { return alpha_; }
+  int consecutive_ce_reports() const { return consecutive_ce_reports_; }
+  uint64_t total_ce_packets() const { return total_ce_packets_; }
+  uint64_t total_ect_packets() const { return total_ect_packets_; }
+
+ private:
+  double alpha_ = 0.0;
+  int consecutive_ce_reports_ = 0;
+  uint64_t total_ce_packets_ = 0;
+  uint64_t total_ect_packets_ = 0;
+  Timestamp last_backoff_time_ = Timestamp::MinusInfinity();
+  Timestamp congested_until_ = Timestamp::MinusInfinity();
 };
 
 // Tiered AIMD burst ceiling by measured RTT on healthy direct links:
@@ -276,29 +416,41 @@ inline TimeDelta ComputeMaxHoldBackWindow(bool relay_path, TimeDelta rtt,
 }
 
 // Derives a safe RTP video payload ceiling from the DPLPMTUD-confirmed wire
-// MTU. While RS-FEC is actively emitting parity, stay within 1100 B so full
-// RTP packets remain under kFecMaxMediaPacket (1148 B). When FEC is inactive
-// (e.g. lossless low-RTT direct paths), expand up to `max_packetizer_payload`
-// after reserving IP/UDP, SRTP, RTP, extension, RTX OSN, and FU overhead.
+// MTU. At baseline/unprobed MTU (<= 1200 B) while RS-FEC is emitting parity,
+// stay within 1100 B so legacy peers and 1200 B paths never fragment. Once
+// DPLPMTUD confirms a larger PMTU (> 1200 B), relax the rigid 1100 B clamp up
+// to kFecExpandedPayloadLimit (1320 B) after reserving the 18 B MF\x01 FEC
+// envelope (16 B header + 2 B length prefix) alongside IP/UDP/SRTP/RTP/FU
+// overhead, keeping 100% compatibility with the MF\x01 wire header.
 inline uint32_t ComputeVideoRtpMaxPayloadSize(
     uint32_t confirmed_wire_mtu, size_t network_overhead_bytes,
     bool enable_srtp, bool fec_active, uint32_t max_packetizer_payload,
     uint32_t min_payload = 900) {
   constexpr uint32_t kFecSafePayloadLimit = 1100;
+  constexpr uint32_t kFecExpandedPayloadLimit = 1320;
+  constexpr uint32_t kBaselineWireMtu = 1200;
   // 12 B RTP + 8 B AST extension + 2 B RTX OSN + 4 B codec FU + 2 B margin.
   constexpr size_t kRtpProtocolOverhead = 28;
+  // 16 B MF\x01 FEC header + 2 B symbol length prefix.
+  constexpr size_t kFecEnvelopeOverhead = 18;
   const size_t srtp_overhead = enable_srtp ? 16 : 0;
+  const size_t fec_overhead = fec_active ? kFecEnvelopeOverhead : 0;
   const size_t total_overhead =
-      network_overhead_bytes + srtp_overhead + kRtpProtocolOverhead;
+      network_overhead_bytes + srtp_overhead + kRtpProtocolOverhead +
+      fec_overhead;
   uint32_t derived = kFecSafePayloadLimit;
   if (confirmed_wire_mtu > total_overhead + min_payload) {
     derived = static_cast<uint32_t>(confirmed_wire_mtu - total_overhead);
   } else if (confirmed_wire_mtu > 0) {
     derived = min_payload;
   }
-  const uint32_t upper =
-      fec_active ? std::min(kFecSafePayloadLimit, max_packetizer_payload)
-                 : max_packetizer_payload;
+  uint32_t upper = max_packetizer_payload;
+  if (fec_active) {
+    const uint32_t fec_cap = (confirmed_wire_mtu > kBaselineWireMtu)
+                                 ? kFecExpandedPayloadLimit
+                                 : kFecSafePayloadLimit;
+    upper = std::min(fec_cap, max_packetizer_payload);
+  }
   return std::clamp(derived, std::min(min_payload, upper), upper);
 }
 

@@ -396,6 +396,8 @@ void CongestionControl::ResetDirectFeedback() {
   burst_hold_until_ = Timestamp::MinusInfinity();
   alr_queue_until_ = Timestamp::MinusInfinity();
   delivery_limiter_ = {};
+  l4s_ecn_controller_.Reset();
+  last_l4s_ecn_decision_ = {};
   alr_pacing_limit_ = DataRate::PlusInfinity();
   burst_hold_active_ = false;
   last_feedback_time_ = Timestamp::MinusInfinity();
@@ -458,8 +460,18 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   Timestamp max_recv_time = Timestamp::MinusInfinity();
 
   std::vector<PacketResult> feedbacks = report.ReceivedWithSendInfo();
-  for (const auto& feedback : feedbacks)
+  size_t ecn_ect_packets = 0;
+  size_t ecn_ce_packets = 0;
+  for (const auto& feedback : feedbacks) {
     max_recv_time = std::max(max_recv_time, feedback.receive_time);
+    if (feedback.ecn == EcnMarking::kCe) {
+      ++ecn_ce_packets;
+      ++ecn_ect_packets;
+    } else if (feedback.ecn == EcnMarking::kEct1 ||
+               feedback.ecn == EcnMarking::kEct0) {
+      ++ecn_ect_packets;
+    }
+  }
 
   for (const auto& feedback : feedbacks) {
     if (!feedback.receive_time.IsFinite()) continue;
@@ -774,7 +786,44 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
     LOG_DEBUG("Media delivery backoff: capacity_bps={} target_bps={}",
               delivery_capacity->bps(), result.target_bitrate.bps());
   }
-  if (!clean_feedback ||
+
+  // SCReAMv2 / L4S RFC 8888 ECN CE early congestion control: smoothly trim
+  // bitrate and contract burst window before queue overflow causes packet loss.
+  const TimeDelta ecn_rtt =
+      min_wire_rtt.IsFinite() ? min_wire_rtt
+                              : bandwidth_estimation_->round_trip_time();
+  last_l4s_ecn_decision_ = l4s_ecn_controller_.OnFeedback(
+      report.feedback_time, ecn_rtt, feedbacks.size(), ecn_ect_packets,
+      ecn_ce_packets);
+  if (last_l4s_ecn_decision_.should_shrink_burst) {
+    burst_hold_until_ = std::max(
+        burst_hold_until_, report.feedback_time + TimeDelta::Millis(150));
+  }
+  if (last_l4s_ecn_decision_.should_reduce_rate) {
+    const DataRate base_rate =
+        (result.updated && result.target_bitrate > DataRate::Zero())
+            ? std::min(result.target_bitrate, target)
+            : target;
+    const DataRate ecn_target = std::max(
+        min_data_rate_,
+        DataRate::BitsPerSec(static_cast<int64_t>(
+            static_cast<double>(base_rate.bps()) *
+            last_l4s_ecn_decision_.rate_scale)));
+    if (ecn_target < base_rate) {
+      result.target_bitrate =
+          delay_based_bwe_->OnEcnCongestion(report.feedback_time, ecn_target);
+      result.updated = true;
+      result.probe = false;
+      bandwidth_estimation_->SetSendBitrate(result.target_bitrate,
+                                            report.feedback_time);
+      LOG_DEBUG("L4S/ECN CE backoff: ce={}/{} alpha={:.3f} scale={:.2f} "
+                "target_bps={}",
+                ecn_ce_packets, ecn_ect_packets, last_l4s_ecn_decision_.alpha,
+                last_l4s_ecn_decision_.rate_scale,
+                result.target_bitrate.bps());
+    }
+  }
+  if (!clean_feedback || last_l4s_ecn_decision_.should_shrink_burst ||
       result.delay_detector_state != BandwidthUsage::kBwNormal) {
     clean_direct_since_ = Timestamp::MinusInfinity();
   } else if (!clean_direct_since_.IsFinite()) {
@@ -1092,8 +1141,9 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
                  : PacingController::kMaxBurstSize);
   const bool max_burst_size_changed = max_burst_size != last_max_burst_size_;
   last_max_burst_size_ = max_burst_size;
+  const bool ecn_congested = l4s_ecn_controller_.IsCongested(at_time);
   const bool burst_backoff =
-      pacer_impaired ||
+      pacer_impaired || ecn_congested ||
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
   const bool adaptive_burst_changed =
       adaptive_burst_enabled != last_adaptive_burst_enabled_ ||
@@ -1250,13 +1300,22 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
       effective_rtt <= kLowRttDirectMaxRtt;
   const bool adaptive_burst_enabled =
       low_rtt_direct && !recovering && !alr_throttled;
+  const bool ecn_congested = l4s_ecn_controller_.IsCongested(at_time);
   msg.adaptive_burst_enabled = adaptive_burst_enabled;
   msg.congestion_backoff =
-      impaired ||
+      impaired || ecn_congested ||
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
   if (adaptive_burst_enabled) {
-    msg.max_burst_size = ComputeAimdBurstCeiling(
+    DataSize ceiling = ComputeAimdBurstCeiling(
         relay_path_, effective_rtt, effective_pacer_loss);
+    if (ecn_congested) {
+      const double scale = std::clamp(last_l4s_ecn_decision_.burst_scale, 0.50, 0.90);
+      ceiling = std::max(
+          kAimdBurstFloor,
+          DataSize::Bytes(static_cast<int64_t>(
+              std::llround(static_cast<double>(ceiling.bytes()) * scale))));
+    }
+    msg.max_burst_size = ceiling;
   } else {
     msg.max_burst_size = PacingController::kMaxBurstSize;
     if (recovering || alr_throttled)

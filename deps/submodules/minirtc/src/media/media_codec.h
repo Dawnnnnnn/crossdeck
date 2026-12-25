@@ -171,6 +171,27 @@ class MediaCodec {
 
   virtual int ForceIdr() { return 0; }
 
+  // Hardware LTR (Long-Term Reference) + RPI (Reference Picture Invalidation)
+  // controls. Encoders that do not support LTR/RPI keep the defaults so
+  // callers fall back seamlessly to ForceIdr().
+  virtual bool SupportsLtrRpi() const { return false; }
+  virtual int NotifyFrameAcknowledged(uint64_t frame_id) {
+    (void)frame_id;
+    return -1;
+  }
+  virtual int RequestLtrRecovery(uint64_t damaged_frame_id = 0) {
+    (void)damaged_frame_id;
+    return -1;
+  }
+
+  // Optional per-frame dirty rectangle hint (in encoder-input pixel space) for
+  // ROI QP-delta guided encoding. Consumed on the next Encode() call.
+  virtual void SetNextDirtyRects(const MiniRtcDirtyRect* rects,
+                                 size_t rect_count) {
+    (void)rects;
+    (void)rect_count;
+  }
+
   virtual int SetTargetBitrate(int bitrate) { return 0; }
 
   // Keep encoder rate control aligned with admission when a transport adapts

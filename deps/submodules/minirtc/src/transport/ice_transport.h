@@ -107,6 +107,9 @@ class IceTransport {
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                      const std::string& stream_name);
+  int SetNextVideoDirtyRects(const std::string& stream_name,
+                             const MiniRtcDirtyRect* rects,
+                             size_t rect_count);
 
   int RequestRemoteVideoKeyFrame(const std::string& stream_name);
   int RequestVideoKeyFrame(const std::string& stream_name);
@@ -204,7 +207,8 @@ class IceTransport {
   void ApplyRouteAction(const RouteAction& action);
 
   void OnReceiveBuffer(NiceAgent* agent, guint stream_id, guint component_id,
-                       guint size, gchar* buffer, gpointer user_ptr);
+                       guint size, gchar* buffer, gpointer user_ptr,
+                       webrtc::EcnMarking ecn = webrtc::EcnMarking::kNotEct);
 
   int OnDtlsHandshakeDone(gpointer user_ptr);
   void MaybeReportSecureReady();
@@ -234,6 +238,7 @@ class IceTransport {
 
   bool HandleFir(const RtcpCommonHeader& rtcp_block,
                  RtcpPacketInfo* rtcp_packet_info);
+  bool HandlePli(const RtcpCommonHeader& rtcp_block);
 
  private:
   bool hardware_acceleration_ = false;

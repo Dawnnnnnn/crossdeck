@@ -139,6 +139,17 @@ int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   return 0;
 }
 
+int MiniRtcConnection::SetNextVideoDirtyRects(const char* stream_id,
+                                              const MiniRtcDirtyRect* rects,
+                                              size_t rect_count) {
+  auto transport = GetIceTransport();
+  if (!transport) {
+    return -1;
+  }
+  return transport->SetNextVideoDirtyRects(stream_id ? stream_id : "", rects,
+                                           rect_count);
+}
+
 int MiniRtcConnection::RequestRemoteVideoKeyFrame(const char* stream_id) {
   auto transport = GetIceTransport();
   return transport ? transport->RequestRemoteVideoKeyFrame(stream_id) : -1;

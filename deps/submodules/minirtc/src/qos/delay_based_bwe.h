@@ -72,6 +72,7 @@ class DelayBasedBwe {
   TimeDelta GetExpectedBwePeriod() const;
   DataRate TriggerOveruse(Timestamp at_time,
                           std::optional<DataRate> link_capacity);
+  DataRate OnEcnCongestion(Timestamp at_time, DataRate target_bitrate);
   DataRate last_estimate() const { return prev_bitrate_; }
   BandwidthUsage last_state() const { return prev_state_; }
 

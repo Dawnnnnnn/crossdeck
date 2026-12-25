@@ -32,6 +32,13 @@
 #define MINIRTC_HAS_CUDA_DECODER 0
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+#define MINIRTC_HAS_VAAPI_DECODER 1
+#include "vaapi/vaapi_video_decoder.h"
+#else
+#define MINIRTC_HAS_VAAPI_DECODER 0
+#endif
+
 #if defined(__ANDROID__)
 #include "android_codec_support.h"
 #include "mediacodec/android_video_decoder.h"
@@ -88,6 +95,11 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
       return std::make_unique<NvidiaVideoDecoder>(clock, native_video_output,
                                                   codec_type);
 #endif
+#if MINIRTC_HAS_VAAPI_DECODER
+    if (VaapiVideoDecoder::IsSupported(codec_type))
+      return std::make_unique<VaapiVideoDecoder>(clock, native_video_output,
+                                                 codec_type);
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     if (D3D11VideoDecoder::IsSupported(codec_type))
       return std::make_unique<D3D11VideoDecoder>(clock, native_video_output,
@@ -136,6 +148,18 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
     return std::make_unique<D3D11VideoDecoder>(clock, native_video_output,
                                                codec_type);
   }
+#elif MINIRTC_HAS_VAAPI_DECODER
+  if (hardware_acceleration) {
+#if MINIRTC_HAS_CUDA_DECODER
+    if (CheckIsCudaDecodeSupported()) {
+      return std::make_unique<NvidiaVideoDecoder>(clock, native_video_output);
+    }
+#endif
+    if (VaapiVideoDecoder::IsSupported(VideoCodecType::H264)) {
+      return std::make_unique<VaapiVideoDecoder>(clock, native_video_output,
+                                                 VideoCodecType::H264);
+    }
+  }
 #elif MINIRTC_HAS_CUDA_DECODER
   if (hardware_acceleration &&
       CheckIsHardwareAccelerationSupported(VideoCodecType::H264)) {
@@ -168,6 +192,29 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
     }
     if (codec_type == VideoCodecType::H265) return nullptr;
     return TryInitDecoder(CreateVideoDecoder(clock, false, codec_type, native_video_output));
+  }
+#elif MINIRTC_HAS_VAAPI_DECODER
+  if (codec_type == VideoCodecType::H264 ||
+      codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
+    if (hardware_acceleration) {
+#if MINIRTC_HAS_CUDA_DECODER
+      if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) {
+        if (auto decoder = TryInitDecoder(std::make_unique<NvidiaVideoDecoder>(
+                clock, native_video_output, codec_type))) {
+          return decoder;
+        }
+      }
+#endif
+      if (VaapiVideoDecoder::IsSupported(codec_type)) {
+        if (auto decoder = TryInitDecoder(std::make_unique<VaapiVideoDecoder>(
+                clock, native_video_output, codec_type))) {
+          return decoder;
+        }
+      }
+    }
+    if (codec_type == VideoCodecType::H265) return nullptr;
+    return TryInitDecoder(
+        CreateVideoDecoder(clock, false, codec_type, native_video_output));
   }
 #endif
   auto decoder = TryInitDecoder(CreateVideoDecoder(
@@ -221,6 +268,9 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
 #if MINIRTC_HAS_CUDA_DECODER
     if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) return true;
 #endif
+#if MINIRTC_HAS_VAAPI_DECODER
+    if (VaapiVideoDecoder::IsSupported(codec_type)) return true;
+#endif
 #if defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
     if (codec_type == VideoCodecType::AV1) {
 #if TARGET_OS_SIMULATOR
@@ -251,6 +301,11 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
   }
 #if defined(__APPLE__)
   return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
+#elif MINIRTC_HAS_VAAPI_DECODER
+#if MINIRTC_HAS_CUDA_DECODER
+  if (CheckIsCudaDecodeSupported()) return true;
+#endif
+  return VaapiVideoDecoder::IsSupported(VideoCodecType::H264);
 #elif MINIRTC_HAS_CUDA_DECODER
   return CheckIsCudaDecodeSupported();
 #else
@@ -293,6 +348,13 @@ static bool Probe10BitHardwareDecode(VideoCodecType codec_type) {
   return codec_type == VideoCodecType::H265
              ? VideoToolboxDecoder::IsHardwareHevc10BitDecodeSupported()
              : VideoToolboxDecoder::IsHardwareAv1_10BitDecodeSupported();
+#elif MINIRTC_HAS_VAAPI_DECODER
+#if MINIRTC_HAS_CUDA_DECODER
+  if (CheckIsCuda10BitDecodeSupported(CudaDecoderCodec(codec_type))) {
+    return true;
+  }
+#endif
+  return VaapiVideoDecoder::IsSupported(codec_type, true);
 #elif MINIRTC_HAS_CUDA_DECODER
   return CheckIsCuda10BitDecodeSupported(CudaDecoderCodec(codec_type));
 #elif defined(__ANDROID__)

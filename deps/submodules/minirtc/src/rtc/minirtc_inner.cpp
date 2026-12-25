@@ -417,6 +417,20 @@ int MiniRtcSendVideoFrame(MiniRtcPeerPtr* peer_ptr,
   return peer_ptr->peer_connection->SendVideoFrame(video_frame, stream_id);
 }
 
+int MiniRtcSetNextVideoDirtyRects(MiniRtcPeerPtr* peer_ptr,
+                                  const char* stream_id,
+                                  const MiniRtcDirtyRect* rects,
+                                  size_t rect_count) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) {
+    return -1;
+  }
+  if (rect_count > 0 && !rects) {
+    return -1;
+  }
+  return peer_ptr->peer_connection->SetNextVideoDirtyRects(stream_id, rects,
+                                                           rect_count);
+}
+
 int MiniRtcRequestVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
                                 const char* stream_id) {
   if (!peer_ptr || !peer_ptr->peer_connection) return -1;

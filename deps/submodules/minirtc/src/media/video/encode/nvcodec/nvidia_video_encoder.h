@@ -5,14 +5,18 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <vector>
 
 #include "NvEncoderCuda.h"
 #include "av1_temporal_unit.h"
 #include "log.h"
+#include "ltr_rpi_controller.h"
 #include "media_codec.h"
 #include "nvidia_desktop_rate_policy.h"
 #include "nvcodec_common.h"
+#include "roi_qp_map.h"
 #include "../../../../shared/sdr_color.h"
 
 namespace minirtc {
@@ -34,6 +38,11 @@ class NvidiaVideoEncoder : public MediaCodec {
                  on_encoded_image) override;
 
   int ForceIdr() override;
+  bool SupportsLtrRpi() const override;
+  int NotifyFrameAcknowledged(uint64_t frame_id) override;
+  int RequestLtrRecovery(uint64_t damaged_frame_id = 0) override;
+  void SetNextDirtyRects(const MiniRtcDirtyRect* rects,
+                         size_t rect_count) override;
 #ifdef _WIN32
   bool HasPersistentHevcTimeout() const override {
     auto fallback = std::atomic_load(&fallback_);
@@ -132,7 +141,8 @@ class NvidiaVideoEncoder : public MediaCodec {
                      const std::function<int(const EncodedFrame&)>& callback);
   int InitBackend(const MediaCodecConfig& config, bool use_directx,
                   bool allow_444 = true, bool allow_10bit = true,
-                  bool allow_aq = true);
+                  bool allow_aq = true, bool allow_ltr = true,
+                  bool allow_qp_map = true);
   int UpdateColorimetry(const VideoColorInfo& color);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
   bool UsesDesktopFrameBudget() const;
@@ -203,6 +213,12 @@ class NvidiaVideoEncoder : public MediaCodec {
   unsigned char* nv12_data_ = nullptr;
   unsigned int seq_ = 0;
   bool next_frame_is_key_ = false;
+  mutable std::mutex ltr_mutex_;
+  LtrRpiController ltr_controller_;
+  std::atomic<bool> ltr_enabled_{false};
+  bool qp_delta_map_enabled_ = false;
+  std::vector<MiniRtcDirtyRect> pending_dirty_rects_;
+  std::vector<int8_t> qp_delta_map_buffer_;
 };
 }  // namespace minirtc
 

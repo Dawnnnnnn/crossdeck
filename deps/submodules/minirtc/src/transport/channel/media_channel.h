@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "api/transport/ecn_marking.h"
 #include "encoded_frame.h"
 #include "log.h"
 #include "paced_sender.h"
@@ -97,6 +98,12 @@ class MediaChannel {
   virtual int OnReceiveRtpPacket(const char* data, size_t size) {
     LOG_INFO("OnReceiveRtpPacket() default implementation");
     return 0;
+  }
+
+  virtual int OnReceiveRtpPacket(const char* data, size_t size,
+                                 webrtc::EcnMarking ecn) {
+    (void)ecn;
+    return OnReceiveRtpPacket(data, size);
   }
 
   virtual void OnSenderReport(const SenderReport& sender_report) {

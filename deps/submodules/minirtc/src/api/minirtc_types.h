@@ -346,6 +346,12 @@ typedef struct MiniRtcVideoCapabilities {
   bool av1_10bit_hw_decode;
 } MiniRtcVideoCapabilities;
 
+/// Pixel-space dirty rectangle hint for ROI / QP-delta guided video encoding.
+/// Coordinates use half-open [left, right) x [top, bottom) in source frame pixels.
+typedef struct MiniRtcDirtyRect {
+  int32_t left, top, right, bottom;
+} MiniRtcDirtyRect;
+
 typedef struct MiniRtcNativeVideoFrame MiniRtcNativeVideoFrame;
 
 /// Tag selecting exactly one MiniRtcNativeVideoFramePayload member.

@@ -3,14 +3,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
 
-#include "openfec_session.h"
-#include "rs_small.h"
-
-extern "C" {
-#include "lib_common/of_openfec_api.h"
-}
+#include "rs_simd_lockfree.h"
 
 namespace minirtc {
 namespace {
@@ -41,41 +35,8 @@ bool FecEncoder::EncodeSymbols(const FecSymbols& sources, size_t repair_count,
     repairs->clear();
     return true;
   }
-  if (SupportsSmallRs(k, repair_count)) {
-    if (!EncodeSmallRs(sources, repair_count, repairs)) return invalid();
-    return true;
-  }
-  repairs->clear();
-
-  std::lock_guard<std::mutex> lock(OpenFecMutex());
-  of_session_t* raw = nullptr;
-  if (of_create_codec_instance(&raw, OF_CODEC_REED_SOLOMON_GF_2_M_STABLE,
-                               OF_ENCODER, 0) != OF_STATUS_OK) {
-    if (raw) of_release_codec_instance(raw);
-    return false;
-  }
-  std::unique_ptr<of_session_t, decltype(&of_release_codec_instance)> session(
-      raw, of_release_codec_instance);
-  of_rs_2_m_parameters_t params{};
-  params.m = 8;
-  params.nb_source_symbols = static_cast<uint32_t>(k);
-  params.nb_repair_symbols = static_cast<uint32_t>(repair_count);
-  params.encoding_symbol_length = static_cast<uint32_t>(size);
-  if (of_set_fec_parameters(raw, reinterpret_cast<of_parameters_t*>(&params)) !=
-      OF_STATUS_OK)
-    return false;
-
-  FecSymbols result(repair_count, std::vector<uint8_t>(size));
-  std::vector<void*> pointers(k + repair_count);
-  for (size_t i = 0; i < k; ++i)
-    pointers[i] = const_cast<uint8_t*>(sources[i].data());
-  for (size_t i = 0; i < repair_count; ++i) {
-    pointers[k + i] = result[i].data();
-    if (of_build_repair_symbol(raw, pointers.data(),
-                               static_cast<uint32_t>(k + i)) != OF_STATUS_OK)
-      return false;
-  }
-  *repairs = std::move(result);
+  // Lock-free SIMD GF(2^8) Cauchy RS encoder (AVX2/SSSE3/NEON/Scalar).
+  if (!rs_simd::Encode(sources, repair_count, repairs)) return invalid();
   return true;
 }
 

@@ -381,6 +381,14 @@ void NvEncoder::MapResources(uint32_t bfrIdx) {
   }
 }
 
+bool NvEncoder::InvalidateRefFrames(uint64_t invalidRefFrameTimeStamp) {
+  if (!IsHWEncoderInitialized() || !m_nvenc.nvEncInvalidateRefFrames) {
+    return false;
+  }
+  return m_nvenc.nvEncInvalidateRefFrames(
+             m_hEncoder, invalidRefFrameTimeStamp) == NV_ENC_SUCCESS;
+}
+
 void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket,
                             NV_ENC_PIC_PARAMS *pPicParams,
                             std::vector<uint32_t> *vPacketQp) {
