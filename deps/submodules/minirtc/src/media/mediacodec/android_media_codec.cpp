@@ -101,6 +101,30 @@ SetAsyncNotifyCallbackFn ResolveSetAsyncNotifyCallback() {
 void ApplyOutputFormatFromMediaFormat(AndroidCodecState& s, AMediaFormat* f);
 }  // namespace
 
+struct AndroidOutputWindowSlot {
+  mutable std::mutex mutex;
+  ANativeWindow* window = nullptr;
+  ~AndroidOutputWindowSlot() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (window) {
+      ANativeWindow_release(window);
+      window = nullptr;
+    }
+  }
+  void Set(ANativeWindow* next) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (window == next) return;
+    if (next) ANativeWindow_acquire(next);
+    if (window) ANativeWindow_release(window);
+    window = next;
+  }
+  ANativeWindow* Acquire() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (window) ANativeWindow_acquire(window);
+    return window;
+  }
+};
+
 struct AndroidCodecState {
   std::mutex mutex;
   std::condition_variable input_cv;
@@ -527,10 +551,10 @@ AndroidMediaCodec::AndroidMediaCodec(std::shared_ptr<SystemClock> clock,
     : clock_(std::move(clock)),
       type_(type),
       encoder_(mode == Mode::Encoder),
-      native_output_(native_output) {
+      native_output_(native_output),
+      output_window_slot_(std::make_shared<AndroidOutputWindowSlot>()) {
   if (output_window) {
-    ANativeWindow_acquire(output_window);
-    preferred_output_window_ = output_window;
+    output_window_slot_->Set(output_window);
   }
 }
 AndroidMediaCodec::~AndroidMediaCodec() {
@@ -541,28 +565,23 @@ AndroidMediaCodec::~AndroidMediaCodec() {
   wake_.notify_all();
   if (drain_thread_.joinable()) drain_thread_.join();
   StopCodec();
-  std::lock_guard<std::mutex> win_lock(output_window_mutex_);
-  if (preferred_output_window_) {
-    ANativeWindow_release(preferred_output_window_);
-    preferred_output_window_ = nullptr;
+  if (output_window_slot_) {
+    output_window_slot_->Set(nullptr);
+    output_window_slot_.reset();
   }
 }
 void AndroidMediaCodec::SetOutputWindow(ANativeWindow* output_window) {
   RememberOutputWindow(output_window);
 }
 void AndroidMediaCodec::RememberOutputWindow(ANativeWindow* window) {
-  std::lock_guard<std::mutex> lock(output_window_mutex_);
-  if (preferred_output_window_ == window) return;
-  if (window) ANativeWindow_acquire(window);
-  if (preferred_output_window_) ANativeWindow_release(preferred_output_window_);
-  preferred_output_window_ = window;
+  if (output_window_slot_) {
+    output_window_slot_->Set(window);
+  }
 }
 ANativeWindow* AndroidMediaCodec::AcquireBoundOutputWindowLocked() const {
-  {
-    std::lock_guard<std::mutex> lock(output_window_mutex_);
-    if (preferred_output_window_) {
-      ANativeWindow_acquire(preferred_output_window_);
-      return preferred_output_window_;
+  if (output_window_slot_) {
+    if (ANativeWindow* bound = output_window_slot_->Acquire()) {
+      return bound;
     }
   }
   return android::AcquirePreferredOutputWindow();
@@ -658,8 +677,13 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
     s->crop_right = w - 1;
     s->crop_bottom = h - 1;
     s->color = info.color;
-    s->on_window_bound = [this](ANativeWindow* bound) {
-      RememberOutputWindow(bound);
+    std::weak_ptr<AndroidOutputWindowSlot> weak_window_slot =
+        output_window_slot_;
+    s->on_window_bound = [weak_window_slot = std::move(weak_window_slot)](
+                             ANativeWindow* bound) {
+      if (auto slot = weak_window_slot.lock()) {
+        slot->Set(bound);
+      }
     };
     s->on_async_event = [this]() {
       {

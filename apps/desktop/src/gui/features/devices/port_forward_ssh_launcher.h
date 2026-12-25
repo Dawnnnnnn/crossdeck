@@ -9,6 +9,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -34,7 +35,6 @@
 #include <unistd.h>
 #elif defined(__linux__) && !defined(__OHOS__)
 #include <cerrno>
-#include <cstdlib>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -166,7 +166,6 @@ inline std::optional<std::vector<std::string>> BuildLinuxTerminalArgv(
 }
 
 #if defined(_WIN32)
-#include <cstdlib>
 namespace detail {
 
 inline std::wstring Utf8AsciiToWide(std::string_view text) {

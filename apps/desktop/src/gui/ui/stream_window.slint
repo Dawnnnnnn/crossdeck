@@ -3819,7 +3819,6 @@ export component StreamWindow inherits Window {
                 interval: 600ms;
                 running: root.ball-hidden-in-fullscreen && control-edge-wake.has-hover && !root.modal-visible;
                 triggered => {
-                    self.running = false;
                     root.fullscreen-ball-revealed = true;
                     root.control-expanded = true;
                 }

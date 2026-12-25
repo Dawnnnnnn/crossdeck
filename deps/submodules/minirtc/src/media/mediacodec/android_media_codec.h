@@ -10,6 +10,7 @@
 #include <android/native_window.h>
 
 #include <condition_variable>
+#include <memory>
 
 #include "h264_bitstream_parser.h"
 #include "h265_decoder_config.h"
@@ -18,6 +19,7 @@
 namespace minirtc {
 struct AndroidCodecState;
 struct AndroidCodecInfo;
+struct AndroidOutputWindowSlot;
 // Internal NDK backend shared by the video encoder and decoder adapters.
 // Input methods and bitrate changes are serialized; output is drained
 // independently of input. Software fallback belongs to the adapters.
@@ -69,8 +71,7 @@ class AndroidMediaCodec final {
   bool stopping_ = false;
   std::thread drain_thread_;
   std::shared_ptr<AndroidCodecState> state_;
-  mutable std::mutex output_window_mutex_;
-  ANativeWindow* preferred_output_window_ = nullptr;
+  std::shared_ptr<AndroidOutputWindowSlot> output_window_slot_;
   H264BitstreamParser parser_;
   H265DecoderConfig hevc_config_;
   int width_ = 0, height_ = 0;

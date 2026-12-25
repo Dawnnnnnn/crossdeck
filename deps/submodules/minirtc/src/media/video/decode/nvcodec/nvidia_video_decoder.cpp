@@ -59,7 +59,8 @@ using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID pSrcData, SIZE_T SrcDataSize,
 
 D3DCompileFn LoadD3DCompile() {
   static D3DCompileFn fn = []() -> D3DCompileFn {
-    HMODULE mod = LoadLibraryA("d3dcompiler_47.dll");
+    HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
+                                 LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mod) return nullptr;
     return reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile"));
   }();
@@ -86,7 +87,7 @@ float4 PS(VSOut i) : SV_Target {
 }
 )hlsl";
 
-class NvidiaDecodedAyuvSlot final {
+class NvidiaDecodedAyuvSlot {
  public:
   ULONG AddRef() { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
   ULONG Release() {
