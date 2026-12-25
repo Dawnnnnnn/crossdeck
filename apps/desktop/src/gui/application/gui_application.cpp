@@ -530,6 +530,26 @@ slint::SharedString UiText(std::string_view value) {
   return slint::SharedString(value);
 }
 
+void ApplyStreamExtraStrings(
+    const slint::ComponentHandle<ui::StreamWindow>& stream, int language) {
+  stream->set_text_mini_window(
+      UiText(localization::Literal("悬浮小窗模式", language)));
+  stream->set_text_exit_mini_window(
+      UiText(localization::Literal("还原主窗口", language)));
+  stream->set_text_mini_window_opacity(
+      UiText(localization::Literal("不透明度", language)));
+  stream->set_text_switch_session(
+      UiText(localization::Literal("切换会话", language)));
+  stream->set_text_conflict_title(
+      UiText(localization::Literal("目标位置已存在同名文件", language)));
+  stream->set_text_conflict_keep_both(
+      UiText(localization::Literal("保留两者", language)));
+  stream->set_text_conflict_overwrite(
+      UiText(localization::Literal("覆盖", language)));
+  stream->set_text_conflict_skip(
+      UiText(localization::Literal("跳过", language)));
+}
+
 slint::SharedString LocalDateTime(int64_t seconds) {
   const auto timestamp = static_cast<std::time_t>(seconds);
   std::tm local{};
@@ -21341,26 +21361,6 @@ bool GuiApplication::HandleFunctionShortcutAction(const std::string& action_id,
     return true;
   }
   return false;
-}
-
-void GuiApplication::ApplyStreamExtraStrings(
-    const slint::ComponentHandle<ui::StreamWindow>& stream, int language) {
-  stream->set_text_mini_window(
-      UiText(localization::Literal("悬浮小窗模式", language)));
-  stream->set_text_exit_mini_window(
-      UiText(localization::Literal("还原主窗口", language)));
-  stream->set_text_mini_window_opacity(
-      UiText(localization::Literal("不透明度", language)));
-  stream->set_text_switch_session(
-      UiText(localization::Literal("切换会话", language)));
-  stream->set_text_conflict_title(
-      UiText(localization::Literal("目标位置已存在同名文件", language)));
-  stream->set_text_conflict_keep_both(
-      UiText(localization::Literal("保留两者", language)));
-  stream->set_text_conflict_overwrite(
-      UiText(localization::Literal("覆盖", language)));
-  stream->set_text_conflict_skip(
-      UiText(localization::Literal("跳过", language)));
 }
 
 void GuiApplication::ApplyMiniWindowPlatformState(StreamView& view) {

@@ -319,8 +319,6 @@ private:
                                    bool show_toast = true);
   void RefreshStreamQualityPresetUi(StreamView& view);
   void ShowStreamActionToast(StreamView& view, const std::string& text);
-  void ApplyStreamExtraStrings(const slint::ComponentHandle<ui::StreamWindow>& stream,
-                               int language);
   void ToggleMiniWindow(StreamView& view);
   void SetMiniWindowOpacity(StreamView& view, int opacity_percent);
   void ApplyMiniWindowPlatformState(StreamView& view);

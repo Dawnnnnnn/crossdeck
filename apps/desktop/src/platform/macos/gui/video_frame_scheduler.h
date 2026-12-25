@@ -75,8 +75,11 @@ class MacMetalDisplayLinkScheduler {
   void Stop();
   bool IsActive() const;
 
- private:
+  // Opaque implementation state forward-declared publicly so ObjC delegate
+  // proxies and RunLoop callbacks in the .mm unit can hold weak_ptr<Impl>.
   struct Impl;
+
+ private:
   std::shared_ptr<Impl> SnapshotImpl() const;
   mutable std::mutex state_mutex_;
   std::shared_ptr<Impl> impl_;
