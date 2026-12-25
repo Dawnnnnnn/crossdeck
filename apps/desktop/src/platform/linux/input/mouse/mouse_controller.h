@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,8 @@ struct DBusMessageIter;
 struct _XDisplay;
 
 namespace crossdesk {
+
+class WaylandEiClient;
 
 class PlatformMouseController final : public MouseController {
  public:
@@ -94,6 +97,8 @@ class PlatformMouseController final : public MouseController {
   int wayland_portal_space_width_ = 0;
   int wayland_portal_space_height_ = 0;
   double wayland_absolute_scale_ = 1.0;
+  std::string wayland_mapping_id_;
+  std::shared_ptr<WaylandEiClient> wayland_ei_client_;
   bool require_shared_wayland_session_ = false;
   bool using_shared_wayland_session_ = false;
 };

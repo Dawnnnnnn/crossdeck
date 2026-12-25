@@ -9,9 +9,12 @@
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/keysym.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace crossdesk {
@@ -750,25 +754,1119 @@ class NativePrivacy {
   bool allow_local_unlock_ = true;
   Clock::time_point checked_{};
 };
-}  // namespace
 
-int RunLinuxPrivacyGuard() {
-  const int socket = kLinuxPrivacyGuardSocket;
-  int type = 0;
-  socklen_t length = sizeof(type);
-  if (getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &length) != 0 ||
-      type != SOCK_SEQPACKET)
-    return 1;
-  fcntl(socket, F_SETFD, FD_CLOEXEC);
-  fcntl(socket, F_SETFL, O_NONBLOCK);
-  struct sigaction action {};
-  action.sa_handler = StopGuard;
-  sigemptyset(&action.sa_mask);
-  sigaction(SIGTERM, &action, nullptr);
-  sigaction(SIGINT, &action, nullptr);
-  sigaction(SIGHUP, &action, nullptr);
-  XSetErrorHandler(OnXError);
-  NativePrivacy privacy;
+// Runtime-loaded Wayland client + DRM DPMS privacy engine for Wayland sessions.
+// Uses dlopen() so Minimal (HAS_WAYLAND=0, HAS_DRM=0) builds stay dependency-free
+// while Full Wayland sessions gain topmost fullscreen privacy covers + DPMS fallback.
+bool IsWaylandSessionEnv() {
+  const char* session = std::getenv("XDG_SESSION_TYPE");
+  const char* wayland = std::getenv("WAYLAND_DISPLAY");
+  return (session && std::strcmp(session, "wayland") == 0) ||
+         (wayland && *wayland);
+}
+
+int CreateAnonymousShmFile(size_t size) {
+  int fd = -1;
+#if defined(SYS_memfd_create)
+  constexpr unsigned int kMfdCloexec = 0x0001u;
+  fd = static_cast<int>(syscall(SYS_memfd_create, "crossdeck-privacy", kMfdCloexec));
+#endif
+  if (fd < 0) {
+    char tmpl[] = "/tmp/crossdeck-privacy-shm-XXXXXX";
+    fd = mkstemp(tmpl);
+    if (fd >= 0) {
+      unlink(tmpl);
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+  }
+  if (fd < 0) return -1;
+  if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+// Binary-compatible subset of libwayland-client's wire ABI.
+struct WlMessage {
+  const char* name;
+  const char* signature;
+  const struct WlInterface** types;
+};
+
+struct WlInterface {
+  const char* name;
+  int version;
+  int method_count;
+  const WlMessage* methods;
+  int event_count;
+  const WlMessage* events;
+};
+
+struct WlArray {
+  size_t size;
+  size_t alloc;
+  void* data;
+};
+
+struct WlDisplay;
+struct WlProxy;
+
+struct WlRegistryListener {
+  void (*global)(void* data, WlProxy* registry, uint32_t name,
+                 const char* interface, uint32_t version);
+  void (*global_remove)(void* data, WlProxy* registry, uint32_t name);
+};
+
+struct WlKeyboardListener {
+  void (*keymap)(void* data, WlProxy* keyboard, uint32_t format, int32_t fd,
+                 uint32_t size);
+  void (*enter)(void* data, WlProxy* keyboard, uint32_t serial,
+                WlProxy* surface, WlArray* keys);
+  void (*leave)(void* data, WlProxy* keyboard, uint32_t serial,
+                WlProxy* surface);
+  void (*key)(void* data, WlProxy* keyboard, uint32_t serial, uint32_t time,
+              uint32_t key, uint32_t state);
+  void (*modifiers)(void* data, WlProxy* keyboard, uint32_t serial,
+                    uint32_t mods_depressed, uint32_t mods_latched,
+                    uint32_t mods_locked, uint32_t group);
+  void (*repeat_info)(void* data, WlProxy* keyboard, int32_t rate,
+                      int32_t delay);
+};
+
+struct XdgWmBaseListener {
+  void (*ping)(void* data, WlProxy* wm_base, uint32_t serial);
+};
+
+struct XdgSurfaceListener {
+  void (*configure)(void* data, WlProxy* surface, uint32_t serial);
+};
+
+struct XdgToplevelListener {
+  void (*configure)(void* data, WlProxy* toplevel, int32_t width,
+                    int32_t height, WlArray* states);
+  void (*close)(void* data, WlProxy* toplevel);
+};
+
+struct WlrLayerSurfaceListener {
+  void (*configure)(void* data, WlProxy* layer_surface, uint32_t serial,
+                    uint32_t width, uint32_t height);
+  void (*closed)(void* data, WlProxy* layer_surface);
+};
+
+struct WaylandClientDynApi {
+  void* library = nullptr;
+  bool available = false;
+
+  WlDisplay* (*display_connect)(const char* name) = nullptr;
+  void (*display_disconnect)(WlDisplay* display) = nullptr;
+  int (*display_get_fd)(WlDisplay* display) = nullptr;
+  int (*display_flush)(WlDisplay* display) = nullptr;
+  int (*display_dispatch_pending)(WlDisplay* display) = nullptr;
+  int (*display_prepare_read)(WlDisplay* display) = nullptr;
+  int (*display_read_events)(WlDisplay* display) = nullptr;
+  void (*display_cancel_read)(WlDisplay* display) = nullptr;
+  int (*display_roundtrip)(WlDisplay* display) = nullptr;
+  int (*display_get_error)(WlDisplay* display) = nullptr;
+
+  void (*proxy_marshal)(WlProxy* proxy, uint32_t opcode, ...) = nullptr;
+  WlProxy* (*proxy_marshal_constructor)(WlProxy* proxy, uint32_t opcode,
+                                        const WlInterface* iface,
+                                        ...) = nullptr;
+  WlProxy* (*proxy_marshal_constructor_versioned)(WlProxy* proxy,
+                                                  uint32_t opcode,
+                                                  const WlInterface* iface,
+                                                  uint32_t version,
+                                                  ...) = nullptr;
+  int (*proxy_add_listener)(WlProxy* proxy, void (**impl)(void),
+                            void* data) = nullptr;
+  void (*proxy_destroy)(WlProxy* proxy) = nullptr;
+
+  const WlInterface* registry_iface = nullptr;
+  const WlInterface* compositor_iface = nullptr;
+  const WlInterface* shm_iface = nullptr;
+  const WlInterface* shm_pool_iface = nullptr;
+  const WlInterface* buffer_iface = nullptr;
+  const WlInterface* surface_iface = nullptr;
+  const WlInterface* output_iface = nullptr;
+  const WlInterface* seat_iface = nullptr;
+  const WlInterface* keyboard_iface = nullptr;
+
+  // Protocol descriptors populated once against loaded core interfaces.
+  WlInterface xdg_wm_base_iface{};
+  WlInterface xdg_surface_iface{};
+  WlInterface xdg_toplevel_iface{};
+  WlInterface wlr_layer_shell_iface{};
+  WlInterface wlr_layer_surface_iface{};
+
+  bool Load() {
+    if (available) return true;
+    library = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!library) {
+      library = dlopen("libwayland-client.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!library) return false;
+
+    auto sym = [this](auto& fn, const char* name) {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
+          dlsym(library, name));
+      return fn != nullptr;
+    };
+
+    const bool ok =
+        sym(display_connect, "wl_display_connect") &&
+        sym(display_disconnect, "wl_display_disconnect") &&
+        sym(display_get_fd, "wl_display_get_fd") &&
+        sym(display_flush, "wl_display_flush") &&
+        sym(display_dispatch_pending, "wl_display_dispatch_pending") &&
+        sym(display_prepare_read, "wl_display_prepare_read") &&
+        sym(display_read_events, "wl_display_read_events") &&
+        sym(display_cancel_read, "wl_display_cancel_read") &&
+        sym(display_roundtrip, "wl_display_roundtrip") &&
+        sym(display_get_error, "wl_display_get_error") &&
+        sym(proxy_marshal, "wl_proxy_marshal") &&
+        sym(proxy_marshal_constructor, "wl_proxy_marshal_constructor") &&
+        sym(proxy_marshal_constructor_versioned,
+            "wl_proxy_marshal_constructor_versioned") &&
+        sym(proxy_add_listener, "wl_proxy_add_listener") &&
+        sym(proxy_destroy, "wl_proxy_destroy") &&
+        sym(registry_iface, "wl_registry_interface") &&
+        sym(compositor_iface, "wl_compositor_interface") &&
+        sym(shm_iface, "wl_shm_interface") &&
+        sym(shm_pool_iface, "wl_shm_pool_interface") &&
+        sym(buffer_iface, "wl_buffer_interface") &&
+        sym(surface_iface, "wl_surface_interface") &&
+        sym(output_iface, "wl_output_interface") &&
+        sym(seat_iface, "wl_seat_interface") &&
+        sym(keyboard_iface, "wl_keyboard_interface");
+    if (!ok) {
+      dlclose(library);
+      library = nullptr;
+      return false;
+    }
+
+    InitProtocolInterfaces();
+    available = true;
+    return true;
+  }
+
+  ~WaylandClientDynApi() {
+    if (library) dlclose(library);
+  }
+
+ private:
+  void InitProtocolInterfaces() {
+    static const WlInterface* kNullTypes[4] = {nullptr, nullptr, nullptr,
+                                               nullptr};
+    static const WlInterface* xdg_get_surface_types[2];
+    xdg_get_surface_types[0] = &xdg_surface_iface;
+    xdg_get_surface_types[1] = surface_iface;
+
+    static const WlInterface* xdg_get_toplevel_types[1];
+    xdg_get_toplevel_types[0] = &xdg_toplevel_iface;
+
+    static const WlInterface* xdg_set_parent_types[1];
+    xdg_set_parent_types[0] = &xdg_toplevel_iface;
+
+    static const WlInterface* xdg_set_fullscreen_types[1];
+    xdg_set_fullscreen_types[0] = output_iface;
+
+    static const WlInterface* xdg_seat_types[4];
+    xdg_seat_types[0] = seat_iface;
+    xdg_seat_types[1] = nullptr;
+    xdg_seat_types[2] = nullptr;
+    xdg_seat_types[3] = nullptr;
+
+    static const WlMessage xdg_wm_base_methods[] = {
+        {"destroy", "", kNullTypes},
+        {"create_positioner", "n", kNullTypes},
+        {"get_xdg_surface", "no", xdg_get_surface_types},
+        {"pong", "u", kNullTypes},
+    };
+    static const WlMessage xdg_wm_base_events[] = {
+        {"ping", "u", kNullTypes},
+    };
+    xdg_wm_base_iface = {"xdg_wm_base", 1, 4, xdg_wm_base_methods, 1,
+                         xdg_wm_base_events};
+
+    static const WlMessage xdg_surface_methods[] = {
+        {"destroy", "", kNullTypes},
+        {"get_toplevel", "n", xdg_get_toplevel_types},
+        {"get_popup", "n?oo", kNullTypes},
+        {"set_window_geometry", "iiii", kNullTypes},
+        {"ack_configure", "u", kNullTypes},
+    };
+    static const WlMessage xdg_surface_events[] = {
+        {"configure", "u", kNullTypes},
+    };
+    xdg_surface_iface = {"xdg_surface", 1, 5, xdg_surface_methods, 1,
+                         xdg_surface_events};
+
+    static const WlMessage xdg_toplevel_methods[] = {
+        {"destroy", "", kNullTypes},
+        {"set_parent", "?o", xdg_set_parent_types},
+        {"set_title", "s", kNullTypes},
+        {"set_app_id", "s", kNullTypes},
+        {"show_window_menu", "ouii", xdg_seat_types},
+        {"move", "ou", xdg_seat_types},
+        {"resize", "ouu", xdg_seat_types},
+        {"set_max_size", "ii", kNullTypes},
+        {"set_min_size", "ii", kNullTypes},
+        {"set_maximized", "", kNullTypes},
+        {"unset_maximized", "", kNullTypes},
+        {"set_fullscreen", "?o", xdg_set_fullscreen_types},
+        {"unset_fullscreen", "", kNullTypes},
+        {"set_minimized", "", kNullTypes},
+    };
+    static const WlMessage xdg_toplevel_events[] = {
+        {"configure", "iia", kNullTypes},
+        {"close", "", kNullTypes},
+    };
+    xdg_toplevel_iface = {"xdg_toplevel", 1, 14, xdg_toplevel_methods, 2,
+                          xdg_toplevel_events};
+
+    static const WlInterface* wlr_get_layer_surface_types[5];
+    wlr_get_layer_surface_types[0] = &wlr_layer_surface_iface;
+    wlr_get_layer_surface_types[1] = surface_iface;
+    wlr_get_layer_surface_types[2] = output_iface;
+    wlr_get_layer_surface_types[3] = nullptr;
+    wlr_get_layer_surface_types[4] = nullptr;
+
+    static const WlMessage wlr_layer_shell_methods[] = {
+        {"get_layer_surface", "no?ous", wlr_get_layer_surface_types},
+    };
+    wlr_layer_shell_iface = {"zwlr_layer_shell_v1", 1, 1,
+                             wlr_layer_shell_methods, 0, nullptr};
+
+    static const WlMessage wlr_layer_surface_methods[] = {
+        {"set_size", "uu", kNullTypes},
+        {"set_anchor", "u", kNullTypes},
+        {"set_exclusive_zone", "i", kNullTypes},
+        {"set_margin", "iiii", kNullTypes},
+        {"set_keyboard_interactivity", "u", kNullTypes},
+        {"get_popup", "o", kNullTypes},
+        {"ack_configure", "u", kNullTypes},
+        {"destroy", "", kNullTypes},
+    };
+    static const WlMessage wlr_layer_surface_events[] = {
+        {"configure", "uuu", kNullTypes},
+        {"closed", "", kNullTypes},
+    };
+    wlr_layer_surface_iface = {"zwlr_layer_surface_v1", 1, 8,
+                               wlr_layer_surface_methods, 2,
+                               wlr_layer_surface_events};
+  }
+};
+
+// Runtime-loaded DRM DPMS controller for optional display-off privacy and
+// post-crash DPMS wake recovery.
+class DrmDpmsController {
+ public:
+  ~DrmDpmsController() {
+    RestoreAll();
+    if (library_) dlclose(library_);
+  }
+
+  bool CanControl() {
+    if (!Load()) return false;
+    return !ProbeConnectors().empty();
+  }
+
+  bool SetAllOff() {
+    if (!Load()) return false;
+    RestoreAll();
+    const auto targets = ProbeConnectors();
+    if (targets.empty()) return false;
+    bool any_off = false;
+    for (const auto& target : targets) {
+      const int fd = open(target.card_path.c_str(), O_RDWR | O_CLOEXEC);
+      if (fd < 0) continue;
+      if (set_prop_(fd, target.connector_id, target.dpms_prop_id,
+                    kDpmsOff) == 0) {
+        saved_.push_back(target);
+        any_off = true;
+      }
+      close(fd);
+    }
+    return any_off;
+  }
+
+  void RestoreAll() {
+    if (!available_) {
+      saved_.clear();
+      return;
+    }
+    for (const auto& target : saved_) {
+      const int fd = open(target.card_path.c_str(), O_RDWR | O_CLOEXEC);
+      if (fd < 0) continue;
+      set_prop_(fd, target.connector_id, target.dpms_prop_id,
+                target.saved_value);
+      close(fd);
+    }
+    saved_.clear();
+  }
+
+  void ResetAllOn() {
+    if (!Load()) return;
+    for (const auto& target : ProbeConnectors()) {
+      const int fd = open(target.card_path.c_str(), O_RDWR | O_CLOEXEC);
+      if (fd < 0) continue;
+      set_prop_(fd, target.connector_id, target.dpms_prop_id, kDpmsOn);
+      close(fd);
+    }
+    saved_.clear();
+  }
+
+  bool Active() const { return !saved_.empty(); }
+
+ private:
+  static constexpr uint64_t kDpmsOn = 0;
+  static constexpr uint64_t kDpmsOff = 3;
+  static constexpr uint32_t kDrmModeConnected = 1;
+
+  struct DrmModeResLite {
+    int count_fbs;
+    uint32_t* fbs;
+    int count_crtcs;
+    uint32_t* crtcs;
+    int count_connectors;
+    uint32_t* connectors;
+    int count_encoders;
+    uint32_t* encoders;
+    uint32_t min_width, max_width;
+    uint32_t min_height, max_height;
+  };
+
+  struct DrmModeConnectorLite {
+    uint32_t connector_id;
+    uint32_t encoder_id;
+    uint32_t connector_type;
+    uint32_t connector_type_id;
+    int connection;
+    uint32_t mmWidth, mmHeight;
+    int subpixel;
+    int count_modes;
+    void* modes;
+    int count_props;
+    uint32_t* props;
+    uint64_t* prop_values;
+    int count_encoders;
+    uint32_t* encoders;
+  };
+
+  struct DrmModePropertyLite {
+    uint32_t prop_id;
+    uint32_t flags;
+    char name[32];
+    int count_values;
+    uint64_t* values;
+    int count_enums;
+    void* enums;
+    int count_blobs;
+    uint32_t* blob_ids;
+  };
+
+  struct SavedConnector {
+    std::string card_path;
+    uint32_t connector_id = 0;
+    uint32_t dpms_prop_id = 0;
+    uint64_t saved_value = kDpmsOn;
+  };
+
+  bool Load() {
+    if (available_) return true;
+    library_ = dlopen("libdrm.so.2", RTLD_LAZY | RTLD_LOCAL);
+    if (!library_) library_ = dlopen("libdrm.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!library_) return false;
+    auto sym = [this](auto& fn, const char* name) {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
+          dlsym(library_, name));
+      return fn != nullptr;
+    };
+    const bool ok =
+        sym(get_resources_, "drmModeGetResources") &&
+        sym(free_resources_, "drmModeFreeResources") &&
+        sym(get_connector_, "drmModeGetConnector") &&
+        sym(free_connector_, "drmModeFreeConnector") &&
+        sym(get_property_, "drmModeGetProperty") &&
+        sym(free_property_, "drmModeFreeProperty") &&
+        sym(set_prop_, "drmModeConnectorSetProperty");
+    if (!ok) {
+      dlclose(library_);
+      library_ = nullptr;
+      return false;
+    }
+    available_ = true;
+    return true;
+  }
+
+  std::vector<SavedConnector> ProbeConnectors() {
+    std::vector<SavedConnector> result;
+    if (!available_) return result;
+    for (int i = 0; i < 16; ++i) {
+      const std::string card_path = "/dev/dri/card" + std::to_string(i);
+      const int fd = open(card_path.c_str(), O_RDWR | O_CLOEXEC);
+      if (fd < 0) continue;
+      DrmModeResLite* res = get_resources_(fd);
+      if (res) {
+        for (int c = 0; c < res->count_connectors; ++c) {
+          DrmModeConnectorLite* conn = get_connector_(fd, res->connectors[c]);
+          if (!conn) continue;
+          if (conn->connection == static_cast<int>(kDrmModeConnected)) {
+            for (int p = 0; p < conn->count_props; ++p) {
+              DrmModePropertyLite* prop = get_property_(fd, conn->props[p]);
+              if (!prop) continue;
+              if (std::strcmp(prop->name, "DPMS") == 0) {
+                result.push_back(
+                    {card_path, conn->connector_id, prop->prop_id,
+                     conn->prop_values[p]});
+                free_property_(prop);
+                break;
+              }
+              free_property_(prop);
+            }
+          }
+          free_connector_(conn);
+        }
+        free_resources_(res);
+      }
+      close(fd);
+    }
+    return result;
+  }
+
+  void* library_ = nullptr;
+  bool available_ = false;
+  DrmModeResLite* (*get_resources_)(int) = nullptr;
+  void (*free_resources_)(DrmModeResLite*) = nullptr;
+  DrmModeConnectorLite* (*get_connector_)(int, uint32_t) = nullptr;
+  void (*free_connector_)(DrmModeConnectorLite*) = nullptr;
+  DrmModePropertyLite* (*get_property_)(int, uint32_t) = nullptr;
+  void (*free_property_)(DrmModePropertyLite*) = nullptr;
+  int (*set_prop_)(int, uint32_t, uint32_t, uint64_t) = nullptr;
+  std::vector<SavedConnector> saved_;
+};
+
+class WaylandPrivacy {
+ public:
+  ~WaylandPrivacy() {
+    Recover();
+    DisconnectDisplay();
+  }
+
+  void SetLocalUnlockAllowed(bool allowed) { allow_local_unlock_ = allowed; }
+  void SetPreferDisplayOff(bool prefer) { prefer_display_off_ = prefer; }
+
+  void Query() {
+    reply_.supported = false;
+    reply_.input_supported = false;
+
+    const bool wayland_ready = EnsureConnected();
+    const bool has_layer_shell = wayland_ready && wlr_layer_shell_ != nullptr;
+    const bool has_xdg = wayland_ready && xdg_wm_base_ != nullptr;
+    const bool has_overlay =
+        wayland_ready && compositor_ != nullptr && shm_ != nullptr &&
+        (has_layer_shell || has_xdg);
+    const bool has_dpms = dpms_.CanControl();
+
+    if (has_overlay && has_layer_shell) {
+      reply_.supported = true;
+      reply_.input_supported = true;
+      SetText(reply_.capability_reason,
+              "Wayland privacy overlay available (layer-shell); local "
+              "recovery: Ctrl+Alt+Shift+F12");
+      return;
+    }
+    if (has_overlay && has_xdg) {
+      reply_.supported = true;
+      reply_.input_supported = false;
+      SetText(reply_.capability_reason,
+              "Wayland fullscreen privacy cover available (xdg-shell); local "
+              "recovery: Ctrl+Alt+Shift+F12");
+      return;
+    }
+    if (has_dpms) {
+      reply_.supported = true;
+      reply_.input_supported = false;
+      SetText(reply_.capability_reason,
+              "DRM DPMS display-off privacy available");
+      return;
+    }
+    SetText(reply_.capability_reason,
+            "Wayland privacy screen requires a Wayland compositor "
+            "(layer-shell or xdg-shell) or DRM DPMS access");
+  }
+
+  void Enable(bool block_input) {
+    ++reply_.generation;
+    reply_.failure[0] = '\0';
+    reply_.emergency = false;
+    if (!reply_.recovered) {
+      Fail("Linux privacy resources are still in use");
+      return;
+    }
+    Query();
+    if (!reply_.supported || (block_input && !reply_.input_supported)) {
+      Fail(reply_.capability_reason);
+      return;
+    }
+
+    bool engaged_any = false;
+    if (prefer_display_off_ && dpms_.SetAllOff()) {
+      engaged_any = true;
+    }
+
+    const bool can_overlay =
+        display_ && compositor_ && shm_ && (wlr_layer_shell_ || xdg_wm_base_);
+    if (can_overlay) {
+      if (!CreateCoverSurfaces(block_input)) {
+        if (!engaged_any) {
+          Fail("Cannot create Wayland fullscreen privacy cover");
+          return;
+        }
+      } else {
+        engaged_any = true;
+      }
+    }
+
+    if (!engaged_any) {
+      Fail("Cannot engage Wayland privacy screen or DRM DPMS");
+      return;
+    }
+
+    reply_.recovered = false;
+    reply_.active = true;
+  }
+
+  void Recover() {
+    reply_.active = false;
+    DestroyCoverSurfaces();
+    dpms_.RestoreAll();
+    pressed_ctrl_ = false;
+    pressed_alt_ = false;
+    pressed_shift_ = false;
+    emergency_requested_ = false;
+    cover_closed_unexpectedly_ = false;
+    if (display_ && wl_.available) {
+      wl_.display_flush(display_);
+      wl_.display_roundtrip(display_);
+    }
+    reply_.recovered = true;
+  }
+
+  void ResetLinearGamma() {
+    reply_.active = false;
+    reply_.emergency = false;
+    DestroyCoverSurfaces();
+    dpms_.ResetAllOn();
+    reply_.failure[0] = '\0';
+    reply_.recovered = true;
+  }
+
+  void Fail(const std::string& reason) {
+    SetText(reply_.failure, reason);
+    Recover();
+  }
+
+  void Poll() {
+    if (!display_ || !wl_.available) return;
+    if (wl_.display_dispatch_pending(display_) < 0) {
+      if (reply_.active) {
+        Fail("Wayland display disconnected during privacy protection");
+      } else {
+        DisconnectDisplay();
+      }
+      return;
+    }
+    const int fd = wl_.display_get_fd(display_);
+    if (fd >= 0 && wl_.display_prepare_read(display_) == 0) {
+      pollfd pfd{fd, POLLIN, 0};
+      if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        if (wl_.display_read_events(display_) < 0) {
+          if (reply_.active) {
+            Fail("Wayland display connection error during privacy protection");
+          } else {
+            DisconnectDisplay();
+          }
+          return;
+        }
+      } else {
+        wl_.display_cancel_read(display_);
+      }
+      wl_.display_dispatch_pending(display_);
+    }
+    if (wl_.display_get_error(display_) != 0) {
+      if (reply_.active) {
+        Fail("Wayland compositor protocol error; privacy screen turned off");
+      } else {
+        DisconnectDisplay();
+      }
+      return;
+    }
+    if (emergency_requested_) {
+      emergency_requested_ = false;
+      if (reply_.active && allow_local_unlock_) {
+        reply_.emergency = true;
+        Recover();
+        return;
+      }
+    }
+    if (cover_closed_unexpectedly_) {
+      cover_closed_unexpectedly_ = false;
+      if (reply_.active) {
+        Fail("Wayland privacy cover was closed");
+      }
+    }
+  }
+
+  const LinuxPrivacyReply& Reply() const { return reply_; }
+  int Connection() const {
+    return (display_ && wl_.available) ? wl_.display_get_fd(display_) : -1;
+  }
+  void AcknowledgeEmergency() { reply_.emergency = false; }
+
+ private:
+  struct CoverSurface {
+    WaylandPrivacy* owner = nullptr;
+    WlProxy* surface = nullptr;
+    WlProxy* layer_surface = nullptr;
+    WlProxy* xdg_surface = nullptr;
+    WlProxy* xdg_toplevel = nullptr;
+    WlProxy* buffer = nullptr;
+    int32_t width = 0;
+    int32_t height = 0;
+    bool configured = false;
+    bool closed = false;
+  };
+
+  struct OutputEntry {
+    uint32_t name = 0;
+    WlProxy* proxy = nullptr;
+  };
+
+  static constexpr uint32_t kWlShmFormatXrgb8888 = 1u;
+  static constexpr uint32_t kLayerOverlay = 3u;
+  static constexpr uint32_t kAnchorAll = 1u | 2u | 4u | 8u;
+  static constexpr uint32_t kKeyboardInteractivityNone = 0u;
+  static constexpr uint32_t kKeyboardInteractivityExclusive = 1u;
+
+  // Linux evdev keycodes (from <linux/input-event-codes.h>).
+  static constexpr uint32_t kEvdevLeftCtrl = 29u;
+  static constexpr uint32_t kEvdevRightCtrl = 97u;
+  static constexpr uint32_t kEvdevLeftShift = 42u;
+  static constexpr uint32_t kEvdevRightShift = 54u;
+  static constexpr uint32_t kEvdevLeftAlt = 56u;
+  static constexpr uint32_t kEvdevRightAlt = 100u;
+  static constexpr uint32_t kEvdevF12 = 88u;
+
+  bool EnsureConnected() {
+    if (display_) {
+      if (wl_.display_get_error(display_) == 0) {
+        return true;
+      }
+      DisconnectDisplay();
+    }
+    if (!wl_.Load()) return false;
+    display_ = wl_.display_connect(nullptr);
+    if (!display_) return false;
+
+    registry_ = wl_.proxy_marshal_constructor(
+        reinterpret_cast<WlProxy*>(display_), 1u /* get_registry */,
+        wl_.registry_iface, nullptr);
+    if (!registry_) {
+      DisconnectDisplay();
+      return false;
+    }
+
+    static const WlRegistryListener kRegistryListener = {
+        [](void* data, WlProxy* registry, uint32_t name, const char* iface,
+           uint32_t version) {
+          auto& self = *static_cast<WaylandPrivacy*>(data);
+          self.OnRegistryGlobal(registry, name, iface, version);
+        },
+        [](void* data, WlProxy*, uint32_t name) {
+          auto& self = *static_cast<WaylandPrivacy*>(data);
+          for (auto it = self.outputs_.begin(); it != self.outputs_.end();
+               ++it) {
+            if (it->name == name) {
+              if (it->proxy) self.wl_.proxy_destroy(it->proxy);
+              self.outputs_.erase(it);
+              break;
+            }
+          }
+        }};
+    wl_.proxy_add_listener(
+        registry_,
+        reinterpret_cast<void (**)(void)>(
+            const_cast<WlRegistryListener*>(&kRegistryListener)),
+        this);
+
+    if (wl_.display_roundtrip(display_) < 0) {
+      DisconnectDisplay();
+      return false;
+    }
+    if (seat_ && !keyboard_) {
+      BindKeyboard();
+      wl_.display_roundtrip(display_);
+    }
+    return true;
+  }
+
+  void OnRegistryGlobal(WlProxy* registry, uint32_t name, const char* iface,
+                        uint32_t version) {
+    if (!iface) return;
+    if (!compositor_ && std::strcmp(iface, "wl_compositor") == 0) {
+      const uint32_t v = std::min(version, 4u);
+      compositor_ = wl_.proxy_marshal_constructor_versioned(
+          registry, 0u /* bind */, wl_.compositor_iface, v, name,
+          wl_.compositor_iface->name, v, nullptr);
+    } else if (!shm_ && std::strcmp(iface, "wl_shm") == 0) {
+      shm_ = wl_.proxy_marshal_constructor_versioned(
+          registry, 0u /* bind */, wl_.shm_iface, 1u, name,
+          wl_.shm_iface->name, 1u, nullptr);
+    } else if (!wlr_layer_shell_ &&
+               std::strcmp(iface, "zwlr_layer_shell_v1") == 0) {
+      wlr_layer_shell_ = wl_.proxy_marshal_constructor_versioned(
+          registry, 0u /* bind */, &wl_.wlr_layer_shell_iface, 1u, name,
+          wl_.wlr_layer_shell_iface.name, 1u, nullptr);
+    } else if (!xdg_wm_base_ && std::strcmp(iface, "xdg_wm_base") == 0) {
+      xdg_wm_base_ = wl_.proxy_marshal_constructor_versioned(
+          registry, 0u /* bind */, &wl_.xdg_wm_base_iface, 1u, name,
+          wl_.xdg_wm_base_iface.name, 1u, nullptr);
+      if (xdg_wm_base_) {
+        static const XdgWmBaseListener kWmListener = {
+            [](void* data, WlProxy* wm_base, uint32_t serial) {
+              auto& self = *static_cast<WaylandPrivacy*>(data);
+              self.wl_.proxy_marshal(wm_base, 3u /* pong */, serial);
+            }};
+        wl_.proxy_add_listener(
+            xdg_wm_base_,
+            reinterpret_cast<void (**)(void)>(
+                const_cast<XdgWmBaseListener*>(&kWmListener)),
+            this);
+      }
+    } else if (!seat_ && std::strcmp(iface, "wl_seat") == 0) {
+      seat_ = wl_.proxy_marshal_constructor_versioned(
+          registry, 0u /* bind */, wl_.seat_iface, 1u, name,
+          wl_.seat_iface->name, 1u, nullptr);
+    } else if (std::strcmp(iface, "wl_output") == 0) {
+      WlProxy* out = wl_.proxy_marshal_constructor_versioned(
+          registry, 0u /* bind */, wl_.output_iface, 1u, name,
+          wl_.output_iface->name, 1u, nullptr);
+      if (out) {
+        outputs_.push_back({name, out});
+      }
+    }
+  }
+
+  void BindKeyboard() {
+    if (!seat_ || keyboard_) return;
+    keyboard_ = wl_.proxy_marshal_constructor(
+        seat_, 1u /* get_keyboard */, wl_.keyboard_iface, nullptr);
+    if (!keyboard_) return;
+    static const WlKeyboardListener kKeyboardListener = {
+        [](void*, WlProxy*, uint32_t, int32_t fd, uint32_t) {
+          if (fd >= 0) close(fd);
+        },
+        [](void*, WlProxy*, uint32_t, WlProxy*, WlArray*) {},
+        [](void* data, WlProxy*, uint32_t, WlProxy*) {
+          auto& self = *static_cast<WaylandPrivacy*>(data);
+          self.pressed_ctrl_ = false;
+          self.pressed_alt_ = false;
+          self.pressed_shift_ = false;
+        },
+        [](void* data, WlProxy*, uint32_t, uint32_t, uint32_t key,
+           uint32_t state) {
+          auto& self = *static_cast<WaylandPrivacy*>(data);
+          self.OnWaylandKey(key, state != 0u);
+        },
+        [](void*, WlProxy*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
+        [](void*, WlProxy*, int32_t, int32_t) {}};
+    wl_.proxy_add_listener(
+        keyboard_,
+        reinterpret_cast<void (**)(void)>(
+            const_cast<WlKeyboardListener*>(&kKeyboardListener)),
+        this);
+  }
+
+  void OnWaylandKey(uint32_t key, bool down) {
+    if (key == kEvdevLeftCtrl || key == kEvdevRightCtrl) pressed_ctrl_ = down;
+    if (key == kEvdevLeftAlt || key == kEvdevRightAlt) pressed_alt_ = down;
+    if (key == kEvdevLeftShift || key == kEvdevRightShift) pressed_shift_ = down;
+    if (reply_.active && allow_local_unlock_ && down && key == kEvdevF12 &&
+        pressed_ctrl_ && pressed_alt_ && pressed_shift_) {
+      emergency_requested_ = true;
+    }
+  }
+
+  WlProxy* CreateBlackShmBuffer(int32_t width, int32_t height) {
+    if (!shm_ || width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+      return nullptr;
+    }
+    const int32_t stride = width * 4;
+    const size_t size =
+        static_cast<size_t>(stride) * static_cast<size_t>(height);
+    if (size > 0x7fffffffu) {
+      return nullptr;
+    }
+    const int fd = CreateAnonymousShmFile(size);
+    if (fd < 0) return nullptr;
+    // Newly truncated memfd/temp file is zero-filled; in XRGB8888, all zeros
+    // renders solid opaque black with zero alpha bleed-through.
+    WlProxy* pool = wl_.proxy_marshal_constructor(
+        shm_, 0u /* create_pool */, wl_.shm_pool_iface, nullptr, fd,
+        static_cast<int32_t>(size));
+    close(fd);
+    if (!pool) return nullptr;
+    WlProxy* buffer = wl_.proxy_marshal_constructor(
+        pool, 0u /* create_buffer */, wl_.buffer_iface, nullptr, 0, width,
+        height, stride, kWlShmFormatXrgb8888);
+    wl_.proxy_marshal(pool, 1u /* destroy */);
+    wl_.proxy_destroy(pool);
+    return buffer;
+  }
+
+  void CommitCoverBuffer(CoverSurface& cover) {
+    const int32_t w = cover.width > 0 ? cover.width : 1920;
+    const int32_t h = cover.height > 0 ? cover.height : 1080;
+    if (cover.buffer) {
+      wl_.proxy_marshal(cover.buffer, 0u /* destroy */);
+      wl_.proxy_destroy(cover.buffer);
+      cover.buffer = nullptr;
+    }
+    cover.buffer = CreateBlackShmBuffer(w, h);
+    if (!cover.buffer) return;
+    wl_.proxy_marshal(cover.surface, 1u /* attach */, cover.buffer, 0, 0);
+    wl_.proxy_marshal(cover.surface, 2u /* damage */, 0, 0, w, h);
+    wl_.proxy_marshal(cover.surface, 6u /* commit */);
+  }
+
+  bool CreateCoverSurfaces(bool block_input) {
+    DestroyCoverSurfaces();
+
+    std::vector<WlProxy*> targets;
+    for (const auto& entry : outputs_) {
+      targets.push_back(entry.proxy);
+    }
+    if (targets.empty()) {
+      targets.push_back(nullptr);
+    }
+
+    for (WlProxy* output : targets) {
+      auto cover = std::make_unique<CoverSurface>();
+      cover->owner = this;
+      cover->surface = wl_.proxy_marshal_constructor(
+          compositor_, 0u /* create_surface */, wl_.surface_iface, nullptr);
+      if (!cover->surface) {
+        DestroyCoverSurfaces();
+        return false;
+      }
+
+      if (wlr_layer_shell_) {
+        cover->layer_surface = wl_.proxy_marshal_constructor(
+            wlr_layer_shell_, 0u /* get_layer_surface */,
+            &wl_.wlr_layer_surface_iface, nullptr, cover->surface, output,
+            kLayerOverlay, "crossdeck-privacy");
+        if (!cover->layer_surface) {
+          wl_.proxy_destroy(cover->surface);
+          DestroyCoverSurfaces();
+          return false;
+        }
+        static const WlrLayerSurfaceListener kLayerListener = {
+            [](void* data, WlProxy* ls, uint32_t serial, uint32_t w,
+               uint32_t h) {
+              auto& c = *static_cast<CoverSurface*>(data);
+              c.owner->wl_.proxy_marshal(ls, 6u /* ack_configure */, serial);
+              c.width = w > 0 ? static_cast<int32_t>(w) : 1920;
+              c.height = h > 0 ? static_cast<int32_t>(h) : 1080;
+              c.configured = true;
+              c.owner->CommitCoverBuffer(c);
+            },
+            [](void* data, WlProxy*) {
+              auto& c = *static_cast<CoverSurface*>(data);
+              c.closed = true;
+              if (c.owner->reply_.active) {
+                c.owner->cover_closed_unexpectedly_ = true;
+              }
+            }};
+        wl_.proxy_add_listener(
+            cover->layer_surface,
+            reinterpret_cast<void (**)(void)>(
+                const_cast<WlrLayerSurfaceListener*>(&kLayerListener)),
+            cover.get());
+        wl_.proxy_marshal(cover->layer_surface, 0u /* set_size */, 0u, 0u);
+        wl_.proxy_marshal(cover->layer_surface, 1u /* set_anchor */,
+                          kAnchorAll);
+        wl_.proxy_marshal(cover->layer_surface, 2u /* set_exclusive_zone */,
+                          -1);
+        wl_.proxy_marshal(
+            cover->layer_surface, 4u /* set_keyboard_interactivity */,
+            (block_input || allow_local_unlock_)
+                ? kKeyboardInteractivityExclusive
+                : kKeyboardInteractivityNone);
+        wl_.proxy_marshal(cover->surface, 6u /* commit */);
+      } else if (xdg_wm_base_) {
+        cover->xdg_surface = wl_.proxy_marshal_constructor(
+            xdg_wm_base_, 2u /* get_xdg_surface */, &wl_.xdg_surface_iface,
+            nullptr, cover->surface);
+        if (!cover->xdg_surface) {
+          wl_.proxy_destroy(cover->surface);
+          DestroyCoverSurfaces();
+          return false;
+        }
+        static const XdgSurfaceListener kXdgSurfaceListener = {
+            [](void* data, WlProxy* xs, uint32_t serial) {
+              auto& c = *static_cast<CoverSurface*>(data);
+              c.owner->wl_.proxy_marshal(xs, 4u /* ack_configure */, serial);
+              c.configured = true;
+              c.owner->CommitCoverBuffer(c);
+            }};
+        wl_.proxy_add_listener(
+            cover->xdg_surface,
+            reinterpret_cast<void (**)(void)>(
+                const_cast<XdgSurfaceListener*>(&kXdgSurfaceListener)),
+            cover.get());
+
+        cover->xdg_toplevel = wl_.proxy_marshal_constructor(
+            cover->xdg_surface, 1u /* get_toplevel */, &wl_.xdg_toplevel_iface,
+            nullptr);
+        if (!cover->xdg_toplevel) {
+          wl_.proxy_marshal(cover->xdg_surface, 0u /* destroy */);
+          wl_.proxy_destroy(cover->xdg_surface);
+          wl_.proxy_destroy(cover->surface);
+          DestroyCoverSurfaces();
+          return false;
+        }
+        static const XdgToplevelListener kToplevelListener = {
+            [](void* data, WlProxy*, int32_t w, int32_t h, WlArray*) {
+              auto& c = *static_cast<CoverSurface*>(data);
+              if (w > 0 && h > 0) {
+                c.width = w;
+                c.height = h;
+              }
+            },
+            [](void* data, WlProxy*) {
+              auto& c = *static_cast<CoverSurface*>(data);
+              c.closed = true;
+              if (c.owner->reply_.active) {
+                c.owner->cover_closed_unexpectedly_ = true;
+              }
+            }};
+        wl_.proxy_add_listener(
+            cover->xdg_toplevel,
+            reinterpret_cast<void (**)(void)>(
+                const_cast<XdgToplevelListener*>(&kToplevelListener)),
+            cover.get());
+        wl_.proxy_marshal(cover->xdg_toplevel, 2u /* set_title */,
+                          "CrossDeck Privacy Screen");
+        wl_.proxy_marshal(cover->xdg_toplevel, 3u /* set_app_id */,
+                          "crossdeck-privacy");
+        wl_.proxy_marshal(cover->xdg_toplevel, 11u /* set_fullscreen */,
+                          output);
+        wl_.proxy_marshal(cover->surface, 6u /* commit */);
+      }
+      covers_.push_back(std::move(cover));
+    }
+
+    if (wl_.display_roundtrip(display_) < 0) {
+      DestroyCoverSurfaces();
+      return false;
+    }
+    bool any_configured = false;
+    for (auto& cover : covers_) {
+      if (cover->configured) {
+        any_configured = true;
+      } else {
+        CommitCoverBuffer(*cover);
+      }
+    }
+    wl_.display_flush(display_);
+    return !covers_.empty() &&
+           (any_configured || wl_.display_get_error(display_) == 0);
+  }
+
+  void DestroyCoverSurfaces() {
+    if (wl_.available) {
+      for (auto& cover : covers_) {
+        if (!cover) continue;
+        if (cover->layer_surface) {
+          wl_.proxy_marshal(cover->layer_surface, 7u /* destroy */);
+          wl_.proxy_destroy(cover->layer_surface);
+        }
+        if (cover->xdg_toplevel) {
+          wl_.proxy_marshal(cover->xdg_toplevel, 0u /* destroy */);
+          wl_.proxy_destroy(cover->xdg_toplevel);
+        }
+        if (cover->xdg_surface) {
+          wl_.proxy_marshal(cover->xdg_surface, 0u /* destroy */);
+          wl_.proxy_destroy(cover->xdg_surface);
+        }
+        if (cover->buffer) {
+          wl_.proxy_marshal(cover->buffer, 0u /* destroy */);
+          wl_.proxy_destroy(cover->buffer);
+        }
+        if (cover->surface) {
+          wl_.proxy_marshal(cover->surface, 0u /* destroy */);
+          wl_.proxy_destroy(cover->surface);
+        }
+      }
+    }
+    covers_.clear();
+  }
+
+  void DisconnectDisplay() {
+    DestroyCoverSurfaces();
+    if (wl_.available) {
+      if (keyboard_) wl_.proxy_destroy(keyboard_);
+      if (seat_) wl_.proxy_destroy(seat_);
+      for (auto& out : outputs_) {
+        if (out.proxy) wl_.proxy_destroy(out.proxy);
+      }
+      if (wlr_layer_shell_) wl_.proxy_destroy(wlr_layer_shell_);
+      if (xdg_wm_base_) {
+        wl_.proxy_marshal(xdg_wm_base_, 0u /* destroy */);
+        wl_.proxy_destroy(xdg_wm_base_);
+      }
+      if (shm_) wl_.proxy_destroy(shm_);
+      if (compositor_) wl_.proxy_destroy(compositor_);
+      if (registry_) wl_.proxy_destroy(registry_);
+      if (display_) wl_.display_disconnect(display_);
+    }
+    outputs_.clear();
+    keyboard_ = nullptr;
+    seat_ = nullptr;
+    wlr_layer_shell_ = nullptr;
+    xdg_wm_base_ = nullptr;
+    shm_ = nullptr;
+    compositor_ = nullptr;
+    registry_ = nullptr;
+    display_ = nullptr;
+  }
+
+  WaylandClientDynApi wl_;
+  DrmDpmsController dpms_;
+  WlDisplay* display_ = nullptr;
+  WlProxy* registry_ = nullptr;
+  WlProxy* compositor_ = nullptr;
+  WlProxy* shm_ = nullptr;
+  WlProxy* wlr_layer_shell_ = nullptr;
+  WlProxy* xdg_wm_base_ = nullptr;
+  WlProxy* seat_ = nullptr;
+  WlProxy* keyboard_ = nullptr;
+  std::vector<OutputEntry> outputs_;
+  std::vector<std::unique_ptr<CoverSurface>> covers_;
+  bool allow_local_unlock_ = true;
+  bool prefer_display_off_ = false;
+  bool pressed_ctrl_ = false;
+  bool pressed_alt_ = false;
+  bool pressed_shift_ = false;
+  bool emergency_requested_ = false;
+  bool cover_closed_unexpectedly_ = false;
+  LinuxPrivacyReply reply_;
+};
+
+template <typename PrivacyEngine>
+int RunPrivacyGuardLoop(int socket, PrivacyEngine& privacy) {
   auto heartbeat = Clock::now();
   bool connected = true;
   bool dirty = false;
@@ -806,6 +1904,16 @@ int RunLinuxPrivacyGuard() {
         case LinuxPrivacyCommand::forbid_local_unlock:
           privacy.SetLocalUnlockAllowed(false);
           break;
+        case LinuxPrivacyCommand::prefer_overlay:
+          if constexpr (std::is_same_v<PrivacyEngine, WaylandPrivacy>) {
+            privacy.SetPreferDisplayOff(false);
+          }
+          break;
+        case LinuxPrivacyCommand::prefer_display_off:
+          if constexpr (std::is_same_v<PrivacyEngine, WaylandPrivacy>) {
+            privacy.SetPreferDisplayOff(true);
+          }
+          break;
         case LinuxPrivacyCommand::heartbeat:
           break;
         case LinuxPrivacyCommand::reset_linear_gamma:
@@ -839,8 +1947,6 @@ int RunLinuxPrivacyGuard() {
         break;
     }
   }
-  // Keep trying if the X server temporarily rejected restoration, even after
-  // the parent exited. Disconnecting releases XI grabs and cursor hiding too.
   do {
     privacy.Recover();
     if (!privacy.Reply().recovered) poll(nullptr, 0, 250);
@@ -850,5 +1956,30 @@ int RunLinuxPrivacyGuard() {
   (void)ignored;
   close(socket);
   return 0;
+}
+}  // namespace
+
+int RunLinuxPrivacyGuard() {
+  const int socket = kLinuxPrivacyGuardSocket;
+  int type = 0;
+  socklen_t length = sizeof(type);
+  if (getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &length) != 0 ||
+      type != SOCK_SEQPACKET)
+    return 1;
+  fcntl(socket, F_SETFD, FD_CLOEXEC);
+  fcntl(socket, F_SETFL, O_NONBLOCK);
+  struct sigaction action {};
+  action.sa_handler = StopGuard;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGTERM, &action, nullptr);
+  sigaction(SIGINT, &action, nullptr);
+  sigaction(SIGHUP, &action, nullptr);
+  if (IsWaylandSessionEnv()) {
+    WaylandPrivacy wayland_privacy;
+    return RunPrivacyGuardLoop(socket, wayland_privacy);
+  }
+  XSetErrorHandler(OnXError);
+  NativePrivacy privacy;
+  return RunPrivacyGuardLoop(socket, privacy);
 }
 }  // namespace crossdesk

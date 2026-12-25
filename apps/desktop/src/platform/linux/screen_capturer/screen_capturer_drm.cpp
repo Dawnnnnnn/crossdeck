@@ -18,17 +18,22 @@
 
 #if CROSSDESK_DRM_BUILD_ENABLED
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <thread>
 
 #include <display_stream_id.h>
 #include "libyuv.h"
+#include "linux_dmabuf_utils.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -36,6 +41,78 @@ namespace crossdesk {
 namespace {
 
 constexpr int kMaxDrmCards = 16;
+
+struct DrmFb2DynamicApi {
+  using GetFb2Fn = linux_dmabuf::CrossDeskDrmModeFB2* (*)(int, uint32_t);
+  using FreeFb2Fn = void (*)(linux_dmabuf::CrossDeskDrmModeFB2*);
+
+  void* library = nullptr;
+  GetFb2Fn get_fb2 = nullptr;
+  FreeFb2Fn free_fb2 = nullptr;
+};
+
+const DrmFb2DynamicApi& GetDrmFb2Api() {
+  static DrmFb2DynamicApi api;
+  static std::once_flag once;
+  std::call_once(once, []() {
+    api.get_fb2 = reinterpret_cast<DrmFb2DynamicApi::GetFb2Fn>(
+        dlsym(RTLD_DEFAULT, "drmModeGetFB2"));
+    api.free_fb2 = reinterpret_cast<DrmFb2DynamicApi::FreeFb2Fn>(
+        dlsym(RTLD_DEFAULT, "drmModeFreeFB2"));
+    if (!api.get_fb2 || !api.free_fb2) {
+      api.library = dlopen("libdrm.so.2", RTLD_LAZY | RTLD_LOCAL);
+      if (api.library) {
+        api.get_fb2 = reinterpret_cast<DrmFb2DynamicApi::GetFb2Fn>(
+            dlsym(api.library, "drmModeGetFB2"));
+        api.free_fb2 = reinterpret_cast<DrmFb2DynamicApi::FreeFb2Fn>(
+            dlsym(api.library, "drmModeFreeFB2"));
+      }
+    }
+  });
+  return api;
+}
+
+int CloseDrmGemHandle(int fd, uint32_t handle, void* /*userdata*/) {
+  drm_gem_close close_arg{};
+  close_arg.handle = handle;
+  return drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
+}
+
+bool QueryFramebuffer2(int fd, uint32_t fb_id,
+                       linux_dmabuf::CrossDeskDrmModeFB2* out) {
+  if (!out || fd < 0 || fb_id == 0u) {
+    return false;
+  }
+  *out = {};
+  const auto& api = GetDrmFb2Api();
+  if (api.get_fb2 && api.free_fb2) {
+    linux_dmabuf::CrossDeskDrmModeFB2* fb2 = api.get_fb2(fd, fb_id);
+    if (fb2) {
+      *out = *fb2;
+      api.free_fb2(fb2);
+      return true;
+    }
+  }
+#if defined(DRM_IOCTL_MODE_GETFB2)
+  drm_mode_fb_cmd2 cmd{};
+  cmd.fb_id = fb_id;
+  if (drmIoctl(fd, DRM_IOCTL_MODE_GETFB2, &cmd) == 0) {
+    out->fb_id = cmd.fb_id;
+    out->width = cmd.width;
+    out->height = cmd.height;
+    out->pixel_format = cmd.pixel_format;
+    out->modifier = cmd.modifier[0];
+    out->flags = cmd.flags;
+    for (size_t i = 0; i < 4; ++i) {
+      out->handles[i] = cmd.handles[i];
+      out->pitches[i] = cmd.pitches[i];
+      out->offsets[i] = cmd.offsets[i];
+    }
+    return true;
+  }
+#endif
+  return false;
+}
 
 const char* ConnectorTypeName(uint32_t type) {
   switch (type) {
@@ -368,6 +445,212 @@ bool ScreenCapturerDrm::CaptureOutputFrame(const DrmOutput& output,
     return false;
   }
 
+  // Prefer drmModeGetFB2 for FourCC/modifier/multi-plane metadata, with full
+  // multi-plane deduplicated RAII GEM closing and clean fallback to drmModeGetFB.
+  linux_dmabuf::CrossDeskDrmModeFB2 fb2{};
+  if (QueryFramebuffer2(fd, fb_id, &fb2)) {
+    const std::array<uint32_t, 4> handles = {fb2.handles[0], fb2.handles[1],
+                                             fb2.handles[2], fb2.handles[3]};
+    linux_dmabuf::ScopedDrmGemHandles gem_guard(fd, handles, &CloseDrmGemHandle,
+                                                nullptr);
+
+    const int src_width = static_cast<int>(fb2.width);
+    const int src_height = static_cast<int>(fb2.height);
+    if (fb2.handles[0] == 0u || fb2.pitches[0] == 0u ||
+        fb2.pitches[0] >
+            static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        src_width <= 1 || src_height <= 1) {
+      return false;
+    }
+
+    if (!linux_dmabuf::IsCpuMappableDrmModifier(fb2.flags, fb2.modifier)) {
+      if (consecutive_failures_ == 0 || consecutive_failures_ % 60 == 0) {
+        LOG_WARN(
+            "DRM FB2 uses non-linear modifier 0x{:x} (format=0x{:x}); skipping "
+            "linear CPU mmap to avoid garbled capture",
+            fb2.modifier, fb2.pixel_format);
+      }
+      return false;
+    }
+
+    int capture_width = std::min(src_width, output.width);
+    int capture_height = std::min(src_height, output.height);
+    if (capture_width <= 0 || capture_height <= 0) {
+      capture_width = src_width;
+      capture_height = src_height;
+    }
+    capture_width &= ~1;
+    capture_height &= ~1;
+    if (capture_width <= 1 || capture_height <= 1) {
+      return false;
+    }
+
+    if (fb2.pixel_format == linux_dmabuf::kFourccNv12) {
+      const uint32_t y_handle = fb2.handles[0];
+      const uint32_t uv_handle =
+          fb2.handles[1] != 0u ? fb2.handles[1] : fb2.handles[0];
+      const uint32_t y_pitch = fb2.pitches[0];
+      const uint32_t uv_pitch = fb2.pitches[1];
+      const size_t y_offset = static_cast<size_t>(fb2.offsets[0]);
+      const size_t uv_offset = static_cast<size_t>(fb2.offsets[1]);
+      if (y_pitch < static_cast<uint32_t>(capture_width) ||
+          uv_pitch < static_cast<uint32_t>(capture_width) ||
+          uv_handle == 0u) {
+        return false;
+      }
+
+      const size_t uv_height = static_cast<size_t>(capture_height / 2);
+      if (static_cast<size_t>(y_pitch) >
+              std::numeric_limits<size_t>::max() /
+                  static_cast<size_t>(capture_height) ||
+          static_cast<size_t>(uv_pitch) >
+              std::numeric_limits<size_t>::max() / uv_height) {
+        return false;
+      }
+      const size_t y_span =
+          static_cast<size_t>(y_pitch) * static_cast<size_t>(capture_height);
+      const size_t uv_span = static_cast<size_t>(uv_pitch) * uv_height;
+      if (y_offset > std::numeric_limits<size_t>::max() - y_span ||
+          uv_offset > std::numeric_limits<size_t>::max() - uv_span) {
+        return false;
+      }
+      const size_t y_end = y_offset + y_span;
+      const size_t uv_end = uv_offset + uv_span;
+
+      uint8_t* y_map = nullptr;
+      size_t y_map_size = 0;
+      int y_prime_fd = -1;
+      uint8_t* uv_map = nullptr;
+      size_t uv_map_size = 0;
+      int uv_prime_fd = -1;
+
+      const bool shared_bo = (y_handle == uv_handle);
+      const size_t first_map_len = shared_bo ? std::max(y_end, uv_end) : y_end;
+      if (!MapFramebuffer(fd, y_handle, first_map_len, &y_map, &y_map_size,
+                          &y_prime_fd)) {
+        return false;
+      }
+
+      const uint8_t* uv_base = nullptr;
+      if (shared_bo) {
+        if (y_map_size < y_end || y_map_size < uv_end) {
+          UnmapFramebuffer(y_map, y_map_size, y_prime_fd);
+          return false;
+        }
+        uv_base = y_map + uv_offset;
+      } else {
+        if (y_map_size < y_end ||
+            !MapFramebuffer(fd, uv_handle, uv_end, &uv_map, &uv_map_size,
+                            &uv_prime_fd) ||
+            uv_map_size < uv_end) {
+          UnmapFramebuffer(uv_map, uv_map_size, uv_prime_fd);
+          UnmapFramebuffer(y_map, y_map_size, y_prime_fd);
+          return false;
+        }
+        uv_base = uv_map + uv_offset;
+      }
+
+      const size_t out_y_size =
+          static_cast<size_t>(capture_width) * static_cast<size_t>(capture_height);
+      nv12_.resize(out_y_size + out_y_size / 2);
+      auto* dst_y = nv12_.data();
+      auto* dst_uv = dst_y + out_y_size;
+      {
+        linux_dmabuf::ScopedDmaBufCpuAccess y_sync(y_prime_fd, /*read=*/true,
+                                                   /*write=*/false);
+        linux_dmabuf::ScopedDmaBufCpuAccess uv_sync(
+            shared_bo ? -1 : uv_prime_fd, /*read=*/true, /*write=*/false);
+        const uint8_t* src_y = y_map + y_offset;
+        for (int row = 0; row < capture_height; ++row) {
+          std::memcpy(dst_y + static_cast<size_t>(row) * capture_width,
+                      src_y + static_cast<size_t>(row) * y_pitch,
+                      static_cast<size_t>(capture_width));
+        }
+        for (size_t row = 0; row < uv_height; ++row) {
+          std::memcpy(dst_uv + row * static_cast<size_t>(capture_width),
+                      uv_base + row * uv_pitch,
+                      static_cast<size_t>(capture_width));
+        }
+      }
+
+      UnmapFramebuffer(uv_map, uv_map_size, uv_prime_fd);
+      UnmapFramebuffer(y_map, y_map_size, y_prime_fd);
+
+      if (emit_callback && callback_) {
+        callback_(nv12_.data(), static_cast<int>(nv12_.size()), capture_width,
+                  capture_height, output.stream_id.c_str(), nullptr);
+      }
+      return true;
+    }
+
+    decltype(&libyuv::ARGBToNV12) convert_fn = nullptr;
+    switch (fb2.pixel_format) {
+      case linux_dmabuf::kFourccXrgb8888:
+      case linux_dmabuf::kFourccArgb8888:
+        convert_fn = libyuv::ARGBToNV12;
+        break;
+      case linux_dmabuf::kFourccXbgr8888:
+      case linux_dmabuf::kFourccAbgr8888:
+        convert_fn = libyuv::ABGRToNV12;
+        break;
+      default:
+        LOG_WARN("DRM FB2 unsupported pixel format: 0x{:x}", fb2.pixel_format);
+        return false;
+    }
+
+    const uint32_t pitch = fb2.pitches[0];
+    const size_t offset = static_cast<size_t>(fb2.offsets[0]);
+    if (static_cast<size_t>(pitch) < static_cast<size_t>(capture_width) * 4u) {
+      return false;
+    }
+    const size_t required_bytes =
+        static_cast<size_t>(pitch) * static_cast<size_t>(capture_height - 1) +
+        static_cast<size_t>(capture_width) * 4u;
+    if (offset > std::numeric_limits<size_t>::max() - required_bytes) {
+      return false;
+    }
+    const size_t map_size = offset + required_bytes;
+
+    uint8_t* mapped_ptr = nullptr;
+    size_t mapped_size = 0;
+    int prime_fd = -1;
+    if (!MapFramebuffer(fd, fb2.handles[0], map_size, &mapped_ptr, &mapped_size,
+                        &prime_fd)) {
+      return false;
+    }
+    if (mapped_size < map_size) {
+      LOG_WARN(
+          "DRM FB2 mapped framebuffer truncated: mapped={} required={} "
+          "({}x{}, pitch={}, offset={})",
+          mapped_size, map_size, capture_width, capture_height, pitch, offset);
+      UnmapFramebuffer(mapped_ptr, mapped_size, prime_fd);
+      return false;
+    }
+
+    const size_t y_size =
+        static_cast<size_t>(capture_width) * static_cast<size_t>(capture_height);
+    nv12_.resize(y_size + y_size / 2);
+    auto* y = nv12_.data();
+    auto* uv = y + y_size;
+
+    int convert_ret = -1;
+    {
+      linux_dmabuf::ScopedDmaBufCpuAccess sync(prime_fd, /*read=*/true,
+                                               /*write=*/false);
+      convert_ret = convert_fn(mapped_ptr + offset, static_cast<int>(pitch), y,
+                               capture_width, uv, capture_width, capture_width,
+                               capture_height);
+    }
+    UnmapFramebuffer(mapped_ptr, mapped_size, prime_fd);
+    if (convert_ret != 0) return false;
+
+    if (emit_callback && callback_) {
+      callback_(nv12_.data(), static_cast<int>(nv12_.size()), capture_width,
+                capture_height, output.stream_id.c_str(), nullptr);
+    }
+    return true;
+  }
+
   drmModeFB* fb = drmModeGetFB(fd, fb_id);
   if (!fb) {
     return false;
@@ -382,17 +665,8 @@ bool ScreenCapturerDrm::CaptureOutputFrame(const DrmOutput& output,
 
   // drmModeGetFB allocates a new GEM handle on this drm_file. Close it on
   // every exit path so repeated captures never leak VRAM/handle table entries.
-  struct ScopedGemHandle {
-    int fd = -1;
-    uint32_t handle = 0;
-    ~ScopedGemHandle() {
-      if (fd >= 0 && handle != 0) {
-        drm_gem_close close_arg{};
-        close_arg.handle = handle;
-        drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
-      }
-    }
-  } gem_guard{fd, handle};
+  linux_dmabuf::ScopedDrmGemHandles gem_guard(fd, handle, &CloseDrmGemHandle,
+                                              nullptr);
 
   if (handle == 0 || pitch == 0 ||
       pitch > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
@@ -453,9 +727,15 @@ bool ScreenCapturerDrm::CaptureOutputFrame(const DrmOutput& output,
   auto* y = nv12_.data();
   auto* uv = y + y_size;
 
-  const int convert_ret =
-      libyuv::ARGBToNV12(mapped_ptr, static_cast<int>(pitch), y, capture_width,
-                         uv, capture_width, capture_width, capture_height);
+  int convert_ret = -1;
+  {
+    linux_dmabuf::ScopedDmaBufCpuAccess sync(prime_fd, /*read=*/true,
+                                             /*write=*/false);
+    convert_ret =
+        libyuv::ARGBToNV12(mapped_ptr, static_cast<int>(pitch), y,
+                           capture_width, uv, capture_width, capture_width,
+                           capture_height);
+  }
 
   UnmapFramebuffer(mapped_ptr, mapped_size, prime_fd);
   if (convert_ret != 0) return false;

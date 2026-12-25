@@ -73,6 +73,7 @@ class ScreenCapturerWayland : public ScreenCapturer {
   void Run();
   void RunPipeWire(WaylandPortalClosedWatch& closed);
   void CleanupPipeWire();
+  void UpdatePipeWireBufferParams(bool allow_dmabuf);
   void CleanupDbus();
   void ClosePortalSession();
   void HandlePipeWireBuffer();
@@ -132,6 +133,10 @@ class ScreenCapturerWayland : public ScreenCapturer {
   uint32_t cursor_metadata_missing_buffers_ = 0;
   uint32_t cursor_id_ = 0;
   uint32_t spa_video_format_ = 0;
+  bool negotiated_has_modifier_ = false;
+  uint64_t negotiated_modifier_ = 0;
+  bool dmabuf_fallback_to_shm_ = false;
+  bool dmabuf_active_logged_ = false;
   int frame_width_ = 0;
   int frame_height_ = 0;
   int frame_stride_ = 0;

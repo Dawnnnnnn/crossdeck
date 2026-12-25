@@ -11,6 +11,7 @@
 #include <dbus/dbus.h>
 #endif
 
+#include "../input/wayland_ei_client.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -176,7 +177,14 @@ WaylandPortalStream ReadWaylandPortalStream(DBusConnection* connection,
         dbus_message_iter_get_arg_type(&entry) != DBUS_TYPE_VARIANT)
       break;
     dbus_message_iter_recurse(&entry, &value);
-    if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRUCT) {
+    if (std::strcmp(key, "mapping_id") == 0 &&
+        dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRING) {
+      const char* mapping_id = nullptr;
+      dbus_message_iter_get_basic(&value, &mapping_id);
+      if (mapping_id && mapping_id[0] != '\0') {
+        result.mapping_id = mapping_id;
+      }
+    } else if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_STRUCT) {
       dbus_message_iter_recurse(&value, &pair);
       int first, second;
       if (ReadStreamInteger(&pair, &first) && dbus_message_iter_next(&pair) &&
@@ -299,6 +307,85 @@ uint32_t WaylandRemoteDesktopDeviceTypes(DBusConnection* connection) {
   return 2u | keyboard | touch;
 }
 
+int ConnectWaylandPortalToEIS(DBusConnection* connection,
+                              const std::string& session_handle) {
+#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (!connection || session_handle.empty()) {
+    return -1;
+  }
+
+  DBusMessage* message = dbus_message_new_method_call(
+      kPortalBusName, "/org/freedesktop/portal/desktop",
+      "org.freedesktop.portal.RemoteDesktop", "ConnectToEIS");
+  if (!message) {
+    return -1;
+  }
+
+  DBusMessageIter iter;
+  DBusMessageIter options;
+  const char* session_cstr = session_handle.c_str();
+  dbus_message_iter_init_append(message, &iter);
+  dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH, &session_cstr);
+  dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &options);
+  dbus_message_iter_close_container(&iter, &options);
+
+  DBusError error;
+  dbus_error_init(&error);
+  DBusMessage* reply = dbus_connection_send_with_reply_and_block(
+      connection, message, 2000, &error);
+  dbus_message_unref(message);
+  if (!reply) {
+    if (dbus_error_is_set(&error)) {
+      LOG_INFO("RemoteDesktop.ConnectToEIS unavailable ({}): {}",
+               error.name ? error.name : "unknown",
+               error.message ? error.message : "unknown");
+      dbus_error_free(&error);
+    }
+    return -1;
+  }
+
+  int eis_fd = -1;
+  DBusMessageIter reply_iter;
+  if (dbus_message_iter_init(reply, &reply_iter) &&
+      dbus_message_iter_get_arg_type(&reply_iter) == DBUS_TYPE_UNIX_FD) {
+    dbus_message_iter_get_basic(&reply_iter, &eis_fd);
+  }
+  dbus_message_unref(reply);
+  return eis_fd;
+#else
+  (void)connection;
+  (void)session_handle;
+  return -1;
+#endif
+}
+
+std::shared_ptr<WaylandEiClient> TryCreateWaylandEiClientForPortalSession(
+    DBusConnection* connection, const std::string& session_handle,
+    uint32_t requested_caps) {
+  if (!connection || session_handle.empty() || requested_caps == 0u) {
+    return nullptr;
+  }
+  // Never call ConnectToEIS unless libei.so.1 is actually available; calling
+  // ConnectToEIS switches the portal session out of legacy D-Bus RPC mode.
+  if (!WaylandEiClient::IsRuntimeAvailable()) {
+    return nullptr;
+  }
+
+  const int eis_fd = ConnectWaylandPortalToEIS(connection, session_handle);
+  if (eis_fd < 0) {
+    return nullptr;
+  }
+
+  auto client = std::make_shared<WaylandEiClient>();
+  if (!client->ConnectFd(eis_fd, requested_caps)) {
+    LOG_WARN("libei EIS handshake failed; falling back to D-Bus portal input");
+    return nullptr;
+  }
+
+  LOG_INFO("Wayland RemoteDesktop input connected via libei (EIS)");
+  return client;
+}
+
 bool PublishSharedWaylandPortalSession(
     const SharedWaylandPortalSessionInfo& info) {
   if (!info.connection || info.session_handle.empty() || info.stream.id == 0) {
@@ -411,47 +498,54 @@ bool ReleaseSharedWaylandPortalSession(const std::string& session_handle,
     session_handle_out->clear();
   }
 
-  std::lock_guard<std::mutex> lock(SharedSessionMutex());
-  auto& sessions = SharedSessions();
-  auto& active_handle = ActiveSharedSessionHandle();
-  auto it = sessions.end();
-  if (!session_handle.empty()) {
-    it = sessions.find(session_handle);
-  } else if (!active_handle.empty()) {
-    it = sessions.find(active_handle);
-  } else if (sessions.size() == 1) {
-    it = sessions.begin();
-  }
-  if (it == sessions.end()) {
-    return false;
-  }
+  std::shared_ptr<WaylandEiClient> retired_ei_client;
+  {
+    std::lock_guard<std::mutex> lock(SharedSessionMutex());
+    auto& sessions = SharedSessions();
+    auto& active_handle = ActiveSharedSessionHandle();
+    auto it = sessions.end();
+    if (!session_handle.empty()) {
+      it = sessions.find(session_handle);
+    } else if (!active_handle.empty()) {
+      it = sessions.find(active_handle);
+    } else if (sessions.size() == 1) {
+      it = sessions.begin();
+    }
+    if (it == sessions.end()) {
+      return false;
+    }
 
-  if (retire) {
-    it->second.retired = true;
+    if (retire) {
+      it->second.retired = true;
+      if (active_handle == it->first) {
+        active_handle.clear();
+      }
+    }
+
+    if (it->second.refs > 0) {
+      --it->second.refs;
+    }
+
+    if (it->second.refs > 0) {
+      return true;
+    }
+
+    if (connection_out) {
+      *connection_out = it->second.info.connection;
+    }
+    if (session_handle_out) {
+      *session_handle_out = it->second.info.session_handle;
+    }
+    retired_ei_client = std::move(it->second.info.ei_client);
+
     if (active_handle == it->first) {
       active_handle.clear();
     }
+    sessions.erase(it);
   }
-
-  if (it->second.refs > 0) {
-    --it->second.refs;
+  if (retired_ei_client) {
+    retired_ei_client->Disconnect();
   }
-
-  if (it->second.refs > 0) {
-    return true;
-  }
-
-  if (connection_out) {
-    *connection_out = it->second.info.connection;
-  }
-  if (session_handle_out) {
-    *session_handle_out = it->second.info.session_handle;
-  }
-
-  if (active_handle == it->first) {
-    active_handle.clear();
-  }
-  sessions.erase(it);
   return true;
 }
 

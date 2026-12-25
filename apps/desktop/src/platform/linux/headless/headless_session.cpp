@@ -1,6 +1,7 @@
 #include "headless_session.h"
 #include "desktop_session_selection.h"
 #include "rd_log.h"
+#include "vkms_probe.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -10,7 +11,9 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -334,6 +337,88 @@ void ConfigureHeadlessX11(const std::string& display) {
   unsetenv("__GLX_VENDOR_LIBRARY_NAME");
 }
 
+void ConfigureHeadlessWaylandHardware(
+    const std::string& runtime_dir, const std::string& wayland_socket,
+    const linux_headless::VkmsProbeResult& probe) {
+  // Prefer GPU-accelerated Wayland + VKMS rendering instead of forcing
+  // software rasterization via LIBGL_ALWAYS_SOFTWARE=1.
+  setenv("XDG_RUNTIME_DIR", runtime_dir.c_str(), 1);
+  setenv("WAYLAND_DISPLAY", wayland_socket.c_str(), 1);
+  setenv("XDG_SESSION_TYPE", "wayland", 1);
+  unsetenv("WAYLAND_SOCKET");
+  unsetenv("DISPLAY");
+  unsetenv("XAUTHORITY");
+  setenv("SDL_VIDEODRIVER", "wayland", 1);
+  unsetenv("SLINT_BACKEND");
+  unsetenv("LIBGL_ALWAYS_SOFTWARE");
+  if (!probe.gpu_render_node.empty()) {
+    setenv("CROSSDESK_DRM_RENDER_NODE", probe.gpu_render_node.c_str(), 1);
+  }
+#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  setenv("CROSSDESK_SCREEN_BACKEND", "wayland", 1);
+#elif defined(CROSSDESK_HAS_DRM) && CROSSDESK_HAS_DRM
+  if (!probe.vkms_card_path.empty()) {
+    setenv("CROSSDESK_SCREEN_BACKEND", "drm", 1);
+  } else {
+    unsetenv("CROSSDESK_SCREEN_BACKEND");
+  }
+#else
+  unsetenv("CROSSDESK_SCREEN_BACKEND");
+#endif
+  setenv("CROSSDESK_HEADLESS_ACTIVE", "1", 1);
+  setenv("CROSSDESK_HEADLESS_BACKEND_ACTIVE", "wayland-vkms", 1);
+}
+
+class PrivateRuntimeDir {
+ public:
+  bool Create() {
+    char directory[] = "/tmp/crossdeck-wayland-XXXXXX";
+    if (!mkdtemp(directory)) return false;
+    directory_ = directory;
+    return true;
+  }
+  ~PrivateRuntimeDir() {
+    if (!directory_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(directory_, ec);
+    }
+  }
+  const std::string& path() const { return directory_; }
+
+ private:
+  std::string directory_;
+};
+
+bool ProbeWaylandSocket(const std::string& runtime_dir,
+                        const std::string& socket_name) {
+  const std::string full_path = runtime_dir + "/" + socket_name;
+  sockaddr_un addr{};
+  if (full_path.empty() || full_path.size() >= sizeof(addr.sun_path)) {
+    return false;
+  }
+  struct stat st {};
+  if (lstat(full_path.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode)) {
+    return false;
+  }
+  const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return false;
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, full_path.data(), full_path.size() + 1);
+  const socklen_t len = static_cast<socklen_t>(
+      offsetof(sockaddr_un, sun_path) + full_path.size() + 1);
+  const int rc = connect(fd, reinterpret_cast<const sockaddr*>(&addr), len);
+  const bool ok = (rc == 0 || errno == EINPROGRESS);
+  close(fd);
+  return ok;
+}
+
+bool ParseSizeOption(const std::string& size, int& width, int& height) {
+  const auto separator = size.find('x');
+  if (separator == std::string::npos) return false;
+  return ParseDimension(size.substr(0, separator), width) &&
+         ParseDimension(size.substr(separator + 1), height);
+}
+
 std::string FindExecutable(const std::string& name) {
   if (name.find('/') != std::string::npos) {
     struct stat info{};
@@ -533,7 +618,145 @@ bool StartServer(Child& server, const std::string& executable,
   return true;
 }
 
+bool TryRunHeadlessWaylandVkms(const Options& options,
+                               const std::function<int()>& run,
+                               int* exit_code_out) {
+  const auto probe = linux_headless::ProbeVkmsEnvironment();
+  const auto compositor =
+      linux_headless::SelectHeadlessWaylandCompositor(&FindExecutable);
+  if (!linux_headless::ShouldPreferVkmsWaylandHeadless(probe, compositor,
+                                                      options.session)) {
+    return false;
+  }
+
+  int width = 1920;
+  int height = 1080;
+  if (!ParseSizeOption(options.size, width, height)) {
+    return false;
+  }
+
+  PrivateRuntimeDir private_runtime_dir;
+  std::string runtime_dir;
+  if (!compositor.wraps_client) {
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && *xdg) {
+      struct stat st {};
+      if (stat(xdg, &st) == 0 && S_ISDIR(st.st_mode) &&
+          st.st_uid == geteuid() && access(xdg, R_OK | W_OK | X_OK) == 0) {
+        runtime_dir = xdg;
+      }
+    }
+  }
+  if (runtime_dir.empty()) {
+    if (!private_runtime_dir.Create()) {
+      Diagnostic(spdlog::level::warn)
+          << "Cannot create private Wayland runtime directory; falling back "
+             "to Xvfb\n";
+      return false;
+    }
+    runtime_dir = private_runtime_dir.path();
+  }
+
+  const std::string socket_name =
+      compositor.wraps_client
+          ? "wayland-0"
+          : ("crossdeck-headless-" + std::to_string(getpid()));
+  auto compositor_args = linux_headless::BuildHeadlessWaylandCompositorArgs(
+      compositor, width, height, socket_name);
+  if (compositor_args.empty()) {
+    return false;
+  }
+  if (compositor.wraps_client) {
+    const std::string sh = FindExecutable("sh");
+    if (sh.empty()) {
+      return false;
+    }
+    compositor_args.push_back(sh);
+    compositor_args.push_back("-c");
+    compositor_args.push_back(
+        "trap 'exit 0' TERM INT; while :; do sleep 60; done");
+  }
+
+  SignalGuard signals;
+  Child server;
+  const bool started = server.Start([&] {
+    setenv("XDG_RUNTIME_DIR", runtime_dir.c_str(), 1);
+    unsetenv("DISPLAY");
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("WAYLAND_SOCKET");
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
+    if (compositor.kind == linux_headless::HeadlessWaylandCompositorKind::kCage) {
+      setenv("WLR_BACKENDS", "headless", 1);
+      setenv("WLR_LIBINPUT_NO_DEVICES", "1", 1);
+      setenv("WLR_HEADLESS_OUTPUTS", "1", 1);
+    }
+    if (!probe.gpu_render_node.empty()) {
+      setenv("WLR_RENDER_DRM_DEVICE", probe.gpu_render_node.c_str(), 1);
+    }
+    return Exec(compositor_args);
+  });
+  if (!started) {
+    return false;
+  }
+
+  bool ready = false;
+  const auto deadline = Clock::now() + 5s;
+  while (!stop_signal && !server.Exited() && Clock::now() < deadline) {
+    if (ProbeWaylandSocket(runtime_dir, socket_name)) {
+      ready = true;
+      break;
+    }
+    std::this_thread::sleep_for(50ms);
+  }
+  if (!ready) {
+    Diagnostic(spdlog::level::warn)
+        << "VKMS Wayland headless compositor (" << compositor.name
+        << ") did not become ready within 5 seconds; falling back to Xvfb\n";
+    server.Stop();
+    return false;
+  }
+
+  ConfigureHeadlessWaylandHardware(runtime_dir, socket_name, probe);
+  Diagnostic(spdlog::level::info)
+      << "CrossDeck hardware-accelerated Wayland+VKMS headless session ready "
+         "(compositor="
+      << compositor.name << ", WAYLAND_DISPLAY=" << socket_name
+      << ", size=" << options.size << ", vkms_card="
+      << (probe.vkms_card_path.empty() ? "configfs/module"
+                                       : probe.vkms_card_path)
+      << ", render_node="
+      << (probe.gpu_render_node.empty() ? "default" : probe.gpu_render_node)
+      << ")\n";
+
+  Child application;
+  if (!application.Start(run, !isatty(STDIN_FILENO))) {
+    if (exit_code_out) *exit_code_out = 1;
+    return true;
+  }
+
+  int result = 1;
+  while (!stop_signal) {
+    if (application.Exited(&result)) {
+      if (exit_code_out) *exit_code_out = result;
+      return true;
+    }
+    if (server.Exited()) {
+      Diagnostic()
+          << "Headless Wayland compositor exited; stopping CrossDeck\n";
+      if (exit_code_out) *exit_code_out = 1;
+      return true;
+    }
+    std::this_thread::sleep_for(50ms);
+  }
+  if (exit_code_out) *exit_code_out = 128 + stop_signal;
+  return true;
+}
+
 int RunHeadless(const Options& options, const std::function<int()>& run) {
+  int wayland_exit_code = 1;
+  if (TryRunHeadlessWaylandVkms(options, run, &wayland_exit_code)) {
+    return wayland_exit_code;
+  }
+
   const std::string xvfb = FindExecutable("Xvfb");
   if (xvfb.empty()) {
     Diagnostic() << "No usable display. Headless mode requires Xvfb; on Debian/Ubuntu "

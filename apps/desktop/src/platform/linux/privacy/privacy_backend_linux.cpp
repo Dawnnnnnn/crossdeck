@@ -102,10 +102,20 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
     }
   }
 
-  PrivacyCapabilities Query() override {
+  PrivacyCapabilities Query() override { return QueryForMode(prefer_display_off_); }
+
+  PrivacyCapabilities QueryForMode(bool display_off) override {
     if (wake_ < 0)
       return {false, false, "Cannot create Linux privacy wake event"};
     if (!StartGuard()) return {false, false, failure_};
+    if (prefer_display_off_ != display_off) {
+      discovered_ = false;
+    }
+    prefer_display_off_ = display_off;
+    if (!Send(display_off ? LinuxPrivacyCommand::prefer_display_off
+                          : LinuxPrivacyCommand::prefer_overlay)) {
+      return {false, false, failure_};
+    }
     if (!Send(LinuxPrivacyCommand::query)) return {false, false, failure_};
     // The first query also serves automatic privacy on the first connection.
     // Bound process startup so an unavailable helper cannot stall the GUI.
@@ -128,6 +138,13 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
               std::string& error) override {
     failure_.clear();
     emergency_ = false;
+    prefer_display_off_ = text.display_off;
+    if (socket_ >= 0 &&
+        !Send(text.display_off ? LinuxPrivacyCommand::prefer_display_off
+                               : LinuxPrivacyCommand::prefer_overlay)) {
+      error = failure_;
+      return false;
+    }
     UpdateText(text);
     if (!failure_.empty()) { error = failure_; return false; }
     const auto command = block_input ? LinuxPrivacyCommand::enable_blocking
@@ -367,6 +384,7 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
   bool recovering_ = false;
   bool recovered_ = true;
   bool emergency_ = false;
+  bool prefer_display_off_ = false;
   int fallback_recovery_attempts_ = 0;
   std::string failure_;
   Clock::time_point last_heartbeat_{};

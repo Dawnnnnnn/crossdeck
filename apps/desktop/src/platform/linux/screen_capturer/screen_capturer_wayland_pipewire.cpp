@@ -7,6 +7,7 @@
 #if CROSSDESK_WAYLAND_BUILD_ENABLED
 
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <display_stream_id.h>
 #include "libyuv.h"
 #include "linux_cursor_shape.h"
+#include "linux_dmabuf_utils.h"
 #include "rd_log.h"
 #include "shared_cursor_state.h"
 
@@ -743,58 +745,26 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
       self->frame_height_ = static_cast<int>(info.size.height);
       self->frame_stride_ = self->frame_width_ * 4;
 
-      uint8_t buffer[1024];
-      spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-      const spa_pod* params[3];
-      uint32_t param_count = 0;
+      const spa_pod_prop* modifier_prop =
+          spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier);
+      self->negotiated_has_modifier_ = modifier_prop != nullptr;
+      self->negotiated_modifier_ =
+          modifier_prop != nullptr ? static_cast<uint64_t>(info.modifier)
+                                   : linux_dmabuf::kDrmFormatModInvalid;
+      self->dmabuf_active_logged_ = false;
 
-      params[param_count++] =
-          reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
-              &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-              CROSSDESK_SPA_PARAM_BUFFERS_BUFFERS,
-              SPA_POD_CHOICE_RANGE_Int(8, 4, 16),
-              CROSSDESK_SPA_PARAM_BUFFERS_BLOCKS, SPA_POD_Int(1),
-              CROSSDESK_SPA_PARAM_BUFFERS_SIZE,
-              SPA_POD_CHOICE_RANGE_Int(
-                  self->frame_stride_ * self->frame_height_,
-                  self->frame_stride_ * self->frame_height_,
-                  self->frame_stride_ * self->frame_height_),
-              CROSSDESK_SPA_PARAM_BUFFERS_STRIDE,
-              SPA_POD_CHOICE_RANGE_Int(self->frame_stride_, self->frame_stride_,
-                                       self->frame_stride_)));
-
-      params[param_count++] =
-          reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
-              &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
-              CROSSDESK_SPA_PARAM_META_TYPE, SPA_POD_Id(SPA_META_Header),
-              CROSSDESK_SPA_PARAM_META_SIZE,
-              SPA_POD_Int(sizeof(struct spa_meta_header))));
-
-      if (self->cursor_metadata_enabled_) {
-        params[param_count++] =
-            reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
-                &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
-                CROSSDESK_SPA_PARAM_META_TYPE, SPA_POD_Id(SPA_META_Cursor),
-                CROSSDESK_SPA_PARAM_META_SIZE,
-                SPA_POD_CHOICE_RANGE_Int(
-                    kCursorMetadataSize,
-                    static_cast<int>(sizeof(struct spa_meta_cursor)),
-                    kCursorMetadataSize)));
+      bool allow_dmabuf = !self->dmabuf_fallback_to_shm_;
+      if (self->negotiated_has_modifier_ &&
+          !linux_dmabuf::IsLinearDmaBufModifier(self->negotiated_modifier_)) {
+        LOG_WARN(
+            "PipeWire negotiated non-linear modifier 0x{:x}; forcing "
+            "MemFd/MemPtr fallback to prevent garbled frames",
+            self->negotiated_modifier_);
+        allow_dmabuf = false;
+        self->dmabuf_fallback_to_shm_ = true;
       }
 
-      if (self->pw_stream_) {
-        const PipeWireDynamicApi* pipewire = GetPipeWireApi();
-        if (pipewire) {
-          const int update_result = pipewire->stream_update_params(
-              self->pw_stream_, params, param_count);
-          LOG_INFO(
-              "PipeWire buffer parameters updated: cursor_metadata={}, "
-              "cursor_meta_max_size={}, result={}",
-              self->cursor_metadata_enabled_,
-              self->cursor_metadata_enabled_ ? kCursorMetadataSize : 0,
-              update_result);
-        }
-      }
+      self->UpdatePipeWireBufferParams(allow_dmabuf);
       self->pipewire_format_ready_.store(true);
 
       int pointer_width =
@@ -811,10 +781,12 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
                                     : 1.0;
       self->UpdateDisplayGeometry(pointer_width, pointer_height);
       LOG_INFO(
-          "PipeWire video format: {}, {}x{} stride={} (pointer space {}x{}, "
-          "scale {:.4f}x{:.4f})",
-          format->name, self->frame_width_,
-          self->frame_height_, self->frame_stride_, pointer_width,
+          "PipeWire video format: {}, {}x{} stride={} modifier_present={} "
+          "modifier=0x{:x} allow_dmabuf={} (pointer space {}x{}, scale "
+          "{:.4f}x{:.4f})",
+          format->name, self->frame_width_, self->frame_height_,
+          self->frame_stride_, self->negotiated_has_modifier_,
+          self->negotiated_modifier_, allow_dmabuf, pointer_width,
           pointer_height, observed_scale_x, observed_scale_y);
     };
     events.remove_buffer = [](void* userdata, pw_buffer* buffer) {
@@ -837,10 +809,14 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
   pipewire_format_ready_.store(false);
   pipewire_stream_start_ms_.store(NowMs());
   pipewire_has_frame_ = false;
+  negotiated_has_modifier_ = false;
+  negotiated_modifier_ = linux_dmabuf::kDrmFormatModInvalid;
+  dmabuf_fallback_to_shm_ = false;
+  dmabuf_active_logged_ = false;
 
-  uint8_t buffer[4096];
+  uint8_t buffer[8192];
   spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-  const spa_pod* params[std::size(kPixelFormats)];
+  const spa_pod* params[std::size(kPixelFormats) * 2];
   int param_count = 0;
   const spa_rectangle fixed_size{
       static_cast<uint32_t>(logical_width_ > 0 ? logical_width_
@@ -854,6 +830,31 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
   // running stream can stall fixed-rate producers or retire the last image.
   const spa_fraction preferred_rate{kVideoFrameRates.back(), 1}, min_rate{0, 1}, max_rate{INT32_MAX, 1};
   if (!relaxed_connect) {
+    // Advertise linear DMA-BUF formats first so compositors that support
+    // CPU-mappable linear DMA-BUFs negotiate them directly; compositors that
+    // only offer tiled/compressed modifiers reject the mandatory modifier pod
+    // and cleanly fall back to the SHM pods immediately below.
+    for (const auto& format : kPixelFormats) {
+      spa_pod_frame obj_frame{};
+      spa_pod_builder_push_object(&builder, &obj_frame, SPA_TYPE_OBJECT_Format,
+                                  SPA_PARAM_EnumFormat);
+      spa_pod_builder_add(
+          &builder, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+          SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+          SPA_FORMAT_VIDEO_format, SPA_POD_Id(format.id), SPA_FORMAT_VIDEO_size,
+          SPA_POD_CHOICE_RANGE_Rectangle(&fixed_size, &min_size, &max_size),
+          SPA_FORMAT_VIDEO_maxFramerate,
+          SPA_POD_CHOICE_RANGE_Fraction(&preferred_rate, &min_rate, &max_rate),
+          0);
+      spa_pod_builder_prop(&builder, SPA_FORMAT_VIDEO_modifier,
+                           SPA_POD_PROP_FLAG_MANDATORY);
+      spa_pod_builder_long(
+          &builder, static_cast<int64_t>(linux_dmabuf::kDrmFormatModLinear));
+      const auto* mod_param = reinterpret_cast<const spa_pod*>(
+          spa_pod_builder_pop(&builder, &obj_frame));
+      if (mod_param) params[param_count++] = mod_param;
+    }
+
     for (const auto& format : kPixelFormats) {
       const auto* param =
           reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
@@ -906,6 +907,65 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
   }
 
   return true;
+}
+
+void ScreenCapturerWayland::UpdatePipeWireBufferParams(bool allow_dmabuf) {
+  if (!pw_stream_) return;
+  const PipeWireDynamicApi* pipewire = GetPipeWireApi();
+  if (!pipewire) return;
+
+  uint8_t buffer[1024];
+  spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+  const spa_pod* params[3];
+  uint32_t param_count = 0;
+
+  const int min_size = frame_stride_ * frame_height_;
+  int32_t data_types =
+      (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
+  if (allow_dmabuf) {
+    data_types |= (1 << SPA_DATA_DmaBuf);
+  }
+
+  // Allow padded GPU strides / buffer sizes when negotiating DMA-BUF while
+  // keeping MemFd and MemPtr available for seamless SHM fallback.
+  params[param_count++] =
+      reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
+          &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+          CROSSDESK_SPA_PARAM_BUFFERS_BUFFERS,
+          SPA_POD_CHOICE_RANGE_Int(8, 4, 16),
+          CROSSDESK_SPA_PARAM_BUFFERS_BLOCKS, SPA_POD_Int(1),
+          CROSSDESK_SPA_PARAM_BUFFERS_SIZE,
+          SPA_POD_CHOICE_RANGE_Int(min_size, min_size, INT32_MAX),
+          CROSSDESK_SPA_PARAM_BUFFERS_STRIDE,
+          SPA_POD_CHOICE_RANGE_Int(frame_stride_, frame_stride_, INT32_MAX),
+          CROSSDESK_SPA_PARAM_BUFFERS_DATA_TYPE, SPA_POD_Int(data_types)));
+
+  params[param_count++] =
+      reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
+          &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+          CROSSDESK_SPA_PARAM_META_TYPE, SPA_POD_Id(SPA_META_Header),
+          CROSSDESK_SPA_PARAM_META_SIZE,
+          SPA_POD_Int(sizeof(struct spa_meta_header))));
+
+  if (cursor_metadata_enabled_) {
+    params[param_count++] =
+        reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
+            &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+            CROSSDESK_SPA_PARAM_META_TYPE, SPA_POD_Id(SPA_META_Cursor),
+            CROSSDESK_SPA_PARAM_META_SIZE,
+            SPA_POD_CHOICE_RANGE_Int(
+                kCursorMetadataSize,
+                static_cast<int>(sizeof(struct spa_meta_cursor)),
+                kCursorMetadataSize)));
+  }
+
+  const int update_result =
+      pipewire->stream_update_params(pw_stream_, params, param_count);
+  LOG_INFO(
+      "PipeWire buffer parameters updated: data_types=0x{:x}, dmabuf={}, "
+      "cursor_metadata={}, cursor_meta_max_size={}, result={}",
+      static_cast<uint32_t>(data_types), allow_dmabuf, cursor_metadata_enabled_,
+      cursor_metadata_enabled_ ? kCursorMetadataSize : 0, update_result);
 }
 
 void ScreenCapturerWayland::CleanupPipeWire() {
@@ -973,6 +1033,10 @@ void ScreenCapturerWayland::CleanupPipeWire() {
   pipewire_format_ready_.store(false);
   pipewire_stream_start_ms_.store(0);
   pipewire_has_frame_ = false;
+  negotiated_has_modifier_ = false;
+  negotiated_modifier_ = linux_dmabuf::kDrmFormatModInvalid;
+  dmabuf_fallback_to_shm_ = false;
+  dmabuf_active_logged_ = false;
   nv12_.clear();
   if (cursor_metadata_enabled_) {
     cursor_id_ = 0;
@@ -1101,8 +1165,19 @@ void ScreenCapturerWayland::HandlePipeWireBuffer() {
   }
 
   if (spa_buffer->n_datas == 0 || !spa_buffer->datas ||
-      !spa_buffer->datas[0].data || !spa_buffer->datas[0].chunk ||
-      !spa_buffer->datas[0].chunk->size) {
+      !spa_buffer->datas[0].chunk || !spa_buffer->datas[0].chunk->size) {
+    requeue();
+    return;
+  }
+  const spa_data& first_data = spa_buffer->datas[0];
+  if ((first_data.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
+    requeue();
+    return;
+  }
+  const bool has_mappable_fd =
+      (first_data.type == SPA_DATA_DmaBuf || first_data.type == SPA_DATA_MemFd) &&
+      first_data.fd >= 0;
+  if (!first_data.data && !has_mappable_fd) {
     requeue();
     return;
   }
@@ -1135,8 +1210,25 @@ void ScreenCapturerWayland::DeliverPendingFrame() {
     return;
   }
   const spa_data& data = buffer->buffer->datas[0];
+  const bool is_dmabuf = data.type == SPA_DATA_DmaBuf;
+  const bool is_memfd = data.type == SPA_DATA_MemFd;
   if (!running_ || pipewire_failed_ || !stream_is_streaming_ || paused_ ||
-      !data.data || !data.chunk) {
+      !data.chunk || (data.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0 ||
+      (!data.data && !((is_dmabuf || is_memfd) && data.fd >= 0))) {
+    requeue();
+    return;
+  }
+
+  if (is_dmabuf && negotiated_has_modifier_ &&
+      !linux_dmabuf::IsLinearDmaBufModifier(negotiated_modifier_)) {
+    if (!dmabuf_fallback_to_shm_) {
+      dmabuf_fallback_to_shm_ = true;
+      LOG_WARN(
+          "Dropping non-linear PipeWire DMA-BUF (modifier=0x{:x}); requesting "
+          "MemFd/MemPtr fallback",
+          negotiated_modifier_);
+      UpdatePipeWireBufferParams(false);
+    }
     requeue();
     return;
   }
@@ -1166,24 +1258,89 @@ void ScreenCapturerWayland::DeliverPendingFrame() {
     return;
   }
 
-  const size_t required_bytes =
-      static_cast<size_t>(stride) * static_cast<size_t>(even_height - 1) +
-      static_cast<size_t>(even_width) * 4u;
   const size_t offset = static_cast<size_t>(data.chunk->offset);
   const size_t chunk_size = static_cast<size_t>(data.chunk->size);
   const size_t maxsize = static_cast<size_t>(data.maxsize);
-  if (offset > maxsize || chunk_size < required_bytes ||
-      maxsize - offset < required_bytes) {
-    LOG_WARN(
-        "Dropping truncated PipeWire frame: offset={} size={} maxsize={} "
-        "required={} ({}x{}, stride={})",
-        offset, chunk_size, maxsize, required_bytes, even_width, even_height,
-        stride);
-    requeue();
-    return;
+
+  const uint8_t* src = nullptr;
+  void* temp_mapped = nullptr;
+  size_t temp_mapped_len = 0;
+  int dmabuf_sync_fd = -1;
+
+  if (data.data) {
+    linux_dmabuf::DmaBufMapPlan plan{};
+    if (!linux_dmabuf::ValidateDmaBufMapRegion(
+            0u, offset, chunk_size, maxsize, 0u, even_width, even_height,
+            stride, 4u, 4096u, &plan)) {
+      LOG_WARN(
+          "Dropping truncated PipeWire frame: offset={} size={} maxsize={} "
+          "({}x{}, stride={})",
+          offset, chunk_size, maxsize, even_width, even_height, stride);
+      requeue();
+      return;
+    }
+    src = static_cast<const uint8_t*>(data.data) + offset;
+    if (is_dmabuf && data.fd >= 0 &&
+        data.fd <= static_cast<int64_t>(std::numeric_limits<int>::max())) {
+      dmabuf_sync_fd = static_cast<int>(data.fd);
+    }
+  } else {
+    if (data.fd < 0 ||
+        data.fd > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+      requeue();
+      return;
+    }
+    const int fd = static_cast<int>(data.fd);
+    const long raw_page_size = sysconf(_SC_PAGESIZE);
+    const size_t page_size =
+        raw_page_size > 0 ? static_cast<size_t>(raw_page_size) : 4096u;
+    size_t fd_size = 0;
+    const off_t seek_end = lseek(fd, 0, SEEK_END);
+    if (seek_end > 0) {
+      fd_size = static_cast<size_t>(seek_end);
+    }
+    linux_dmabuf::DmaBufMapPlan plan{};
+    if (!linux_dmabuf::ValidateDmaBufMapRegion(
+            static_cast<size_t>(data.mapoffset), offset, chunk_size, maxsize,
+            fd_size, even_width, even_height, stride, 4u, page_size, &plan)) {
+      LOG_WARN(
+          "Dropping invalid PipeWire fd frame: type={} mapoffset={} offset={} "
+          "size={} maxsize={} fd_size={} ({}x{}, stride={})",
+          data.type, data.mapoffset, offset, chunk_size, maxsize, fd_size,
+          even_width, even_height, stride);
+      requeue();
+      return;
+    }
+    void* mapped = mmap(nullptr, plan.map_length, PROT_READ, MAP_SHARED, fd,
+                        static_cast<off_t>(plan.map_offset));
+    if (mapped == MAP_FAILED) {
+      const int map_err = errno;
+      if (is_dmabuf && !dmabuf_fallback_to_shm_) {
+        dmabuf_fallback_to_shm_ = true;
+        LOG_WARN(
+            "PipeWire DMA-BUF mmap failed (errno={}); renegotiating "
+            "MemFd/MemPtr fallback",
+            map_err);
+        UpdatePipeWireBufferParams(false);
+      }
+      requeue();
+      return;
+    }
+    temp_mapped = mapped;
+    temp_mapped_len = plan.map_length;
+    src = static_cast<const uint8_t*>(mapped) + plan.pixel_offset;
+    if (is_dmabuf) {
+      dmabuf_sync_fd = fd;
+    }
   }
 
-  const uint8_t* src = static_cast<const uint8_t*>(data.data) + offset;
+  if (is_dmabuf && !dmabuf_active_logged_) {
+    dmabuf_active_logged_ = true;
+    LOG_INFO(
+        "PipeWire receiving linear DMA-BUF frames ({}x{}, stride={}, "
+        "modifier=0x{:x})",
+        even_width, even_height, stride, negotiated_modifier_);
+  }
 
   const auto now = std::chrono::steady_clock::now();
   const auto interval = std::chrono::nanoseconds(1'000'000'000 / fps_.load());
@@ -1196,8 +1353,16 @@ void ScreenCapturerWayland::DeliverPendingFrame() {
   auto* y = nv12_.data();
   auto* uv = y + y_size;
 
-  const int result = format->to_nv12(src, stride, y, even_width, uv, even_width,
-                                     even_width, even_height);
+  int result = -1;
+  {
+    linux_dmabuf::ScopedDmaBufCpuAccess dmabuf_sync(
+        dmabuf_sync_fd, /*read=*/true, /*write=*/false);
+    result = format->to_nv12(src, stride, y, even_width, uv, even_width,
+                             even_width, even_height);
+  }
+  if (temp_mapped) {
+    munmap(temp_mapped, temp_mapped_len);
+  }
   requeue();
   if (result != 0) return;
 

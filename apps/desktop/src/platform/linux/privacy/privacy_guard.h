@@ -25,6 +25,8 @@ enum class LinuxPrivacyCommand : uint8_t {
   allow_local_unlock,
   forbid_local_unlock,
   reset_linear_gamma,
+  prefer_overlay,
+  prefer_display_off,
 };
 
 struct LinuxPrivacyReply {

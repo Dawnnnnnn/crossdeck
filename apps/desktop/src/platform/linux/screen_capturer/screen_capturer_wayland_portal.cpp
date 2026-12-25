@@ -13,6 +13,7 @@
 
 #include "rd_log.h"
 #include "shared_cursor_state.h"
+#include "../input/wayland_ei_client.h"
 
 namespace crossdesk {
 
@@ -168,7 +169,7 @@ struct PortalResponseState {
   DBusMessage* message = nullptr;
 };
 
-DBusHandlerResult HandlePortalResponseSignal(DBusConnection* connection,
+DBusHandlerResult HandlePortalResponseSignal(DBusConnection* /*connection*/,
                                              DBusMessage* message,
                                              void* user_data) {
   auto* state = static_cast<PortalResponseState*>(user_data);
@@ -731,10 +732,24 @@ bool ScreenCapturerWayland::StartPortalSession() {
     return false;
   }
 
+  uint32_t ei_caps = 0u;
+  if (pointer_granted_) {
+    ei_caps |= kEiCapPointer | kEiCapPointerAbsolute | kEiCapButton |
+               kEiCapScroll;
+  }
+  if (keyboard_granted_) {
+    ei_caps |= kEiCapKeyboard;
+  }
+  if (touch_granted_) {
+    ei_caps |= kEiCapTouch;
+  }
+  auto ei_client = TryCreateWaylandEiClientForPortalSession(
+      dbus_connection_, session_handle_, ei_caps);
+
   shared_session_registered_ =
       PublishSharedWaylandPortalSession(SharedWaylandPortalSessionInfo{
           dbus_connection_, session_handle_, portal_stream, pointer_granted_,
-          touch_granted_, keyboard_granted_});
+          touch_granted_, keyboard_granted_, std::move(ei_client)});
   if (!shared_session_registered_) {
     LOG_WARN("Failed to publish shared Wayland portal session");
   }

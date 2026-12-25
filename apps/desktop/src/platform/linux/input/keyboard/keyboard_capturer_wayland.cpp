@@ -13,6 +13,7 @@
 
 #include "linux_evdev_keycode.h"
 #include "rd_log.h"
+#include "wayland_ei_client.h"
 #include "wayland_portal_shared.h"
 
 namespace crossdesk {
@@ -394,9 +395,13 @@ bool PlatformKeyboardCapturer::TryAttachSharedWaylandPortal() {
   CleanupWaylandPortal();
   dbus_connection_ = shared_session.connection;
   wayland_session_handle_ = shared_session.session_handle;
+  wayland_ei_client_ = shared_session.ei_client;
   using_shared_wayland_session_ = true;
   wayland_portal_unavailable_ = false;
-  LOG_INFO("Keyboard controller attached to shared Wayland portal session");
+  LOG_INFO(
+      "Keyboard controller attached to shared Wayland portal session "
+      "(libei={})",
+      wayland_ei_client_ != nullptr);
   return true;
 #else
   return false;
@@ -601,6 +606,9 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
     return false;
   }
 
+  wayland_ei_client_ = TryCreateWaylandEiClientForPortalSession(
+      dbus_connection_, wayland_session_handle_, kEiCapKeyboard);
+
   return true;
 #else
   return false;
@@ -608,6 +616,10 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
 }
 
 void PlatformKeyboardCapturer::CleanupWaylandPortal() {
+  if (!using_shared_wayland_session_ && wayland_ei_client_) {
+    wayland_ei_client_->Disconnect();
+  }
+  wayland_ei_client_.reset();
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
   if (using_shared_wayland_session_) {
     DBusConnection* close_connection = nullptr;
@@ -718,6 +730,11 @@ bool PlatformKeyboardCapturer::NotifyWaylandKeyboardKeysym(int keysym, uint32_t 
 bool PlatformKeyboardCapturer::NotifyWaylandKeyboardKeycode(int keycode,
                                                     uint32_t state) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (keycode >= 0 && wayland_ei_client_ &&
+      wayland_ei_client_->SendKeyboardKey(static_cast<uint32_t>(keycode),
+                                          state == kKeyboardPressed)) {
+    return true;
+  }
   return SendWaylandPortalVoidCall(
       "NotifyKeyboardKeycode", [&](DBusMessageIter* iter) {
         const char* session_handle = wayland_session_handle_.c_str();

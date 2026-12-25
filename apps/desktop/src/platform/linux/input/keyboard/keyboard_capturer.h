@@ -30,6 +30,8 @@ struct xkb_compose_state;
 
 namespace crossdesk {
 
+class WaylandEiClient;
+
 class PlatformKeyboardCapturer final : public KeyboardCapturer {
  public:
   PlatformKeyboardCapturer();
@@ -118,6 +120,7 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   std::chrono::steady_clock::time_point next_wayland_init_attempt_{};
   DBusConnection* dbus_connection_ = nullptr;
   std::string wayland_session_handle_;
+  std::shared_ptr<WaylandEiClient> wayland_ei_client_;
 };
 }  // namespace crossdesk
 #endif

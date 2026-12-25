@@ -8,19 +8,23 @@
 
 #include <atomic>
 #include <cstdint>
-#include <string>
+#include <memory>
 #include <optional>
+#include <string>
 
 struct DBusConnection;
 struct DBusMessageIter;
 
 namespace crossdesk {
 
+class WaylandEiClient;
+
 struct WaylandPortalStream {
   uint32_t id = 0;
   int width = 0;
   int height = 0;
   double absolute_scale = 1.0;
+  std::string mapping_id;
 };
 
 struct SharedWaylandPortalSessionInfo {
@@ -30,6 +34,7 @@ struct SharedWaylandPortalSessionInfo {
   bool pointer_granted = false;
   bool touch_granted = false;
   bool keyboard_granted = false;
+  std::shared_ptr<WaylandEiClient> ei_client;
 };
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
@@ -55,6 +60,11 @@ class WaylandPortalClosedWatch {
 std::optional<uint32_t> AvailableWaylandDeviceTypes(DBusConnection* connection);
 uint32_t WaylandPointerDeviceTypes(DBusConnection* connection);
 uint32_t WaylandRemoteDesktopDeviceTypes(DBusConnection* connection);
+int ConnectWaylandPortalToEIS(DBusConnection* connection,
+                              const std::string& session_handle);
+std::shared_ptr<WaylandEiClient> TryCreateWaylandEiClientForPortalSession(
+    DBusConnection* connection, const std::string& session_handle,
+    uint32_t requested_caps);
 bool PublishSharedWaylandPortalSession(
     const SharedWaylandPortalSessionInfo& info);
 bool AcquireSharedWaylandPortalSession(bool require_pointer,

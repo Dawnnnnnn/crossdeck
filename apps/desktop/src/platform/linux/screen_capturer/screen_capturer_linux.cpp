@@ -527,6 +527,7 @@ bool ScreenCapturerLinux::TryFallbackToDrm(bool show_cursor) {
 #if defined(CROSSDESK_HAS_DRM) && CROSSDESK_HAS_DRM
   return StartFallback(std::make_unique<ScreenCapturerDrm>(), BackendType::kDrm, "DRM", show_cursor);
 #else
+  (void)show_cursor;
   return false;
 #endif
 }
@@ -548,6 +549,7 @@ bool ScreenCapturerLinux::TryFallbackToWayland(bool show_cursor) {
   return StartFallback(std::make_unique<ScreenCapturerWayland>(on_wayland_share_ended_),
                        BackendType::kWayland, "Wayland", show_cursor);
 #else
+  (void)show_cursor;
   return false;
 #endif
 }

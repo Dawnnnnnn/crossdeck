@@ -18,6 +18,7 @@
 
 #include "platform.h"
 #include "rd_log.h"
+#include "wayland_ei_client.h"
 #include "wayland_portal_shared.h"
 
 namespace crossdesk {
@@ -241,7 +242,7 @@ struct PortalResponseState {
   DBusMessage* message = nullptr;
 };
 
-DBusHandlerResult HandlePortalResponseSignal(DBusConnection* connection,
+DBusHandlerResult HandlePortalResponseSignal(DBusConnection* /*connection*/,
                                              DBusMessage* message,
                                              void* user_data) {
   auto* state = static_cast<PortalResponseState*>(user_data);
@@ -438,6 +439,8 @@ bool PlatformMouseController::InitWaylandPortal() {
         wayland_portal_space_width_ = shared_session.stream.width;
         wayland_portal_space_height_ = shared_session.stream.height;
         wayland_absolute_scale_ = shared_session.stream.absolute_scale;
+        wayland_mapping_id_ = shared_session.stream.mapping_id;
+        wayland_ei_client_ = shared_session.ei_client;
         last_display_index_ = -1;
         logged_wayland_display_info_ = false;
         last_logged_wayland_stream_ = 0;
@@ -447,9 +450,9 @@ bool PlatformMouseController::InitWaylandPortal() {
         using_shared_wayland_session_ = true;
         LOG_INFO(
             "Mouse controller attached to shared Wayland portal session, "
-            "stream_id={}, portal_space={}x{}",
+            "stream_id={}, portal_space={}x{}, libei={}",
             wayland_absolute_stream_id_, wayland_portal_space_width_,
-            wayland_portal_space_height_);
+            wayland_portal_space_height_, wayland_ei_client_ != nullptr);
         return true;
       };
 
@@ -720,6 +723,7 @@ bool PlatformMouseController::InitWaylandPortal() {
         wayland_portal_space_width_ = stream.width;
         wayland_portal_space_height_ = stream.height;
         wayland_absolute_scale_ = stream.absolute_scale;
+        wayland_mapping_id_ = stream.mapping_id;
         wayland_absolute_disabled_logged_ = false;
         LOG_INFO("Wayland mouse absolute stream id={}, portal_space={}x{}",
                  wayland_absolute_stream_id_, wayland_portal_space_width_,
@@ -743,6 +747,10 @@ bool PlatformMouseController::InitWaylandPortal() {
     return false;
   }
 
+  wayland_ei_client_ = TryCreateWaylandEiClientForPortalSession(
+      dbus_connection_, wayland_session_handle_,
+      kEiCapPointer | kEiCapPointerAbsolute | kEiCapButton | kEiCapScroll);
+
   last_display_index_ = -1;
   logged_wayland_display_info_ = false;
   last_logged_wayland_stream_ = 0;
@@ -757,6 +765,11 @@ bool PlatformMouseController::InitWaylandPortal() {
 
 void PlatformMouseController::CleanupWaylandPortal() {
   wayland_touch_granted_ = false;
+  if (!using_shared_wayland_session_ && wayland_ei_client_) {
+    wayland_ei_client_->Disconnect();
+  }
+  wayland_ei_client_.reset();
+  wayland_mapping_id_.clear();
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
   if (using_shared_wayland_session_) {
     DBusConnection* close_connection = nullptr;
@@ -852,6 +865,18 @@ int PlatformMouseController::SendWaylandMouseCommand(const Mouse& mouse, int dis
       const bool moved = dx != 0.0 || dy != 0.0;
       if (known && !moved && !require_absolute) return 0;
 
+      // Prefer low-latency libei EIS direct injection over per-packet D-Bus
+      // RPC when the compositor supports ConnectToEIS.
+      if (wayland_ei_client_ &&
+          wayland_ei_client_->SendPointerMotionAbsolute(
+              mouse.x, mouse.y, wayland_mapping_id_, width, height)) {
+        last_display_index_ = display_index;
+        last_wayland_x_ = x;
+        last_wayland_y_ = y;
+        wayland_absolute_disabled_logged_ = false;
+        return 0;
+      }
+
       // Mutter expects stream pixels, but the portal rejects coordinates
       // outside its logical bounds. From the closest legal pixel, relative
       // motion uses logical units and reaches the remainder of the same
@@ -925,6 +950,9 @@ int PlatformMouseController::SendWaylandMouseCommand(const Mouse& mouse, int dis
 
 bool PlatformMouseController::NotifyWaylandPointerMotion(double dx, double dy) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (wayland_ei_client_ && wayland_ei_client_->SendPointerMotion(dx, dy)) {
+    return true;
+  }
   return SendWaylandPortalVoidCall(
       "NotifyPointerMotion", [&](DBusMessageIter* iter) {
         const char* session_handle = wayland_session_handle_.c_str();
@@ -972,6 +1000,8 @@ bool PlatformMouseController::InjectWaylandTouch(const std::vector<TouchContact>
   }
   return true;
 #else
+  (void)frame;
+  (void)display;
   return false;
 #endif
 }
@@ -1000,6 +1030,11 @@ bool PlatformMouseController::NotifyWaylandPointerMotionAbsolute(uint32_t stream
 
 bool PlatformMouseController::NotifyWaylandPointerButton(int button, uint32_t state) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (button >= 0 && wayland_ei_client_ &&
+      wayland_ei_client_->SendPointerButton(static_cast<uint32_t>(button),
+                                            state == kPointerPressed)) {
+    return true;
+  }
   return SendWaylandPortalVoidCall(
       "NotifyPointerButton", [&](DBusMessageIter* iter) {
         const char* session_handle = wayland_session_handle_.c_str();
@@ -1021,6 +1056,13 @@ bool PlatformMouseController::NotifyWaylandPointerButton(int button, uint32_t st
 bool PlatformMouseController::NotifyWaylandPointerAxisDiscrete(uint32_t axis,
                                                        int32_t steps) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (wayland_ei_client_) {
+    const int32_t x_steps = axis == kPointerAxisHorizontal ? steps : 0;
+    const int32_t y_steps = axis == kPointerAxisVertical ? steps : 0;
+    if (wayland_ei_client_->SendPointerScrollDiscrete(x_steps, y_steps)) {
+      return true;
+    }
+  }
   return SendWaylandPortalVoidCall(
       "NotifyPointerAxisDiscrete", [&](DBusMessageIter* iter) {
         const char* session_handle = wayland_session_handle_.c_str();
