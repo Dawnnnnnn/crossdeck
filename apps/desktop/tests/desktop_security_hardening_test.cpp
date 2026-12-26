@@ -27,11 +27,13 @@
 #include "common/desktop_automation.h"
 #include "common/private_file.h"
 #include "config_center/config_center.h"
+#include "config_center/video_quality_preset.h"
 #include "features/devices/port_forward_ssh_launcher.h"
 #include "platform/autostart_backend.h"
 #include "platform/window_drag.h"
 #include "runtime/device_login.h"
 #include "runtime/port_forward_runtime.h"
+#include "runtime/privacy_control_state.h"
 #include "runtime/privacy_session_policy.h"
 #include "runtime/remote_app_runtime.h"
 #include "runtime/trusted_devices.h"
@@ -707,6 +709,18 @@ bool TestConfigCenterUpdateMirrorAndHudStyle() {
       ok &= Expect(reloaded.GetKeepAwakeMode() == crossdesk::KeepAwakeMode::off &&
                        reloaded.IsWaylandNoticeSuppressed(),
                    "persisted keep_awake=off and wayland_notice_suppressed=true must reload");
+    }
+    // Legacy stutter_hint_suppressed key must be cleaned out on RepairFile load.
+    {
+      std::ofstream out(ini_path, std::ios::binary | std::ios::trunc);
+      out << "[Settings]\nstutter_hint_suppressed = true\n";
+    }
+    {
+      ConfigCenter cleaned(ini_path, ConfigCenter::LoadMode::RepairFile);
+      std::ifstream in(ini_path, std::ios::binary);
+      const std::string content((std::istreambuf_iterator<char>(in)), {});
+      ok &= Expect(content.find("stutter_hint_suppressed") == std::string::npos,
+                   "ConfigCenter::Load must remove legacy stutter_hint_suppressed key");
     }
     std::filesystem::remove(ini_path, ec);
   }
@@ -2513,6 +2527,92 @@ bool TestWindowsPrivateFileLegacyAclPolicyAndDiagnostics() {
   return ok;
 }
 
+bool TestUx3QualityPresetsAndPrivacyControlState() {
+  using namespace crossdesk;
+  bool ok = true;
+
+  // 1. VideoQualityPreset removes LowBandwidth (4) and migrates it to SmartBalanced (0)
+  //    with MaintainResolution (1) while keeping Custom == 5.
+  {
+    ok &= Expect(NormalizeVideoQualityPreset(kLegacyLowBandwidthPresetValue) ==
+                     VideoQualityPreset::SmartBalanced &&
+                 NormalizeVideoQualityPreset(0) == VideoQualityPreset::SmartBalanced &&
+                 NormalizeVideoQualityPreset(1) == VideoQualityPreset::OfficeText &&
+                 NormalizeVideoQualityPreset(2) == VideoQualityPreset::CinemaOriginal &&
+                 NormalizeVideoQualityPreset(3) == VideoQualityPreset::Esports &&
+                 NormalizeVideoQualityPreset(5) == VideoQualityPreset::Custom &&
+                 static_cast<int>(VideoQualityPreset::Custom) == 5,
+                 "legacy LowBandwidth(4) must map to SmartBalanced while preserving Custom(5)");
+
+    VideoQualityPresetContext ctx{};
+    ctx.extended_quality_supported = true;
+    ctx.true_color_444_supported = false;
+    const auto migrated = ResolveVideoQualityPreset(
+        NormalizeVideoQualityPreset(kLegacyLowBandwidthPresetValue), ctx);
+    ok &= Expect(migrated.quality == 2 && migrated.frame_rate_index == 1 &&
+                     migrated.adaptation_policy == 1 && !migrated.prefer_true_color_444,
+                 "resolved legacy LowBandwidth(4) must produce SmartBalanced + MaintainResolution(1)");
+
+    ok &= Expect(InferVideoQualityPreset(2, 1, 1, false, false, 1, ctx) ==
+                     VideoQualityPreset::SmartBalanced &&
+                 InferVideoQualityPreset(0, 0, 2, false, false, 0, ctx) ==
+                     VideoQualityPreset::Custom,
+                 "old low-bandwidth tuple {0,30fps,balanced} must no longer infer LowBandwidth");
+  }
+
+  // 2. PrivacyControlState (3A): no 5s heartbeat timeout grey-out; stale heartbeat
+  //    triggers silent needs_query while preserving confirmed On state; explicit
+  //    host unsupported/failed or command timeout still marks unsupported.
+  {
+    PrivacyStatus on_status{};
+    on_status.state = PrivacyState::on;
+    on_status.supported = true;
+    on_status.overlay_active = true;
+    on_status.remote_paused = false;
+
+    auto st = GetPrivacyControlState(on_status, /*received=*/true,
+                                     /*command_pending=*/false,
+                                     /*status_age_ms=*/2000, /*command_age_ms=*/0);
+    ok &= Expect(st.enabled && st.active && st.can_lock && !st.unsupported && !st.needs_query,
+                 "fresh on privacy status must stay enabled without query");
+
+    // 3.5s, 6s, and 15s without heartbeat: keep confirmed enabled state and request silent query.
+    for (uint64_t age : {3500ull, 6000ull, 15000ull}) {
+      st = GetPrivacyControlState(on_status, true, false, age, 0);
+      ok &= Expect(st.enabled && st.active && st.can_lock && !st.unsupported && st.needs_query,
+                   "stale privacy heartbeat must keep confirmed state and set needs_query instead of marking unsupported");
+    }
+
+    // Explicit host unsupported -> unsupported=true, can_lock=false.
+    PrivacyStatus unsup{};
+    unsup.state = PrivacyState::unsupported;
+    unsup.supported = false;
+    st = GetPrivacyControlState(unsup, true, false, 100, 0);
+    ok &= Expect(st.unsupported && !st.can_lock && !st.enabled,
+                 "explicit host unsupported status must disable privacy control");
+
+    // Explicit host failure -> unsupported=true, can_lock=false.
+    PrivacyStatus failed{};
+    failed.state = PrivacyState::failed;
+    failed.supported = true;
+    st = GetPrivacyControlState(failed, true, false, 100, 0);
+    ok &= Expect(st.unsupported && !st.can_lock && !st.enabled,
+                 "explicit host failure must mark privacy control unsupported");
+
+    // Command timeout (>15s while command_pending) -> unsupported=true.
+    st = GetPrivacyControlState(on_status, true, true, 100, kPrivacyCommandTimeoutMs + 1);
+    ok &= Expect(st.unsupported, "command timeout must still surface unsupported");
+
+    // Initial state without received status requests silent query without greying out.
+    PrivacyStatus empty{};
+    st = GetPrivacyControlState(empty, false, false, 0, 0);
+    ok &= Expect(!st.unsupported && st.needs_query,
+                 "initial unreceived privacy state must trigger query without false unsupported");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2528,6 +2628,7 @@ int main() {
   ok &= TestRemoteAppRuntimeSecurityPolicy();
   ok &= TestWindowsCredentialCacheAndMissingPathStatus();
   ok &= TestWindowsPrivateFileLegacyAclPolicyAndDiagnostics();
+  ok &= TestUx3QualityPresetsAndPrivacyControlState();
 #if !defined(_WIN32)
   ok &= TestMacOsVaultHardeningAndIssue5Recovery();
 #endif

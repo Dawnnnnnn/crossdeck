@@ -5,6 +5,7 @@
 #include <remote_action.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <nlohmann/json.hpp>
 #include <shared_mutex>
@@ -16,6 +17,7 @@
 #include "interactive_desktop.h"
 #include "desktop_transition_policy.h"
 #include "interactive_state.h"
+#include "platform/windows/unlock/windows_unlock.h"
 #include "service_host.h"
 #include "unattended_config.h"
 #include "rdp_session_handoff.h"
@@ -29,10 +31,18 @@ struct WindowsServiceInteractiveStatus {
   bool session_mismatch = false;
   bool sas_secure_desktop_grace_active = false;
   bool consent_ui_visible = false;
+  bool session_locked = false;
   unsigned int error_code = 0;
   std::string interactive_stage;
   std::string error;
 };
+
+void CopyFixed(char *dst, size_t cap, std::string_view src) {
+  if (!dst || cap == 0) return;
+  const size_t n = (std::min)(src.size(), cap - 1);
+  if (n > 0) std::memcpy(dst, src.data(), n);
+  dst[n] = '\0';
+}
 
 constexpr uint32_t kWindowsServiceStatusIntervalMs = 250;
 constexpr uint32_t kWindowsServiceSasSecureDesktopGraceMs = 2000;
@@ -87,6 +97,7 @@ bool ParseWindowsServiceInteractiveStatus(const std::string& response,
   status->sas_secure_desktop_grace_active =
       json.value("sas_secure_desktop_grace_active", false);
   status->consent_ui_visible = json.value("consent_ui_visible", false);
+  status->session_locked = json.value("session_locked", false);
 
   if (ShouldNormalizeUnlockToUserDesktop(
           json.value("interactive_lock_screen_visible", false),
@@ -310,6 +321,73 @@ void GuiRuntime::HandleWindowsServiceIntegration() {
                                        control_data_label_.c_str());
     if (ret != 0) LOG_WARN("Windows service status send failed, ret={}", ret);
   }
+
+  // Publish real-time screen_lock_status while strictly excluding UAC-only prompts
+  // (consent_ui_visible && !session_locked). When the local service is unavailable,
+  // degrade to 1s WTS ConsoleLocked() polling.
+  const auto lock_now = std::chrono::steady_clock::now();
+  bool should_sample_lock = status.available;
+  if (!should_sample_lock) {
+    bool initialized = false;
+    {
+      std::lock_guard lock(host_screen_lock_mutex_);
+      initialized = host_screen_lock_initialized_;
+    }
+    if (!initialized ||
+        last_host_screen_lock_poll_ == std::chrono::steady_clock::time_point{} ||
+        (lock_now - last_host_screen_lock_poll_) >= std::chrono::seconds(1)) {
+      should_sample_lock = true;
+    }
+  }
+  if (should_sample_lock) {
+    last_host_screen_lock_poll_ = lock_now;
+    const bool uac_only =
+        status.available && status.consent_ui_visible && !status.session_locked;
+    bool real_locked = false;
+    if (status.available) {
+      real_locked = !uac_only && !user_desktop_recovered &&
+                    (status.session_locked ||
+                     broadcast_status.interactive_stage == "lock-screen");
+    } else {
+      const bool consent_ui = windows_consent_ui_.load(std::memory_order_relaxed);
+      real_locked = !consent_ui && !user_desktop_recovered &&
+                    windows_unlock::ConsoleLocked();
+    }
+
+    ScreenLockStatusAction lock_status{};
+    lock_status.locked = real_locked;
+    CopyFixed(lock_status.platform, sizeof(lock_status.platform), "windows");
+    if (real_locked) {
+      const auto console = windows_unlock::CurrentLock();
+      const auto provider =
+          windows_unlock::QueryUnlockProviderInfo(/*probe_service=*/status.available);
+      const bool pwd_ok =
+          console.password_supported || provider.PasswordUnlockAvailable();
+      const bool pin_ok =
+          console.pin_supported || provider.pin_unlock_supported;
+      lock_status.password_supported = pwd_ok;
+      lock_status.pin_supported = pin_ok;
+      lock_status.unlockable = (pwd_ok || pin_ok) && (console.pid != 0);
+      lock_status.default_mode =
+          windows_unlock::ResolveEffectiveDefaultUnlockMode(
+              provider.default_mode, pwd_ok, pin_ok) ==
+                  windows_unlock::UnlockMode::pin
+              ? 1
+              : 0;
+      lock_status.cooldown_remaining_ms = static_cast<uint32_t>(
+          (std::min<uint64_t>)(provider.cooldown_remaining_ms, UINT32_MAX));
+      if (!pwd_ok && !pin_ok) {
+        CopyFixed(lock_status.reason, sizeof(lock_status.reason),
+                  "provider_unavailable");
+      } else if (console.pid == 0) {
+        CopyFixed(lock_status.reason, sizeof(lock_status.reason),
+                  "logon_ui_pending");
+      } else if (lock_status.cooldown_remaining_ms > 0) {
+        CopyFixed(lock_status.reason, sizeof(lock_status.reason), "cooldown");
+      }
+    }
+    PublishHostScreenLockStatus(lock_status);
+  }
 #endif
 }
 
@@ -318,6 +396,12 @@ void GuiRuntime::ResetLocalWindowsServiceState(bool clear_pending_sas) {
   windows_rdp_handoff_allowed_->store(false, std::memory_order_relaxed);
   if (windows_service_worker_) windows_service_worker_->Reset();
   last_windows_service_status_tick_ = 0;
+  last_host_screen_lock_poll_ = {};
+  {
+    std::lock_guard lock(host_screen_lock_mutex_);
+    host_screen_lock_initialized_ = false;
+    host_screen_lock_status_ = {};
+  }
   if (clear_pending_sas) {
     pending_windows_service_sas_.store(false, std::memory_order_relaxed);
   }

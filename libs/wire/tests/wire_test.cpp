@@ -54,7 +54,8 @@ int main() {
                    static_cast<int>(crossdesk::ControlType::gamepad_rumble) == 33 &&
                    static_cast<int>(crossdesk::ControlType::gamepad_host_status) == 34 &&
                    static_cast<int>(crossdesk::ControlType::extended_display_command) == 35 &&
-                   static_cast<int>(crossdesk::ControlType::extended_display_status) == 36,
+                   static_cast<int>(crossdesk::ControlType::extended_display_status) == 36 &&
+                   static_cast<int>(crossdesk::ControlType::screen_lock_status) == 37,
                "ControlType wire values changed");
   ok &= Expect(static_cast<int>(crossdesk::RemoteCursorShape::default_cursor) ==
                        0 &&
@@ -3412,6 +3413,94 @@ int main() {
                       .has_value() &&
                      !crossdesk::ParseVersionInfoJSON(deep_manifest).has_value(),
                  "deeply nested update manifest must be rejected");
+  }
+
+  // ScreenLockStatusAction (ControlType::screen_lock_status == 37) roundtrip & validation.
+  {
+    crossdesk::RemoteAction win_lock{};
+    win_lock.type = crossdesk::ControlType::screen_lock_status;
+    win_lock.screen_lock_st.locked = true;
+    win_lock.screen_lock_st.unlockable = true;
+    win_lock.screen_lock_st.password_supported = true;
+    win_lock.screen_lock_st.pin_supported = true;
+    win_lock.screen_lock_st.default_mode = 1;
+    win_lock.screen_lock_st.cooldown_remaining_ms = 15000;
+    win_lock.screen_lock_st.revision = 42;
+    std::strcpy(win_lock.screen_lock_st.platform, "windows");
+    std::strcpy(win_lock.screen_lock_st.reason, "cooldown");
+
+    const std::string encoded = win_lock.to_json();
+    crossdesk::RemoteAction decoded{};
+    ok &= Expect(!encoded.empty() && decoded.from_json(encoded) &&
+                     decoded.type == crossdesk::ControlType::screen_lock_status &&
+                     decoded.screen_lock_st.locked &&
+                     decoded.screen_lock_st.unlockable &&
+                     decoded.screen_lock_st.password_supported &&
+                     decoded.screen_lock_st.pin_supported &&
+                     decoded.screen_lock_st.default_mode == 1 &&
+                     decoded.screen_lock_st.cooldown_remaining_ms == 15000 &&
+                     decoded.screen_lock_st.revision == 42 &&
+                     std::string(decoded.screen_lock_st.platform) == "windows" &&
+                     std::string(decoded.screen_lock_st.reason) == "cooldown",
+                 "ScreenLockStatusAction Windows full roundtrip failed");
+
+    // Minimal backward-compatible payload with only required "locked" field.
+    crossdesk::RemoteAction minimal{};
+    ok &= Expect(minimal.from_json(
+                     R"({"type":37,"screen_lock_status":{"locked":true}})") &&
+                     minimal.type == crossdesk::ControlType::screen_lock_status &&
+                     minimal.screen_lock_st.locked &&
+                     !minimal.screen_lock_st.unlockable &&
+                     !minimal.screen_lock_st.password_supported &&
+                     !minimal.screen_lock_st.pin_supported &&
+                     minimal.screen_lock_st.default_mode == 0 &&
+                     minimal.screen_lock_st.cooldown_remaining_ms == 0 &&
+                     minimal.screen_lock_st.revision == 0 &&
+                     minimal.screen_lock_st.platform[0] == '\0' &&
+                     minimal.screen_lock_st.reason[0] == '\0',
+                 "ScreenLockStatusAction minimal payload defaults mismatch");
+
+    // macOS / Linux non-unlockable reason roundtrip.
+    crossdesk::RemoteAction mac_lock{};
+    mac_lock.type = crossdesk::ControlType::screen_lock_status;
+    mac_lock.screen_lock_st.locked = true;
+    mac_lock.screen_lock_st.unlockable = false;
+    mac_lock.screen_lock_st.revision = 7;
+    std::strcpy(mac_lock.screen_lock_st.platform, "macos");
+    std::strcpy(mac_lock.screen_lock_st.reason, "no_accessibility");
+    crossdesk::RemoteAction mac_decoded{};
+    ok &= Expect(mac_decoded.from_json(mac_lock.to_json()) &&
+                     mac_decoded.screen_lock_st.locked &&
+                     !mac_decoded.screen_lock_st.unlockable &&
+                     std::string(mac_decoded.screen_lock_st.platform) == "macos" &&
+                     std::string(mac_decoded.screen_lock_st.reason) == "no_accessibility",
+                 "ScreenLockStatusAction macOS no_accessibility roundtrip failed");
+
+    // Long platform/reason within wire cap safely clamp with NUL termination.
+    crossdesk::RemoteAction clamped{};
+    ok &= Expect(
+        clamped.from_json(
+            R"({"type":37,"screen_lock_status":{"locked":true,"platform":"12345678901234567890","reason":"12345678901234567890123456789012345"}})") &&
+            std::string(clamped.screen_lock_st.platform) == "123456789012345" &&
+            std::string(clamped.screen_lock_st.reason) ==
+                "1234567890123456789012345678901",
+        "ScreenLockStatusAction must safely clamp bounded platform/reason strings");
+
+    // Malformed payloads must be rejected cleanly.
+    crossdesk::RemoteAction bad{};
+    const std::string huge_str(257, 'a');
+    ok &= Expect(
+        !bad.from_json(R"({"type":37})") &&
+            !bad.from_json(R"({"type":37,"screen_lock_status":{}})") &&
+            !bad.from_json(R"({"type":37,"screen_lock_status":{"locked":"true"}})") &&
+            !bad.from_json(R"({"type":37,"screen_lock_status":{"locked":true,"default_mode":2}})") &&
+            !bad.from_json(R"({"type":37,"screen_lock_status":{"locked":true,"cooldown_remaining_ms":-1}})") &&
+            !bad.from_json(R"({"type":37,"screen_lock_status":{"locked":true,"platform":123}})") &&
+            !bad.from_json(R"({"type":37,"screen_lock_status":{"locked":true,"platform":")" +
+                           huge_str + R"("}})") &&
+            !bad.from_json(R"({"type":37,"screen_lock_status":{"locked":true,"reason":")" +
+                           huge_str + R"("}})"),
+        "malformed ScreenLockStatusAction payloads must be rejected");
   }
   return ok ? 0 : 1;
 }

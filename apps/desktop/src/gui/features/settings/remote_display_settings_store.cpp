@@ -6,6 +6,7 @@
 #include <display_resolution_preferences.h>
 
 #include "common/private_file.h"
+#include "config_center/video_quality_preset.h"
 
 namespace crossdesk {
 namespace {
@@ -81,6 +82,11 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
       if (!device.empty() && ReadDisplayResolutionPreferences(values, preferences))
         resolutions_.emplace(device, std::move(preferences));
     }
+    bool migrated_low_bandwidth = false;
+    const bool already_migrated =
+        json.contains("low_bandwidth_migrated") &&
+        json.at("low_bandwidth_migrated").is_boolean() &&
+        json.at("low_bandwidth_migrated").get<bool>();
     const auto video = json.find("video_settings");
     if (video != json.end() && video->is_object()) {
       for (const auto &[device, value] : video->items()) {
@@ -97,6 +103,13 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
         if (settings.quality >= kMinVideoQuality &&
             settings.quality <= kMaxVideoQuality &&
             ValidVideoSettings(settings)) {
+          if (!already_migrated && settings.quality == 0 &&
+              settings.frame_rate == 30 && settings.preference != 1) {
+            settings.quality = 2;
+            settings.frame_rate = 60;
+            settings.preference = 1;
+            migrated_low_bandwidth = true;
+          }
           video_.emplace(device, settings);
         }
       }
@@ -133,7 +146,22 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
         }
         int parsed_preset = 0;
         if (ReadBoundedInt(value, "quality_preset", 0, 5, &parsed_preset)) {
-          saved.quality_preset = parsed_preset;
+          if (parsed_preset == kLegacyLowBandwidthPresetValue) {
+            saved.quality_preset =
+                static_cast<int>(VideoQualityPreset::SmartBalanced);
+            auto video_it = video_.find(device);
+            if (video_it != video_.end() &&
+                (video_it->second.quality == 0 ||
+                 video_it->second.preference != 1)) {
+              video_it->second.quality = 2;
+              video_it->second.frame_rate = 60;
+              video_it->second.preference = 1;
+            }
+            migrated_low_bandwidth = true;
+          } else {
+            saved.quality_preset =
+                static_cast<int>(NormalizeVideoQualityPreset(parsed_preset));
+          }
         }
       }
     }
@@ -208,6 +236,9 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
         extended_displays_.emplace(device,
                                    SanitizeExtendedDisplayPreferences(parsed));
       }
+    }
+    if (migrated_low_bandwidth) {
+      (void)Save(resolutions_, video_, toolbars_, extended_displays_);
     }
     return true;
   } catch (const std::exception &) {
@@ -383,12 +414,18 @@ std::optional<int> RemoteDisplaySettingsStore::GetQualityPreset(
 
 bool RemoteDisplaySettingsStore::RememberQualityPreset(
     const std::string &device, int preset) {
-  if (device.empty() || preset < 0 || preset > 5) return false;
+  if (device.empty() || preset < kMinVideoQualityPreset ||
+      preset > kMaxVideoQualityPreset) {
+    return false;
+  }
+  const int normalized = static_cast<int>(NormalizeVideoQualityPreset(preset));
   std::lock_guard lock(mutex_);
   const auto it = toolbars_.find(device);
-  if (it != toolbars_.end() && it->second.quality_preset == preset) return true;
+  if (it != toolbars_.end() && it->second.quality_preset == normalized) {
+    return true;
+  }
   auto updated = toolbars_;
-  updated[device].quality_preset = preset;
+  updated[device].quality_preset = normalized;
   if (!Save(resolutions_, video_, updated, extended_displays_)) return false;
   toolbars_ = std::move(updated);
   return true;
@@ -441,7 +478,9 @@ bool RemoteDisplaySettingsStore::Save(
     const ExtendedDisplays &extended_displays) const {
   if (path_.empty()) return false;
   try {
-    nlohmann::json json{{"version", 1}, {"devices", nlohmann::json::object()}};
+    nlohmann::json json{{"version", 1},
+                        {"low_bandwidth_migrated", true},
+                        {"devices", nlohmann::json::object()}};
     for (const auto &[id, saved] : resolutions)
       json["devices"][id] = DisplayResolutionPreferencesJson(saved);
     for (const auto &[id, settings] : video)

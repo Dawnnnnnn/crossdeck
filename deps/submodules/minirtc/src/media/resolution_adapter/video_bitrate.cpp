@@ -41,6 +41,15 @@ int EffectivePixels(MiniRtcVideoQuality quality, int width, int height) {
   return static_cast<int>(std::min<int64_t>(limit, int64_t(width) * height));
 }
 
+int MinAdaptivePixels(MiniRtcVideoContentType content_type, int max_pixels) {
+  if (max_pixels <= 0) return 0;
+  const int floor_pixels =
+      content_type == MiniRtcVideoContentTypeScreenContent
+          ? kMinScreenResolutionPixels
+          : (kTiers.front().width * kTiers.front().height);
+  return std::min(floor_pixels, max_pixels);
+}
+
 double ScreenScale(int fps) {
   const double cadence = std::clamp(fps, 1, kMaxVideoFrameRate) / 60.0;
   return 1000.0 * (cadence <= 1 ? cadence : std::sqrt(cadence));

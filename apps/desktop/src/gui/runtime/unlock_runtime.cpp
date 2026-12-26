@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 
 #include "signal_server_settings.h"
 #ifdef _WIN32
@@ -35,6 +36,22 @@ const char* SubmitFailureNotice(const unlock::Offer& offer, bool is_pin = false)
   if (offer.IsLinux()) return "无法提交 Linux 密码。";
   return "无法提交 Windows 密码。";
 }
+bool IsHexNonce64(std::string_view value) {
+  return value.size() == 64 &&
+         value.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+const char* UnlockTypeForPlatform(std::string_view platform,
+                                  HostPlatform fallback_platform,
+                                  const unlock::Offer& last_offer) {
+  if (platform == "macos") return unlock::kMacosType;
+  if (platform == "linux") return unlock::kLinuxType;
+  if (platform == "windows") return unlock::kWindowsType;
+  if (fallback_platform == HostPlatform::MacOS) return unlock::kMacosType;
+  if (fallback_platform == HostPlatform::Linux) return unlock::kLinuxType;
+  if (fallback_platform == HostPlatform::Windows) return unlock::kWindowsType;
+  if (!last_offer.account.empty()) return last_offer.MessageType();
+  return unlock::kWindowsType;
+}
 std::string Route(const PeerEventHandler& events, const ConfigCenter& config,
                   const std::string& host_id) {
   if (events.IsDirect()) {
@@ -52,6 +69,17 @@ uint64_t RemainingCooldownMs(uint64_t recorded_ms, Clock::time_point received_at
   if (elapsed <= 0) return recorded_ms;
   const uint64_t elapsed_u64 = static_cast<uint64_t>(elapsed);
   return elapsed_u64 >= recorded_ms ? 0 : (recorded_ms - elapsed_u64);
+}
+bool HasConsumedNonce(const unlock::Viewer& state, const std::string& nonce) {
+  return std::find(state.consumed_nonces.begin(), state.consumed_nonces.end(), nonce) !=
+         state.consumed_nonces.end();
+}
+void RecordConsumedNonce(unlock::Viewer& state, const std::string& nonce) {
+  if (HasConsumedNonce(state, nonce)) return;
+  if (state.consumed_nonces.size() >= 64) {
+    state.consumed_nonces.pop_front();
+  }
+  state.consumed_nonces.push_back(nonce);
 }
 }  // namespace
 
@@ -85,8 +113,15 @@ void GuiRuntime::TickSessionUnlock() {
         if (now < state.unlock->next_check) continue;
         state.unlock->next_check = now + std::chrono::milliseconds(250);
       } else {
-        if (now >= state.deadline) state.unlock_requested = false;
         if (!state.unlock_requested) continue;
+        if (state.unlock_retry_until != Clock::time_point{} && now >= state.unlock_retry_until) {
+          state.unlock_requested = false;
+          state.unlock_request_manual = false;
+          continue;
+        }
+        // Wait for device_trust_proof verification before issuing a signed offer.
+        if (!state.verified) continue;
+        if (now < state.next_unlock_retry_at) continue;
       }
       work.push_back({id, state.nonce, state.events, state.unlock});
     }
@@ -106,24 +141,56 @@ void GuiRuntime::TickSessionUnlock() {
           (config_center_->IsTrustedDevicesOnly() && !it->second.IsTrusted(trusted_devices_.get())))
         continue;
       if (!current) {
-        if (!std::exchange(it->second.unlock_requested, false)) continue;
-        if (!trusted_devices_) continue;
+        if (!it->second.verified || !it->second.unlock_requested) continue;
+        if (!trusted_devices_) {
+          it->second.unlock_requested = false;
+          continue;
+        }
+        const bool is_manual = it->second.unlock_request_manual;
+        const bool reentrant_supported = it->second.unlock_reentrant_supported;
         const bool supports_blank = it->second.supports_blank_password;
+#ifdef _WIN32
+        const auto retry_until = it->second.unlock_retry_until;
+#endif
+        it->second.unlock_requested = false;
+        it->second.unlock_request_manual = false;
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
         const std::string expected_locked_session = it->second.locked_session;
 #endif
         lock.unlock();
         auto console = host_unlock::CurrentLock();
 #ifdef _WIN32
-        if (!console.pid || console.sid.empty()) continue;
+        if (!console.pid || console.sid.empty()) {
+          // On connect or right after lock, LogonUI / service pipe can be briefly
+          // transient. Retry up to unlock_retry_until instead of dropping silently.
+          if (windows_unlock::ConsoleLocked() && Clock::now() < retry_until) {
+            lock.lock();
+            it = controller_trust_.find(action.id);
+            if (it != controller_trust_.end() && it->second.nonce == action.nonce &&
+                it->second.events == action.events && !it->second.unlock) {
+              it->second.unlock_requested = true;
+              it->second.unlock_request_manual = is_manual;
+              it->second.next_unlock_retry_at = Clock::now() + std::chrono::milliseconds(250);
+            }
+          }
+          continue;
+        }
         const auto provider = windows_unlock::QueryUnlockProviderInfo(/*probe_service=*/true);
         std::string account;
         for (wchar_t c : console.sid) account.push_back(static_cast<char>(c));
 #elif defined(__APPLE__)
-        if (console.account.empty() || console.account != expected_locked_session) continue;
+        if (console.account.empty() ||
+            (!is_manual && !expected_locked_session.empty() &&
+             console.account != expected_locked_session)) {
+          continue;
+        }
         auto account = console.account;
 #else
-        if (console.session.empty() || console.session != expected_locked_session) continue;
+        if (console.session.empty() ||
+            (!is_manual && !expected_locked_session.empty() &&
+             console.session != expected_locked_session)) {
+          continue;
+        }
         auto account = console.account;
 #endif
         lock.lock();
@@ -135,11 +202,19 @@ void GuiRuntime::TickSessionUnlock() {
              !it->second.IsTrusted(trusted_devices_.get()))) {
           continue;
         }
+#if defined(__APPLE__)
+        it->second.locked_session = console.account;
+#elif defined(__linux__) && !defined(__OHOS__)
+        it->second.locked_session = console.session;
+#endif
+        const bool use_fresh_nonce = reentrant_supported || is_manual;
+        const std::string offer_nonce =
+            use_fresh_nonce ? TrustedDevices::Nonce() : action.nonce;
         current = std::make_shared<unlock::HostExchange>();
         current->console = std::move(console);
         current->recipient = unlock::Generate();
         current->route = Route(*events, *config_center_, client_id_);
-        current->offer = {action.nonce, trusted_devices_->PublicKey(), current->recipient.encoded,
+        current->offer = {offer_nonce, trusted_devices_->PublicKey(), current->recipient.encoded,
                           std::move(account)};
 #ifdef _WIN32
         const bool password_supported =
@@ -159,9 +234,29 @@ void GuiRuntime::TickSessionUnlock() {
         message["password_supported"] = current->offer.password_supported;
         message["pin_supported"] = current->offer.pin_supported;
         message["cooldown_remaining_ms"] = current->offer.cooldown_remaining_ms;
+        ScreenLockStatusAction ready_status{};
+        ready_status.locked = true;
+        ready_status.unlockable = password_supported || pin_supported;
+        ready_status.password_supported = password_supported;
+        ready_status.pin_supported = pin_supported;
+        ready_status.default_mode =
+            effective_mode == windows_unlock::UnlockMode::pin ? 1 : 0;
+        ready_status.cooldown_remaining_ms = static_cast<uint32_t>(
+            (std::min<uint64_t>)(provider.cooldown_remaining_ms, UINT32_MAX));
+        std::strncpy(ready_status.platform, "windows", sizeof(ready_status.platform) - 1);
+        if (!ready_status.unlockable) {
+          std::strncpy(ready_status.reason, "provider_unavailable",
+                       sizeof(ready_status.reason) - 1);
+        } else if (ready_status.cooldown_remaining_ms > 0) {
+          std::strncpy(ready_status.reason, "cooldown", sizeof(ready_status.reason) - 1);
+        }
 #else
         (void)supports_blank;
 #endif
+        if (use_fresh_nonce) {
+          message["unlock_nonce"] = offer_nonce;
+          message["trigger"] = is_manual ? "manual" : "auto";
+        }
         const auto& offer = current->offer;
         message.update(
             json{{"op", "offer"},
@@ -171,6 +266,12 @@ void GuiRuntime::TickSessionUnlock() {
                  {"signature", trusted_devices_->Sign(offer.Transcript(current->route))}});
         current->deadline = now + std::chrono::minutes(2);
         it->second.unlock = current;
+        lock.unlock();
+#ifdef _WIN32
+        PublishHostScreenLockStatus(ready_status);
+#endif
+        SendTrustMessage(action.id, message);
+        continue;
       } else {
         if (it->second.unlock != current) continue;
         using host_unlock::Outcome;
@@ -213,6 +314,9 @@ void GuiRuntime::TickSessionUnlock() {
         const std::string status = result == Outcome::accepted   ? "accepted"
                                    : result == Outcome::rejected ? "rejected"
                                                                  : "expired";
+        if (current->offer.nonce != action.nonce) {
+          message["unlock_nonce"] = current->offer.nonce;
+        }
         message.update(json{{"op", "result"},
                             {"status", status},
                             {"signature", trusted_devices_->Sign(current->offer.Receipt(status))}});
@@ -248,8 +352,60 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
 #endif
     return;
   }
+  if (op == "request") {
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+    if (message.at("type") != kHostType) return;
+    if (ControllerEvents(id).get() != events || !IsAuthorizedController(id)) return;
+    std::string trigger = "manual";
+    if (const auto trig_it = message.find("trigger");
+        trig_it != message.end() && trig_it->is_string()) {
+      const auto& val = trig_it->get_ref<const std::string&>();
+      if (val != "manual" && val != "auto") return;
+      trigger = val;
+    }
+    const bool manual = (trigger == "manual");
+    const auto now = Clock::now();
+    std::lock_guard lock(controller_trust_mutex_);
+    auto it = controller_trust_.find(id);
+    if (it == controller_trust_.end() || it->second.events != events ||
+        it->second.pending || it->second.closing || it->second.invalid) {
+      return;
+    }
+    if (config_center_->IsTrustedDevicesOnly() &&
+        !it->second.IsTrusted(trusted_devices_.get())) {
+      return;
+    }
+    auto& state = it->second;
+    state.capable = true;
+    state.unlock_reentrant_supported = true;
+    // Do not interrupt an actively executing unlock request.
+    if (state.unlock && state.unlock->request) {
+      return;
+    }
+    // Replace any idle/stale offer with a fresh reentrant round.
+    state.unlock.reset();
+    state.unlock_requested = true;
+    state.unlock_request_manual = manual;
+    state.unlock_retry_until = now + std::chrono::seconds(10);
+    state.next_unlock_retry_at = {};
+    if (!state.verified) {
+      // Renew challenge window for mid-session on-demand unlock when trust-only
+      // was off and the initial connect-time challenge window already elapsed.
+      state.deadline = now + std::chrono::seconds(10);
+      state.next_challenge = {};
+    }
+#endif
+    return;
+  }
   const auto nonce = message.at("nonce").get<std::string>();
-  if (nonce.size() != 64) return;
+  if (!IsHexNonce64(nonce)) return;
+  std::string effective_nonce = nonce;
+  if (const auto un_it = message.find("unlock_nonce"); un_it != message.end()) {
+    if (!un_it->is_string()) return;
+    const auto& un_val = un_it->get_ref<const std::string&>();
+    if (!IsHexNonce64(un_val)) return;
+    effective_nonce = un_val;
+  }
   if (op == "submit") {
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     if (message.at("type") != kHostType) return;
@@ -261,6 +417,7 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
         (config_center_->IsTrustedDevicesOnly() && !it->second.IsTrusted(trusted_devices_.get())))
       return;
     auto& exchange = *it->second.unlock;
+    if (exchange.offer.nonce != effective_nonce) return;
     if (Clock::now() >= exchange.deadline || !exchange.recipient.key) return;
     auto recipient =
         std::move(exchange.recipient);  // A submission consumes the ephemeral private key.
@@ -276,7 +433,7 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
       exchange.immediate_failure_reason = "password_unlock_unsupported";
     } else {
       exchange.request = host_unlock::Request(
-          exchange.console, nonce, password.text, password.blank, unlock_mode);
+          exchange.console, effective_nonce, password.text, password.blank, unlock_mode);
       if (!exchange.request) {
         exchange.immediate_failure_reason =
             unlock_mode == windows_unlock::UnlockMode::pin
@@ -300,8 +457,26 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
   auto& state = session->unlock_;
   std::lock_guard lock(state.mutex);
   if (state.expected_nonce != nonce) return;
-  if (op == "offer" && state.step == Step::idle) {
-    unlock::Offer offer{nonce, message.at("host"), message.at("recipient"), message.at("account")};
+  if (op == "offer") {
+    const auto now = Clock::now();
+    const bool busy = (state.step == Step::loading || state.step == Step::submitted) &&
+                      now < state.deadline;
+    if (busy || HasConsumedNonce(state, effective_nonce)) return;
+    std::string trigger;
+    if (const auto trig_it = message.find("trigger");
+        trig_it != message.end() && trig_it->is_string()) {
+      trigger = trig_it->get<std::string>();
+    }
+    const bool manual_offer =
+        trigger == "manual" ||
+        (trigger.empty() && state.request_pending && state.manual_trigger);
+    if (!manual_offer) {
+      if (!session->CanAutoSessionUnlock() || state.credentials_rejected_this_lock) {
+        return;
+      }
+    }
+    unlock::Offer offer{effective_nonce, message.at("host"), message.at("recipient"),
+                        message.at("account")};
     offer.allow_blank = message.value("blank_password", json{}) == true;
     if (offer.IsWindows()) {
       if (const auto it = message.find("default_mode"); it != message.end() && it->is_string()) {
@@ -327,22 +502,29 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
     if (!TrustedDevices::VerifySignature(offer.host_key, offer.Transcript(route),
                                          message.at("signature")))
       return;
+    RecordConsumedNonce(state, effective_nonce);
     state.target = unlock::VaultTarget(offer, session->device_preference_key_);
     state.route = std::move(route);
     state.offer = std::move(offer);
     state.result_reason.clear();
+    state.notice.clear();
     state.submitted_mode = unlock::kPasswordMode;
     state.cooldown_remaining_ms = state.offer.cooldown_remaining_ms;
-    state.cooldown_received_at = Clock::now();
+    state.cooldown_received_at = now;
+    state.request_pending = false;
+    state.request_deadline = {};
+    state.manual_trigger = manual_offer;
+    state.saved.reset();
+    state.to_save.reset();
     session->unlock_default_mode_ = state.offer.default_mode;
     session->unlock_password_supported_ = state.offer.password_supported;
     session->unlock_pin_supported_ = state.offer.pin_supported;
     session->unlock_cooldown_remaining_ms_ = state.cooldown_remaining_ms;
     session->unlock_result_reason_.clear();
     session->unlock_submitted_mode_ = unlock::kPasswordMode;
-    state.deadline = Clock::now() + std::chrono::minutes(2);
+    state.deadline = now + std::chrono::minutes(2);
     state.step = Step::offered;
-  } else if (op == "result" && state.offer.nonce == nonce &&
+  } else if (op == "result" && state.offer.nonce == effective_nonce &&
              message.at("type") == state.offer.MessageType()) {
     auto status = message.at("status").get<std::string>();
     if (!TrustedDevices::VerifySignature(state.offer.host_key, state.offer.Receipt(status),
@@ -368,12 +550,17 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
     if (status == "accepted" && state.step == Step::submitted) {
       state.cooldown_remaining_ms = 0;
       state.cooldown_received_at = {};
+      state.credentials_rejected_this_lock = false;
+      state.auto_attempted_lock_revision = 0;
       session->unlock_cooldown_remaining_ms_ = 0;
       state.step = Step::accepted;
     } else if (status == "rejected" && state.step == Step::submitted) {
+      if (unlock::ShouldDeleteSavedCredentialOnRejection(false, reason)) {
+        state.credentials_rejected_this_lock = true;
+      }
       state.step = Step::rejected;
     } else if (status == "expired") {
-      // Never delete saved credentials on expired or PIN anti-lockout cooldown.
+      // Never delete saved credentials on expired, focus/timeout, or PIN cooldown.
       if (state.result_reason == "pin_unlock_cooldown") {
         state.notice = "PIN 验证冷却中，请稍后再试。";
       } else if (state.step == Step::submitted &&
@@ -385,6 +572,90 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
       state.step = Step::done;
     }
   }
+}
+
+bool GuiRuntime::RequestSessionUnlock(gui_detail::RemoteSession& session, bool manual) {
+  if (!session.peer_ || !session.peer_events_ ||
+      session.connection_status_.load() != MiniRtcConnectionConnected ||
+      !session.CanPromptForSessionUnlock()) {
+    return false;
+  }
+  if (!manual && !session.CanAutoSessionUnlock()) {
+    return false;
+  }
+
+  std::string platform_hint;
+  {
+    std::lock_guard lock(session.remote_screen_lock_mutex_);
+    if (session.remote_screen_lock_received_ &&
+        session.remote_screen_lock_status_.platform[0] != '\0') {
+      platform_hint.assign(
+          session.remote_screen_lock_status_.platform,
+          strnlen(session.remote_screen_lock_status_.platform,
+                  sizeof(session.remote_screen_lock_status_.platform)));
+    }
+  }
+  HostPlatform remote_platform = HostPlatform::Unknown;
+  {
+    std::lock_guard lock(session.remote_version_mutex_);
+    remote_platform = session.remote_platform_;
+  }
+
+  std::string payload;
+  {
+    auto& state = session.unlock_;
+    std::lock_guard lock(state.mutex);
+    const auto now = Clock::now();
+    if ((state.step == Step::loading || state.step == Step::submitted) &&
+        now < state.deadline) {
+      return true;
+    }
+    if (state.step == Step::prompt && now < state.deadline) {
+      if (manual) {
+        state.manual_trigger = true;
+        state.request_pending = false;
+        state.request_deadline = {};
+      }
+      return true;
+    }
+    if (state.request_pending && now < state.request_deadline) {
+      if (manual) state.manual_trigger = true;
+      return true;
+    }
+    const char* unlock_type =
+        UnlockTypeForPlatform(platform_hint, remote_platform, state.offer);
+    payload = json{{"type", unlock_type},
+                   {"op", "request"},
+                   {"trigger", manual ? "manual" : "auto"}}
+                  .dump();
+    state.step = Step::idle;
+    state.notice.clear();
+    state.result_reason.clear();
+    state.to_save.reset();
+    state.request_pending = true;
+    state.request_deadline = now + std::chrono::seconds(10);
+    state.manual_trigger = manual;
+  }
+
+  const auto wire = session.peer_events_->WireId(session.remote_id_);
+  if (PeerSendReliableDataFrameToPeer(session.peer_, payload.data(), payload.size(),
+                                      control_data_label_.c_str(), wire.data(),
+                                      wire.size()) != 0) {
+    std::lock_guard lock(session.unlock_.mutex);
+    session.unlock_.request_pending = false;
+    session.unlock_.request_deadline = {};
+    return false;
+  }
+  return true;
+}
+
+bool GuiRuntime::RequestSessionUnlock(
+    const std::shared_ptr<gui_detail::RemoteSession>& session, bool manual) {
+  return session && RequestSessionUnlock(*session, manual);
+}
+
+bool GuiRuntime::RequestSessionUnlock(const std::string& remote_id, bool manual) {
+  return RequestSessionUnlock(FindRemoteSession(remote_id), manual);
 }
 
 void GuiRuntime::SubmitSessionUnlock(const std::shared_ptr<RemoteSession>& session,
@@ -419,8 +690,12 @@ void GuiRuntime::SubmitSessionUnlock(const std::shared_ptr<RemoteSession>& sessi
     }
     try {
       auto packet = unlock::Seal(state.offer, state.route, *password);
-      packet.update(
-          json{{"type", state.offer.MessageType()}, {"op", "submit"}, {"nonce", state.offer.nonce}});
+      packet.update(json{{"type", state.offer.MessageType()},
+                         {"op", "submit"},
+                         {"nonce", state.expected_nonce}});
+      if (state.offer.nonce != state.expected_nonce) {
+        packet["unlock_nonce"] = state.offer.nonce;
+      }
       message = packet.dump();
     } catch (const std::exception&) {
       state.notice = SubmitFailureNotice(state.offer, is_pin);
@@ -452,6 +727,11 @@ SessionUnlockSnapshot GuiRuntime::GetSessionUnlockSnapshot(const std::string& re
   if (!session) return snap;
   auto& state = session->unlock_;
   std::lock_guard lock(state.mutex);
+  const auto now = Clock::now();
+  if (state.request_pending && now >= state.request_deadline) {
+    state.request_pending = false;
+    state.request_deadline = {};
+  }
   snap.step = state.step;
   snap.is_windows = state.offer.IsWindows();
   snap.is_linux = state.offer.IsLinux();
@@ -466,6 +746,12 @@ SessionUnlockSnapshot GuiRuntime::GetSessionUnlockSnapshot(const std::string& re
   snap.submitted_mode = state.submitted_mode;
   snap.result_reason = state.result_reason;
   snap.notice = state.notice;
+  snap.request_in_flight =
+      state.request_pending ||
+      ((state.step == Step::loading || state.step == Step::submitted) &&
+       now < state.deadline);
+  snap.manual_trigger = state.manual_trigger;
+  snap.offer_nonce = state.offer.nonce;
   return snap;
 }
 

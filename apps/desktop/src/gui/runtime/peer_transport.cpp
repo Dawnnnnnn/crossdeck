@@ -6,6 +6,8 @@
 
 #include "runtime/peer_transport.h"
 #include <file_transfer_format.h>
+#include <remote_action.h>
+#include <stream_names.h>
 #include <memory>
 
 #ifdef _WIN32
@@ -124,5 +126,16 @@ int PeerUpdateConnectionParams(MiniRtcPeerPtr* peer, const MiniRtcConnectionPara
 int PeerNotifyNetworkChanged(MiniRtcPeerPtr* peer, bool has_active_network) {
   if (!peer) return -1;
   return MiniRtcNotifyNetworkChanged(peer, has_active_network ? 1 : 0);
+}
+int PeerSendPrivacyQuery(MiniRtcPeerPtr* peer) {
+  if (!peer) return -1;
+  RemoteAction action{};
+  action.type = ControlType::privacy_command;
+  action.pc.flag = PrivacyCommandFlag::query;
+  action.pc.block_local_input = false;
+  const auto message = action.to_json();
+  if (message.empty()) return -1;
+  return MiniRtcSendReliableDataFrame(peer, message.data(), message.size(),
+                                      kControlStream);
 }
 }  // namespace crossdesk

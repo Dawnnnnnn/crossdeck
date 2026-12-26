@@ -29,8 +29,8 @@ constexpr char kServicePinUnlockStatusCmdPrefix[] = "pin-unlock-status:";
 constexpr DWORD kServiceProviderProbeTimeoutMs = 250;
 constexpr DWORD kServicePinStartTimeoutMs = 1500;
 constexpr DWORD kServicePinStatusTimeoutMs = 1000;
-constexpr ULONGLONG kPinWorkerPollBudgetMs = 17000;
-constexpr ULONGLONG kPinRequestLifetimeMs = 20000;
+constexpr ULONGLONG kPinWorkerPollBudgetMs = 20000;
+constexpr ULONGLONG kPinRequestLifetimeMs = 24000;
 
 struct ScopedZeroString {
   std::string value;
@@ -585,6 +585,17 @@ std::shared_ptr<HostRequest> Request(const LockedConsole& expected, const std::s
   memcpy(grant.encrypted, encrypted, sizeof(encrypted));
   SecureZeroMemory(encrypted, sizeof(encrypted));
   InterlockedExchange(&grant.phase, ready);
+
+  // Wake sleeping display and gently dismiss any LockApp curtain before
+  // signaling the credential provider so LogonUI immediately processes the grant.
+  SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+  INPUT wake_inputs[2]{};
+  wake_inputs[0].type = INPUT_KEYBOARD;
+  wake_inputs[0].ki.wVk = VK_SHIFT;
+  wake_inputs[1].type = INPUT_KEYBOARD;
+  wake_inputs[1].ki.wVk = VK_SHIFT;
+  wake_inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(2, wake_inputs, sizeof(INPUT));
 
   if (HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, kNotifyEvent)) {
     SetEvent(event);

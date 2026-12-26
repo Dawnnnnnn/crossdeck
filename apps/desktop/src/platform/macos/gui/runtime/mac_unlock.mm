@@ -47,9 +47,13 @@ using Clock = std::chrono::steady_clock;
 constexpr uint32_t kOdNodeTypeLocalNodes = 0x2200u;
 constexpr auto kDisplayWakeTimeout = 2500ms;
 constexpr auto kFocusSettleDelay = 350ms;
-constexpr auto kSecureInputWaitTimeout = 1000ms;
+constexpr auto kSecureInputWaitTimeout = 2500ms;
+constexpr auto kSecondWakeTapDelay = 700ms;
 constexpr auto kUnlockConfirmTimeout = 3500ms;
 constexpr auto kLayoutFetchTimeout = 500ms;
+
+std::atomic<uint64_t> g_lock_notification_generation{0};
+std::once_flag g_lock_observer_once;
 
 FailureBackoff& Backoff() {
   static FailureBackoff backoff;
@@ -756,11 +760,22 @@ bool WakeDisplayAndFocusLockScreen(CGEventSourceRef source, const LockedConsole&
 
   // Wait for Secure Event Input and foreground loginwindow/ScreenSaverEngine
   // focus before sending any field-clearing or password keystrokes.
-  const auto secure_deadline = Clock::now() + kSecureInputWaitTimeout;
+  const auto secure_wait_start = Clock::now();
+  const auto secure_deadline = secure_wait_start + kSecureInputWaitTimeout;
+  bool retried_wake_tap = false;
   while (!IsLockScreenReadyForKeystrokes(console)) {
-    if (request.expired() || !Matches(console, true) || Clock::now() >= secure_deadline) {
+    const auto now = Clock::now();
+    if (request.expired() || !Matches(console, true) || now >= secure_deadline) {
       LOG_WARN("macOS unlock: secure input or lock-screen focus not active; aborting keystrokes");
       return false;
+    }
+    if (!retried_wake_tap && (now - secure_wait_start) >= kSecondWakeTapDelay) {
+      // Send one extra harmless modifier tap in case the dynamic lock wallpaper
+      // curtain absorbed the initial wake event before exposing the input box.
+      retried_wake_tap = true;
+      PostKeyEvent(source, kVK_Shift, true, kCGEventFlagMaskShift);
+      std::this_thread::sleep_for(10ms);
+      PostKeyEvent(source, kVK_Shift, false, 0);
     }
     std::this_thread::sleep_for(25ms);
   }
@@ -941,7 +956,78 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
   return Outcome::expired;
 }
 
+bool IsSessionScreenLocked() {
+  ScopedCF<CFDictionaryRef> session(CGSessionCopyCurrentDictionary());
+  if (!session) return false;
+  const void* on_console = CFDictionaryGetValue(session.get(), kCGSessionOnConsoleKey);
+  if (on_console != kCFBooleanTrue) return false;
+  const void* screen_locked =
+      CFDictionaryGetValue(session.get(), CFSTR("CGSSessionScreenIsLocked"));
+  return screen_locked == kCFBooleanTrue;
+}
+
 }  // namespace
+
+void EnsureLockNotificationObserver() {
+  std::call_once(g_lock_observer_once, []() {
+    @autoreleasepool {
+      static NSOperationQueue* queue = []() {
+        NSOperationQueue* q = [[NSOperationQueue alloc] init];
+        q.maxConcurrentOperationCount = 1;
+        return q;
+      }();
+      NSDistributedNotificationCenter* center =
+          [NSDistributedNotificationCenter defaultCenter];
+      static id locked_observer =
+          [center addObserverForName:@"com.apple.screenIsLocked"
+                              object:nil
+                               queue:queue
+                          usingBlock:^(NSNotification*) {
+                            g_lock_notification_generation.fetch_add(
+                                1, std::memory_order_release);
+                          }];
+      static id unlocked_observer =
+          [center addObserverForName:@"com.apple.screenIsUnlocked"
+                              object:nil
+                               queue:queue
+                          usingBlock:^(NSNotification*) {
+                            g_lock_notification_generation.fetch_add(
+                                1, std::memory_order_release);
+                          }];
+      (void)locked_observer;
+      (void)unlocked_observer;
+    }
+  });
+}
+
+uint64_t LockNotificationGeneration() {
+  return g_lock_notification_generation.load(std::memory_order_acquire);
+}
+
+LockStatusSnapshot QueryLockStatus() {
+  LockStatusSnapshot snapshot{};
+  if (!IsSessionScreenLocked()) {
+    return snapshot;
+  }
+  snapshot.locked = true;
+  if (!HasAccessibilityPermission()) {
+    snapshot.unlockable = false;
+    snapshot.reason = "no_accessibility";
+    return snapshot;
+  }
+  const auto console = ReadConsole(true);
+  if (console.account.empty()) {
+    snapshot.unlockable = false;
+    snapshot.reason = "session_unavailable";
+    return snapshot;
+  }
+  snapshot.unlockable = true;
+  snapshot.cooldown_remaining_ms = Backoff().RemainingCooldownMs(Clock::now());
+  if (snapshot.cooldown_remaining_ms > 0) {
+    snapshot.reason = "cooldown";
+  }
+  return snapshot;
+}
 
 LockedConsole CurrentLock() {
   if (Backoff().IsCoolingDown(Clock::now())) return {};

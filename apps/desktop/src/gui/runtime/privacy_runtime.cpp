@@ -34,23 +34,63 @@ bool GuiRuntime::IsAuthorizedController(const std::string& remote_id) {
 
 void GuiRuntime::SetControllerPrivacySupport(const std::string& remote_id,
                                            bool supported) {
-  std::unique_lock lock(connection_status_mutex_);
-  const auto found = connection_status_.find(remote_id);
-  if (found == connection_status_.end()) return;
-  if (found->second != MiniRtcConnectionConnected) {
-    if (found->second == MiniRtcConnectionConnecting ||
-        found->second == MiniRtcConnectionGathering) {
-      privacy_sessions_.RememberSupport(remote_id, supported);
-      LOG_INFO("Privacy: retained early controller capability, supported={}",
-               supported);
+  bool push_initial_status = false;
+  {
+    std::unique_lock lock(connection_status_mutex_);
+    const auto found = connection_status_.find(remote_id);
+    if (found == connection_status_.end()) return;
+    if (found->second != MiniRtcConnectionConnected) {
+      if (found->second == MiniRtcConnectionConnecting ||
+          found->second == MiniRtcConnectionGathering) {
+        privacy_sessions_.RememberSupport(remote_id, supported);
+        LOG_INFO("Privacy: retained early controller capability, supported={}",
+                 supported);
+      }
+      return;
     }
-    return;
-  }
 
-  const bool automatic_enable =
-      privacy_sessions_.SetSupported(remote_id, supported);
-  ApplyPrivacyAdmission(automatic_enable &&
-                        config_center_->IsEnablePrivacyScreen());
+    const bool automatic_enable =
+        privacy_sessions_.SetSupported(remote_id, supported);
+    ApplyPrivacyAdmission(automatic_enable &&
+                          config_center_->IsEnablePrivacyScreen());
+    push_initial_status = supported && !unattended_host_;
+  }
+  if (push_initial_status) {
+    SendPrivacyStatusToController(remote_id);
+  }
+}
+
+void GuiRuntime::SendPrivacyStatusToController(const std::string& remote_id) {
+  if (unattended_host_ || !TrustedControllerAllowed(remote_id)) return;
+  PrivacyStatus status{};
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    const auto found = connection_status_.find(remote_id);
+    if (found == connection_status_.end() ||
+        found->second != MiniRtcConnectionConnected ||
+        !privacy_sessions_.Supports(remote_id)) {
+      return;
+    }
+    status = privacy_.Snapshot();
+    if (!privacy_sessions_.CanEnable()) {
+      status.state = PrivacyState::unsupported;
+      status.supported = false;
+      status.input_block_supported = false;
+      std::strcpy(status.reason,
+                  "A connected controller does not support privacy screen");
+    }
+  }
+  RemoteAction action{};
+  action.type = ControlType::privacy_status;
+  action.ps = status;
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  const int result = SendControllerData(remote_id, message.data(),
+                                        message.size(),
+                                        control_data_label_.c_str());
+  if (result != 0) {
+    LOG_WARN("Privacy status unicast send failed, ret={}", result);
+  }
 }
 
 void GuiRuntime::ApplyPrivacyAdmission(bool automatic_enable) {
@@ -102,6 +142,10 @@ bool GuiRuntime::DeferDisplayPublication() {
 void GuiRuntime::QueuePrivacyCommand(const std::string& remote_id,
                                      const PrivacyCommand& command) {
   if (!TrustedControllerAllowed(remote_id)) return;
+  if (command.flag == PrivacyCommandFlag::query) {
+    SendPrivacyStatusToController(remote_id);
+    return;
+  }
   std::shared_lock session_lock(connection_status_mutex_);
   const auto found = connection_status_.find(remote_id);
   if (found == connection_status_.end() ||

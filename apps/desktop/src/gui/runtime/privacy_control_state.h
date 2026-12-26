@@ -15,6 +15,8 @@
 namespace crossdesk {
 
 inline constexpr uint64_t kPrivacyCommandTimeoutMs = 15000;
+inline constexpr uint64_t kPrivacyQueryStaleMs = 3500;
+inline constexpr uint64_t kPrivacyQueryThrottleMs = 3000;
 
 struct PrivacyControlState {
   bool active = false;
@@ -24,20 +26,25 @@ struct PrivacyControlState {
   bool can_toggle = false;
   bool can_lock = false;
   bool can_restore = false;
+  bool needs_query = false;
 };
 
 // Use the same host-confirmed state for presentation and command admission.
-// Missing confirmation or a failure makes only this toolbar control unavailable.
+// Retain the last confirmed state across transient heartbeat gaps while
+// signalling |needs_query| so the controller can silently probe the host.
+// Only explicit host failure/unsupported or command timeout marks unavailable.
 inline PrivacyControlState GetPrivacyControlState(
     const PrivacyStatus& status, bool received, bool command_pending,
     uint64_t status_age_ms, uint64_t command_age_ms) {
   PrivacyControlState result;
   const bool timeout = command_pending && command_age_ms > kPrivacyCommandTimeoutMs;
-  result.can_lock = received && status.supported && status_age_ms <= 5000 &&
+  result.needs_query = !received ||
+                       (status.supported && status_age_ms >= kPrivacyQueryStaleMs);
+  result.can_lock = received && status.supported &&
+                    status.state != PrivacyState::failed &&
                     (!command_pending || command_age_ms >= kPrivacyCommandTimeoutMs);
   result.unsupported = timeout ||
-      (received && (status_age_ms > 5000 || !status.supported ||
-                    status.state == PrivacyState::failed));
+      (received && (!status.supported || status.state == PrivacyState::failed));
   if (result.unsupported) return result;
 
   result.active = status.overlay_active || status.remote_paused ||

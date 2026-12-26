@@ -7,7 +7,7 @@
 
 namespace crossdesk::pin_unlock_policy {
 
-inline constexpr uint64_t kLockCurtainWakeBudgetMs = 3200;
+inline constexpr uint64_t kLockCurtainWakeBudgetMs = 5500;
 inline constexpr uint64_t kLockCurtainPollStepMs = 100;
 inline constexpr uint64_t kLockCurtainSecondWakeMs = 900;
 inline constexpr uint64_t kLockCurtainSecondWakeEscapeDelayMs = 80;
@@ -31,10 +31,10 @@ inline constexpr uint64_t kPipeClientDrainTimeoutMs = 3000;
 inline constexpr size_t kMaxServiceUpdateResultBytes = 64 * 1024;
 
 // Coordinated timeout budgets across helper -> service -> windows_unlock.
-inline constexpr uint64_t kServiceHelperPinPipeTimeoutMs = 9000;
+inline constexpr uint64_t kServiceHelperPinPipeTimeoutMs = 11500;
 inline constexpr uint64_t kServiceUnlockVerifyTimeoutMs = 4000;
-inline constexpr uint64_t kUnlockWorkerPollBudgetMs = 17000;
-inline constexpr uint64_t kUnlockRequestLifetimeMs = 20000;
+inline constexpr uint64_t kUnlockWorkerPollBudgetMs = 20000;
+inline constexpr uint64_t kUnlockRequestLifetimeMs = 24000;
 
 enum class LockDesktopKind {
   other = 0,
@@ -2250,6 +2250,9 @@ std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
     pin.Zero();
     return fail("logon_ui_pid_mismatch", false);
   }
+
+  // Explicitly wake any sleeping display before attempting lock-curtain dismissal.
+  SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
 
   std::optional<ScopedInteractiveDesktop> desktop;
   WakeLoopState wake_state;

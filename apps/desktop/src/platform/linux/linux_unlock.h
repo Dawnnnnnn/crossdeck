@@ -7,6 +7,7 @@
 #ifndef _LINUX_UNLOCK_H_
 #define _LINUX_UNLOCK_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -15,7 +16,14 @@ namespace crossdesk::linux_unlock {
 struct LockedConsole {
   std::string session, username, account;
 };
+struct LockStatusSnapshot {
+  bool locked = false;
+  bool unlockable = false;
+  uint32_t cooldown_remaining_ms = 0;
+  std::string reason;
+};
 LockedConsole CurrentLock();
+LockStatusSnapshot QueryLockStatus();
 bool StillLocked(const LockedConsole& console);
 enum class Outcome { pending, accepted, rejected, expired };
 struct HostRequest;

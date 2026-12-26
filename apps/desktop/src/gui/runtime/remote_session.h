@@ -324,6 +324,12 @@ struct RemoteSession {
     unlock_.submitted_mode = unlock::kPasswordMode;
     unlock_.cooldown_remaining_ms = 0;
     unlock_.cooldown_received_at = {};
+    unlock_.request_pending = false;
+    unlock_.request_deadline = {};
+    unlock_.manual_trigger = false;
+    unlock_.auto_attempted_lock_revision = 0;
+    unlock_.credentials_rejected_this_lock = false;
+    unlock_.consumed_nonces.clear();
     unlock_.step = unlock::Step::idle;
     unlock_default_mode_ = unlock::kPasswordMode;
     unlock_password_supported_ = true;
@@ -333,7 +339,10 @@ struct RemoteSession {
     unlock_submitted_mode_ = unlock::kPasswordMode;
   }
   bool CanPromptForSessionUnlock() const {
-    return remember_password_ && stream_window_open_ && !view_only_ && !wall_managed_ && !closing_;
+    return stream_window_open_ && !view_only_ && !wall_managed_ && !closing_;
+  }
+  bool CanAutoSessionUnlock() const {
+    return remember_password_ && CanPromptForSessionUnlock();
   }
   char remote_password_[10] = "";
   bool used_temporary_password_ = false;
@@ -476,6 +485,13 @@ struct RemoteSession {
   bool privacy_restore_pending_ = false;
   PrivacyRequest privacy_request_;
   uint64_t privacy_status_tick_ = 0;
+  uint64_t privacy_last_query_tick_ = 0;
+  bool privacy_query_requested_ = false;
+  mutable std::mutex remote_screen_lock_mutex_;
+  ScreenLockStatusAction remote_screen_lock_status_{};
+  bool remote_screen_lock_received_ = false;
+  uint64_t remote_screen_lock_tick_ = 0;
+  std::string remote_service_interactive_stage_;
   std::vector<DisplayInfo> display_info_list_;
   std::mutex display_resolution_mutex_;
   DisplayResolutionState display_resolution_;

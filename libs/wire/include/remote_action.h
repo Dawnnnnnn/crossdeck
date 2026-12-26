@@ -61,6 +61,7 @@ enum ControlType {
   gamepad_host_status = 34,
   extended_display_command = 35,
   extended_display_status = 36,
+  screen_lock_status = 37,
 };
 
 enum class MicrophoneState { off, ready, busy, unavailable };
@@ -340,6 +341,18 @@ struct ServiceStatus {
   char interactive_stage[32];
 };
 
+struct ScreenLockStatusAction {
+  bool locked = false;
+  bool unlockable = false;
+  bool password_supported = false;
+  bool pin_supported = false;
+  uint8_t default_mode = 0;  // 0 = password, 1 = pin
+  uint32_t cooldown_remaining_ms = 0;
+  uint32_t revision = 0;
+  char platform[16]{};
+  char reason[32]{};
+};
+
 struct ServiceCommand {
   ServiceCommandFlag flag;
 };
@@ -594,6 +607,8 @@ struct RemoteAction {
   // Optional extended-display control and status payloads.
   ExtendedDisplayCommand extended_display_cmd;
   ExtendedDisplayStatus extended_display_st;
+  // Optional cross-platform real-time lock-screen status payload.
+  ScreenLockStatusAction screen_lock_st{};
 
   std::string to_json() const;
   bool from_json(const std::string& json_string);

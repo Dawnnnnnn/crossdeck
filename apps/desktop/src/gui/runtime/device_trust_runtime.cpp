@@ -62,7 +62,11 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
   state.locked_on_connect = !state.locked_session.empty();
 #endif
   state.pending = required;
-  state.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto now = std::chrono::steady_clock::now();
+  state.deadline = now + std::chrono::seconds(10);
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+  state.unlock_retry_until = state.deadline;
+#endif
   try {
     if (!trusted_devices_) {
       state.invalid = true;
@@ -124,7 +128,7 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
     if (linux_probe || macos_probe ||
         message.value("windows_unlock_probe", nlohmann::json{}) == true) {
       const auto session = FindRemoteSession(id);
-      if (session && session->peer_events_.get() == events && session->CanPromptForSessionUnlock()) {
+      if (session && session->peer_events_.get() == events && session->CanAutoSessionUnlock()) {
         const char* probe_type = macos_probe  ? unlock::kMacosType
                                : linux_probe  ? unlock::kLinuxType
                                               : unlock::kWindowsType;
@@ -179,8 +183,11 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
       response["supports_rejection_notice"] = true;
       if (props->CanPromptForSessionUnlock()) {
         std::lock_guard lock(props->unlock_.mutex);
-        if (props->unlock_.step == unlock::Step::idle) {
+        if (props->unlock_.expected_nonce.empty()) {
           props->unlock_.expected_nonce = message.at("nonce").get<std::string>();
+        }
+        response["unlock_reentrant"] = true;
+        if (props->CanAutoSessionUnlock() || props->unlock_.request_pending) {
           response["windows_unlock_version"] = 2;
           response["windows_blank_password"] = true;
           response["linux_unlock_version"] = 1;
@@ -202,14 +209,27 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
       state.verified = TrustedDevices::Verify(message, state.nonce, &failure);
       state.supports_rejection_notice = state.verified &&
           message.contains("supports_rejection_notice") && message["supports_rejection_notice"] == true;
-#ifdef _WIN32
-      state.unlock_requested = state.locked_on_connect && state.verified && message.value("windows_unlock_version", 0) == 2;
-      state.supports_blank_password = state.unlock_requested &&
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+      state.unlock_reentrant_supported = state.verified &&
+          message.value("unlock_reentrant", nlohmann::json{}) == true;
+      state.supports_blank_password = state.verified &&
           message.value("windows_blank_password", nlohmann::json{}) == true;
+      if (!state.unlock_requested) {
+#ifdef _WIN32
+        state.unlock_requested = state.locked_on_connect && state.verified &&
+                                 message.value("windows_unlock_version", 0) == 2;
 #elif defined(__APPLE__)
-      state.unlock_requested = state.locked_on_connect && state.verified && message.value("macos_unlock_version", 0) == 1;
+        state.unlock_requested = state.locked_on_connect && state.verified &&
+                                 message.value("macos_unlock_version", 0) == 1;
 #elif defined(__linux__) && !defined(__OHOS__)
-      state.unlock_requested = state.locked_on_connect && state.verified && message.value("linux_unlock_version", 0) == 1;
+        state.unlock_requested = state.locked_on_connect && state.verified &&
+                                 message.value("linux_unlock_version", 0) == 1;
+#endif
+        if (state.unlock_requested) {
+          state.unlock_request_manual = false;
+          state.unlock_retry_until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        }
+      }
 #endif
       if (!state.verified) {
         state.invalid = true;

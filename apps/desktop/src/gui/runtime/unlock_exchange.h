@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -53,6 +54,18 @@ nlohmann::json Seal(const Offer&, const std::string& route, const Password& pass
 bool Open(const Recipient&, const Offer&, const std::string& route, const nlohmann::json& payload,
           Password& result);
 std::string VaultTarget(const Offer&, const std::string& device);
+inline bool IsCredentialRejectionReason(std::string_view reason) noexcept {
+  return reason == "password_rejected" || reason == "pin_rejected" ||
+         reason == "invalid_credentials" || reason == "bad_password";
+}
+
+inline bool ShouldDeleteSavedCredentialOnRejection(
+    bool accepted, std::string_view reason) noexcept {
+  if (accepted) return false;
+  if (reason.empty()) return true;
+  return IsCredentialRejectionReason(reason);
+}
+
 enum class Step { idle, offered, loading, prompt, submitted, accepted, rejected, done };
 struct Viewer {
   std::mutex mutex;
@@ -68,6 +81,12 @@ struct Viewer {
   std::string result_reason;
   uint64_t cooldown_remaining_ms = 0;
   Clock::time_point cooldown_received_at{};
+  bool request_pending = false;
+  Clock::time_point request_deadline{};
+  bool manual_trigger = false;
+  uint32_t auto_attempted_lock_revision = 0;
+  bool credentials_rejected_this_lock = false;
+  std::deque<std::string> consumed_nonces;
 };
 }  // namespace crossdesk::unlock
 

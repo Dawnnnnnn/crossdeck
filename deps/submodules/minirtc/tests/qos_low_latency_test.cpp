@@ -3852,6 +3852,104 @@ bool TestIssue5BulkPacerTieredYieldAndDataChannelRecovery() {
   return ok;
 }
 
+bool TestResolutionAdapter540pFloorProtection() {
+  using namespace minirtc;
+  using minirtc::video_bitrate::kMinScreenResolutionPixels;
+  using minirtc::video_bitrate::MinAdaptivePixels;
+  bool ok = true;
+
+  // 1. MinAdaptivePixels enforces 960x540 floor for >=540p screen sources and
+  //    never upscales sub-540p sources.
+  ok &= Expect(MinAdaptivePixels(MiniRtcVideoContentTypeScreenContent, 1920 * 1080) ==
+                   kMinScreenResolutionPixels &&
+               MinAdaptivePixels(MiniRtcVideoContentTypeScreenContent, 3840 * 2160) ==
+                   kMinScreenResolutionPixels &&
+               MinAdaptivePixels(MiniRtcVideoContentTypeScreenContent, 960 * 540) ==
+                   kMinScreenResolutionPixels &&
+               MinAdaptivePixels(MiniRtcVideoContentTypeScreenContent, 800 * 450) ==
+                   800 * 450 &&
+               MinAdaptivePixels(MiniRtcVideoContentTypeScreenContent, 640 * 360) ==
+                   640 * 360,
+               "MinAdaptivePixels must enforce 960x540 floor without upscaling <540p sources");
+
+  // MinimumResolution also respects 960x540 floor and never upscales small sources.
+  const auto min_1080p = ResolutionAdapter::MinimumResolution(1920, 1080);
+  const auto min_360p = ResolutionAdapter::MinimumResolution(640, 360);
+  ok &= Expect(min_1080p.first * min_1080p.second >= kMinScreenResolutionPixels &&
+                   min_360p.first == 640 && min_360p.second == 360,
+               "MinimumResolution must enforce 540p floor on 1080p and keep 360p un-upscaled");
+
+  // 2. MaintainFrameRate & Balanced under extreme low bitrates must never drop
+  //    below 960x540 pixels on 1080p/1440p/4K screen sources.
+  for (MiniRtcVideoDegradationPreference pref : {
+           MiniRtcVideoDegradationPreferenceMaintainFrameRate,
+           MiniRtcVideoDegradationPreferenceBalanced,
+       }) {
+    for (const auto& [src_w, src_h] : std::vector<std::pair<int, int>>{
+             {1920, 1080}, {2560, 1440}, {3840, 2160}}) {
+      ResolutionAdapter adapter(MiniRtcVideoQualityHigh, 60,
+                                MiniRtcVideoContentTypeScreenContent, pref, true);
+      int start_w = 0, start_h = 0;
+      ok &= Expect(adapter.GetStartupResolution(src_w, src_h, &start_w, &start_h) == 0 &&
+                       start_w * start_h >= kMinScreenResolutionPixels,
+                   "GetStartupResolution must never scale >=540p source below 960x540");
+
+      for (int low_bps : {150'000, 300'000, 500'000}) {
+        int out_w = 0, out_h = 0;
+        ok &= Expect(adapter.GetResolution(low_bps, src_w, src_h, &out_w, &out_h) == 0 &&
+                         out_w * out_h >= kMinScreenResolutionPixels,
+                     "MaintainFrameRate/Balanced GetResolution must never drop below 960x540");
+      }
+
+      // Repeated GetNextLowerResolution steps must never emit < 960x540 and
+      // must stop with {-1, -1} once the 540p floor is reached.
+      int cur_w = src_w;
+      int cur_h = src_h;
+      bool stopped_at_floor = false;
+      for (int step = 0; step < 20; ++step) {
+        const auto next = adapter.GetNextLowerResolution(cur_w, cur_h, src_w, src_h);
+        if (next.first == -1 && next.second == -1) {
+          stopped_at_floor = true;
+          break;
+        }
+        ok &= Expect(next.first > 0 && next.second > 0 &&
+                         next.first * next.second >= kMinScreenResolutionPixels,
+                     "GetNextLowerResolution must never step below 960x540 floor");
+        cur_w = next.first;
+        cur_h = next.second;
+      }
+      ok &= Expect(stopped_at_floor &&
+                       cur_w * cur_h >= kMinScreenResolutionPixels,
+                   "GetNextLowerResolution must stop cleanly at or above 960x540 floor");
+    }
+
+    // Sub-540p source (640x360) must never be upscaled and never step lower.
+    ResolutionAdapter small_adapter(MiniRtcVideoQualityHigh, 60,
+                                    MiniRtcVideoContentTypeScreenContent, pref, true);
+    int s_start_w = 0, s_start_h = 0, s_res_w = 0, s_res_h = 0;
+    const auto small_lower = small_adapter.GetNextLowerResolution(640, 360, 640, 360);
+    ok &= Expect(small_adapter.GetStartupResolution(640, 360, &s_start_w, &s_start_h) == 0 &&
+                     s_start_w == 640 && s_start_h == 360 &&
+                     small_adapter.GetResolution(150'000, 640, 360, &s_res_w, &s_res_h) == 0 &&
+                     s_res_w == 640 && s_res_h == 360 &&
+                     small_lower.first == -1 && small_lower.second == -1,
+                 "sub-540p screen source must stay at source resolution without upscaling or stepping lower");
+  }
+
+  // 3. Default MaintainResolution keeps native resolution even at 150 kbps.
+  {
+    ResolutionAdapter clarity(MiniRtcVideoQualityHigh, 60,
+                              MiniRtcVideoContentTypeScreenContent,
+                              MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+    int out_w = 0, out_h = 0;
+    ok &= Expect(clarity.GetResolution(150'000, 1920, 1080, &out_w, &out_h) == 0 &&
+                     out_w == 1920 && out_h == 1080,
+                 "MaintainResolution must preserve full native resolution");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -3882,6 +3980,7 @@ int main() {
   ok &= TestIssue5LowRttSoftFirBackoffAndHardTimeoutRecovery();
   ok &= TestIssue5CcfbOutOfOrderRewindBound();
   ok &= TestIssue5BulkPacerTieredYieldAndDataChannelRecovery();
+  ok &= TestResolutionAdapter540pFloorProtection();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

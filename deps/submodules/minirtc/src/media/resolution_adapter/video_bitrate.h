@@ -24,6 +24,15 @@ struct Tier {
 
 extern const std::array<Tier, 8> kTiers;
 
+// Minimum adaptive spatial floor for desktop screen-content streams (960x540).
+// Sources smaller than 540p are never upscaled and keep their native pixels.
+inline constexpr int kMinScreenResolutionWidth = 960;
+inline constexpr int kMinScreenResolutionHeight = 540;
+inline constexpr int kMinScreenResolutionPixels =
+    kMinScreenResolutionWidth * kMinScreenResolutionHeight;
+
+int MinAdaptivePixels(MiniRtcVideoContentType content_type, int max_pixels);
+
 inline constexpr int MaxBitrateBpsForVideoQuality(MiniRtcVideoQuality quality) {
   switch (quality) {
     case MiniRtcVideoQualityLow: return kVideoQualityLowMaxBitrateBps;

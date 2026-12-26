@@ -3565,8 +3565,8 @@ std::string CrossDeskServiceHost::HandlePinUnlockStart(
       pin_box->Zero();
 
       // Allow enough pipe budget for lock-screen curtain wake + Winlogon focus
-      // acquisition (~3.2s) + PIN typing + auto-submit wait (~0.7s).
-      constexpr DWORD kPinUnlockHelperPipeTimeoutMs = 9000;
+      // acquisition (~5.5s) + PIN typing + auto-submit wait (~0.7s).
+      constexpr DWORD kPinUnlockHelperPipeTimeoutMs = 11500;
       static_assert(kPinUnlockHelperPipeTimeoutMs ==
                     pin_unlock_policy::kServiceHelperPinPipeTimeoutMs);
       std::wstring pin_pipe_name;

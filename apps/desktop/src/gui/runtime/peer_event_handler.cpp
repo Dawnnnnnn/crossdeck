@@ -899,6 +899,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
       if (!runtime->UsesHostMirror(remote_id)) {
         runtime->AnnounceHostCapabilities(remote_id);
         runtime->ScheduleDisplayDpiAnnounce(remote_id);
+        runtime->SendPrivacyStatusToController(remote_id);
+        runtime->SendCurrentScreenLockStatusToController(remote_id);
       } else {
         runtime->SendCurrentHostAudioStatus(remote_id);
       }
@@ -1141,7 +1143,7 @@ void GuiRuntime::AnnounceHostCapabilities(const std::string& id) {
 #ifdef _WIN32
       message["windows_unlock_probe"] = true;
 #elif defined(__APPLE__)
-      if (!unattended_host_) message["macos_unlock_probe"] = true;
+      message["macos_unlock_probe"] = true;
 #else
       message["linux_unlock_probe"] = true;
 #endif

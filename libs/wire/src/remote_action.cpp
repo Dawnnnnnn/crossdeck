@@ -923,6 +923,33 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       object["extended_display_status"] = std::move(st_json);
       break;
     }
+    case ControlType::screen_lock_status: {
+      const auto& st = action.screen_lock_st;
+      if (st.default_mode > 1) return {};
+      std::size_t platform_len = 0;
+      while (platform_len < sizeof(st.platform) &&
+             st.platform[platform_len] != '\0') {
+        ++platform_len;
+      }
+      std::size_t reason_len = 0;
+      while (reason_len < sizeof(st.reason) && st.reason[reason_len] != '\0') {
+        ++reason_len;
+      }
+      object["screen_lock_status"] = {
+          {"locked", st.locked},
+          {"unlockable", st.unlockable},
+          {"password_supported", st.password_supported},
+          {"pin_supported", st.pin_supported},
+          {"default_mode", st.default_mode},
+          {"cooldown_remaining_ms", st.cooldown_remaining_ms},
+          {"revision", st.revision},
+          {"platform",
+           BoundedUtf8String(std::string(st.platform, platform_len),
+                             sizeof(st.platform) - 1)},
+          {"reason", BoundedUtf8String(std::string(st.reason, reason_len),
+                                       sizeof(st.reason) - 1)}};
+      break;
+    }
     case ControlType::disconnect_lock_request:
     case ControlType::disconnect_lock_result:
       object["request_id"] = action.lock_request_id;
@@ -2036,6 +2063,72 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         if (!ValidExtendedDisplayStatus(output.extended_display_st)) {
           return false;
+        }
+        break;
+      }
+      case ControlType::screen_lock_status: {
+        const auto& st = object.at("screen_lock_status");
+        if (!st.is_object() || !st.contains("locked") ||
+            !st.at("locked").is_boolean()) {
+          return false;
+        }
+        output.screen_lock_st = {};
+        output.screen_lock_st.locked = st.at("locked").get<bool>();
+        auto read_optional_bool = [&](const char* key, bool& dest) -> bool {
+          const auto it = st.find(key);
+          if (it == st.end()) {
+            dest = false;
+            return true;
+          }
+          if (!it->is_boolean()) return false;
+          dest = it->get<bool>();
+          return true;
+        };
+        if (!read_optional_bool("unlockable",
+                                output.screen_lock_st.unlockable) ||
+            !read_optional_bool("password_supported",
+                                output.screen_lock_st.password_supported) ||
+            !read_optional_bool("pin_supported",
+                                output.screen_lock_st.pin_supported)) {
+          return false;
+        }
+        if (st.contains("default_mode")) {
+          int64_t mode = 0;
+          if (!ReadInteger(st, "default_mode", 0, 1, mode)) return false;
+          output.screen_lock_st.default_mode = static_cast<uint8_t>(mode);
+        }
+        if (st.contains("cooldown_remaining_ms")) {
+          int64_t cooldown = 0;
+          if (!ReadInteger(st, "cooldown_remaining_ms", 0, UINT32_MAX,
+                           cooldown)) {
+            return false;
+          }
+          output.screen_lock_st.cooldown_remaining_ms =
+              static_cast<uint32_t>(cooldown);
+        }
+        if (st.contains("revision")) {
+          int64_t rev = 0;
+          if (!ReadInteger(st, "revision", 0, UINT32_MAX, rev)) return false;
+          output.screen_lock_st.revision = static_cast<uint32_t>(rev);
+        }
+        if (st.contains("platform")) {
+          if (!st.at("platform").is_string()) return false;
+          const auto& platform = st.at("platform").get_ref<const std::string&>();
+          if (platform.size() > 256 ||
+              platform.find('\0') != std::string::npos) {
+            return false;
+          }
+          CopyBoundedUtf8(output.screen_lock_st.platform,
+                          sizeof(output.screen_lock_st.platform), platform);
+        }
+        if (st.contains("reason")) {
+          if (!st.at("reason").is_string()) return false;
+          const auto& reason = st.at("reason").get_ref<const std::string&>();
+          if (reason.size() > 256 || reason.find('\0') != std::string::npos) {
+            return false;
+          }
+          CopyBoundedUtf8(output.screen_lock_st.reason,
+                          sizeof(output.screen_lock_st.reason), reason);
         }
         break;
       }

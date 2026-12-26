@@ -182,7 +182,6 @@ class ConfigCenter {
   int SetFunctionShortcuts(const std::map<std::string, std::string>& bindings);
   int ResetFunctionShortcuts();
   int SetHideFloatingBallInFullscreen(bool hidden);
-  int SetStutterHintSuppressed(bool suppressed);
   int ResetAllDeviceMemories();
   int SetSwapMacosCtrlCmd(bool enabled);
 #ifdef _WIN32
@@ -338,9 +337,6 @@ class ConfigCenter {
   bool IsHideFloatingBallInFullscreen() const {
     return hide_floating_ball_in_fullscreen_.load();
   }
-  bool IsStutterHintSuppressed() const {
-    return stutter_hint_suppressed_.load();
-  }
   std::string GetFileTransferSavePath() const;
 
   int Load(LoadMode mode = LoadMode::RepairFile);
@@ -443,7 +439,6 @@ class ConfigCenter {
   std::atomic<bool> gamepad_passthrough_enabled_{true};
   std::atomic<bool> gamepad_rumble_enabled_{true};
   std::atomic<bool> hide_floating_ball_in_fullscreen_{false};
-  std::atomic<bool> stutter_hint_suppressed_{false};
   std::string file_transfer_save_path_ = "";
 };
 }  // namespace crossdesk

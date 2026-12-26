@@ -674,10 +674,58 @@ bool TestMacUnlockHelpersAndBackoffStateMachine() {
     ok &= Expect(!backoff.IsCoolingDown(t0 + 61s), "still not cooling down after 2 failures");
     ok &= Expect(backoff.RecordFailure(t0 + 120s), "3rd failure within 5 min must trigger cooldown");
     ok &= Expect(backoff.IsCoolingDown(t0 + 120s), "cooldown active immediately after 3rd failure");
+    ok &= Expect(backoff.RemainingCooldownMs(t0 + 120s) == 300000u &&
+                     backoff.RemainingCooldownMs(t0 + 120s + 299s) == 1000u,
+                 "RemainingCooldownMs must report exact remaining duration");
     ok &= Expect(backoff.IsCoolingDown(t0 + 120s + 299s),
                  "cooldown must remain active at 4m59s");
-    ok &= Expect(!backoff.IsCoolingDown(t0 + 120s + 300s),
+    ok &= Expect(!backoff.IsCoolingDown(t0 + 120s + 300s) &&
+                     backoff.RemainingCooldownMs(t0 + 120s + 300s) == 0u,
                  "cooldown must expire after full 5 minutes");
+  }
+
+  // 3b. Credential rejection classifier & reentrant unlock_nonce isolation.
+  {
+    using namespace crossdesk::unlock;
+    ok &= Expect(IsCredentialRejectionReason("password_rejected") &&
+                     IsCredentialRejectionReason("pin_rejected") &&
+                     IsCredentialRejectionReason("invalid_credentials") &&
+                     IsCredentialRejectionReason("bad_password") &&
+                     !IsCredentialRejectionReason("pin_unlock_cooldown") &&
+                     !IsCredentialRejectionReason("pin_unlock_timeout") &&
+                     !IsCredentialRejectionReason("desktop_not_winlogon") &&
+                     !IsCredentialRejectionReason(""),
+                 "IsCredentialRejectionReason must only match explicit credential rejections");
+    ok &= Expect(ShouldDeleteSavedCredentialOnRejection(false, "password_rejected") &&
+                     ShouldDeleteSavedCredentialOnRejection(false, "pin_rejected") &&
+                     ShouldDeleteSavedCredentialOnRejection(false, "") &&
+                     !ShouldDeleteSavedCredentialOnRejection(true, "password_rejected") &&
+                     !ShouldDeleteSavedCredentialOnRejection(false, "pin_unlock_cooldown") &&
+                     !ShouldDeleteSavedCredentialOnRejection(false, "pin_unlock_timeout") &&
+                     !ShouldDeleteSavedCredentialOnRejection(false, "logon_ui_focus_not_edit"),
+                 "ShouldDeleteSavedCredentialOnRejection must preserve credentials on non-credential failures");
+
+    // Two consecutive reentrant rounds in the same session use distinct nonces & ephemeral keys.
+    const auto r1 = Generate();
+    const auto r2 = Generate();
+    const std::string route = R"(["signal",false,"api.crossdesk.cn",9099,"123456789"])";
+    Offer round1{"1111111111111111111111111111111111111111111111111111111111111111",
+                 "host-key-reentrant", r1.encoded, "macos:501:alice", false};
+    Offer round2{"2222222222222222222222222222222222222222222222222222222222222222",
+                 "host-key-reentrant", r2.encoded, "macos:501:alice", false};
+    ok &= Expect(round1.Transcript(route) != round2.Transcript(route) &&
+                     round1.Receipt("accepted") != round2.Receipt("accepted"),
+                 "distinct reentrant unlock_nonce rounds must have distinct transcripts & receipts");
+    Password pw;
+    pw.text = "ReentrantPass#42";
+    const auto pkt1 = Seal(round1, route, pw);
+    const auto pkt2 = Seal(round2, route, pw);
+    Password out;
+    ok &= Expect(Open(r1, round1, route, pkt1, out) && out.text == pw.text &&
+                     Open(r2, round2, route, pkt2, out) && out.text == pw.text &&
+                     !Open(r2, round2, route, pkt1, out) &&
+                     !Open(r1, round2, route, pkt1, out),
+                 "reentrant HPKE ciphertexts must not replay across rounds");
   }
 
   // 4. Sliding window pruning: failures older than 5 minutes age out.

@@ -146,7 +146,13 @@ struct PlatformIntegrationState {
   bool mac_accessibility_permission_granted_ = false;
   bool mac_screen_recording_permission_requested_ = false;
   bool mac_accessibility_permission_requested_ = false;
+  uint64_t mac_last_lock_notification_gen_ = 0;
 #endif
+  mutable std::mutex host_screen_lock_mutex_;
+  ScreenLockStatusAction host_screen_lock_status_{};
+  bool host_screen_lock_initialized_ = false;
+  uint32_t host_screen_lock_revision_ = 0;
+  std::chrono::steady_clock::time_point last_host_screen_lock_poll_{};
 };
 
 struct UserSettingsState {

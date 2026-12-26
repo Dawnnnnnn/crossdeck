@@ -927,6 +927,14 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   }
+  if (remote_action.type == ControlType::screen_lock_status) {
+    if (viewer && source_id == viewer->control_data_label_ &&
+        !viewer->closing_ &&
+        viewer->connection_status_ == MiniRtcConnectionConnected) {
+      runtime->ApplyRemoteScreenLockStatus(*viewer, remote_action.screen_lock_st);
+    }
+    return;
+  }
 
   if (remote_action.type == ControlType::cursor_image) {
     if (!viewer || (source_id != viewer->mouse_label_ &&

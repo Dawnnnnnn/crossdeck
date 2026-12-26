@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -59,6 +60,22 @@ class FailureBackoff {
       return false;
     }
     return true;
+  }
+
+  uint32_t RemainingCooldownMs(Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (!cooldown_active_) return 0;
+    if (now >= cooldown_until_) {
+      cooldown_active_ = false;
+      failures_.clear();
+      return 0;
+    }
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        cooldown_until_ - now);
+    if (remaining.count() <= 0) return 0;
+    constexpr int64_t kMaxMs = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+    return remaining.count() > kMaxMs ? std::numeric_limits<uint32_t>::max()
+                                      : static_cast<uint32_t>(remaining.count());
   }
 
   void RecordFailure(Clock::time_point now = Clock::now()) {
@@ -184,48 +201,72 @@ Bus SystemBus() {
   return {bus, sd_bus_flush_close_unref};
 }
 
-// A systemd user service may live outside the session scope. GDM also resolves
-// such callers to their user's graphical session. Never follow a different VT.
-LockedConsole ReadConsole(bool want_locked) {
-  if (getuid() == 0 || geteuid() != getuid() || std::getenv("CROSSDESK_HEADLESS_ACTIVE")) return {};
-  const char* desktop = std::getenv("XDG_CURRENT_DESKTOP");
-  if (!desktop || (":" + std::string(desktop) + ":").find(":GNOME:") == std::string::npos)
-    return {};
+struct Login1SessionInfo {
+  bool valid = false;
+  bool locked = false;
+  bool is_gnome_gdm = false;
+  std::string session;
+  std::string username;
+  std::string account;
+};
+
+Login1SessionInfo QueryLogin1Session() {
+  Login1SessionInfo info{};
+  if (getuid() == 0 || geteuid() != getuid() || std::getenv("CROSSDESK_HEADLESS_ACTIVE"))
+    return info;
   char* value = nullptr;
-  if (sd_pid_get_session(0, &value) < 0 && sd_uid_get_display(getuid(), &value) < 0) return {};
+  if (sd_pid_get_session(0, &value) < 0 && sd_uid_get_display(getuid(), &value) < 0) return info;
   const auto id = TakeString(value);
   const char* inherited = std::getenv("XDG_SESSION_ID");
-  if (inherited && *inherited && id != inherited) return {};
-  uid_t owner;
+  if (inherited && *inherited && id != inherited) return info;
+  uid_t owner = 0;
   if (sd_session_get_uid(id.c_str(), &owner) < 0 || owner != getuid() ||
       sd_session_is_active(id.c_str()) <= 0 || sd_session_is_remote(id.c_str()) != 0 ||
       SessionProperty(sd_session_get_class, id) != "user" ||
-      SessionProperty(sd_session_get_seat, id).empty() ||
-      !SessionProperty(sd_session_get_service, id).starts_with("gdm-"))
-    return {};
+      SessionProperty(sd_session_get_seat, id).empty())
+    return info;
   const auto type = SessionProperty(sd_session_get_type, id);
-  if (type != "wayland" && type != "x11") return {};
+  if (type != "wayland" && type != "x11") return info;
 
   auto bus = SystemBus();
   sd_bus_message* raw = nullptr;
   if (!bus || sd_bus_call_method(bus.get(), kLogin, "/org/freedesktop/login1",
                                  "org.freedesktop.login1.Manager", "GetSession", nullptr, &raw, "s",
                                  id.c_str()) < 0)
-    return {};
+    return info;
   Message session(raw, sd_bus_message_unref);
   const char* path = nullptr;
   int locked = 0;
   if (sd_bus_message_read(session.get(), "o", &path) <= 0 ||
       sd_bus_get_property_trivial(bus.get(), kLogin, path, kSession, "LockedHint", nullptr, 'b',
-                                  &locked) < 0 ||
-      bool(locked) != want_locked)
-    return {};
+                                  &locked) < 0)
+    return info;
   value = nullptr;
   if (sd_bus_get_property_string(bus.get(), kLogin, path, kSession, "Name", nullptr, &value) < 0)
-    return {};
+    return info;
   auto name = TakeString(value);
-  if (name.empty()) return {};
-  return {id, name, "linux:" + std::to_string(owner) + ":" + name};
+  if (name.empty()) return info;
+
+  const char* desktop = std::getenv("XDG_CURRENT_DESKTOP");
+  const bool is_gnome =
+      desktop && (":" + std::string(desktop) + ":").find(":GNOME:") != std::string::npos;
+  const bool is_gdm = SessionProperty(sd_session_get_service, id).starts_with("gdm-");
+
+  info.valid = true;
+  info.locked = (locked != 0);
+  info.is_gnome_gdm = is_gnome && is_gdm;
+  info.session = id;
+  info.username = name;
+  info.account = "linux:" + std::to_string(owner) + ":" + name;
+  return info;
+}
+
+// A systemd user service may live outside the session scope. GDM also resolves
+// such callers to their user's graphical session. Never follow a different VT.
+LockedConsole ReadConsole(bool want_locked) {
+  const auto info = QueryLogin1Session();
+  if (!info.valid || !info.is_gnome_gdm || info.locked != want_locked) return {};
+  return {info.session, info.username, info.account};
 }
 
 bool PasswordAuthenticationEnabled() {
@@ -445,6 +486,31 @@ LockedConsole CurrentLock() {
   auto console = ReadConsole(true);
   if (!console.session.empty() && !PasswordAuthenticationEnabled()) return {};
   return console;
+}
+
+LockStatusSnapshot QueryLockStatus() {
+  LockStatusSnapshot snapshot{};
+  const auto info = QueryLogin1Session();
+  if (!info.valid || !info.locked) {
+    return snapshot;
+  }
+  snapshot.locked = true;
+  if (!info.is_gnome_gdm) {
+    snapshot.unlockable = false;
+    snapshot.reason = "unsupported_desktop";
+    return snapshot;
+  }
+  if (!PasswordAuthenticationEnabled()) {
+    snapshot.unlockable = false;
+    snapshot.reason = "password_auth_disabled";
+    return snapshot;
+  }
+  snapshot.unlockable = true;
+  snapshot.cooldown_remaining_ms = Backoff().RemainingCooldownMs(Clock::now());
+  if (snapshot.cooldown_remaining_ms > 0) {
+    snapshot.reason = "cooldown";
+  }
+  return snapshot;
 }
 bool StillLocked(const LockedConsole& console) { return Matches(console, true); }
 

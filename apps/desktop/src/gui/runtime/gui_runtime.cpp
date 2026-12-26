@@ -2316,6 +2316,11 @@ void GuiRuntime::NotifyActivePeersNetworkChanged(bool has_active_network) {
   std::unordered_set<MiniRtcPeerPtr*> notified;
   for (const auto& props : active_sessions) {
     if (!props || props->closing_ || !props->peer_) continue;
+    if (has_active_network &&
+        props->connection_status_.load() == MiniRtcConnectionConnected) {
+      std::lock_guard lock(props->privacy_status_mutex_);
+      props->privacy_query_requested_ = true;
+    }
     if (notified.insert(props->peer_).second) {
       const int ret =
           PeerNotifyNetworkChanged(props->peer_, has_active_network);

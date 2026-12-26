@@ -120,6 +120,24 @@ struct SessionUnlockSnapshot {
   std::string submitted_mode = unlock::kPasswordMode;
   std::string result_reason;
   std::string notice;
+  bool request_in_flight = false;
+  bool manual_trigger = false;
+  std::string offer_nonce;
+};
+
+// Thread-safe snapshot of cross-platform remote lock-screen detection state.
+struct RemoteScreenLockSnapshot {
+  bool received = false;
+  bool locked = false;
+  bool unlockable = false;
+  bool password_supported = false;
+  bool pin_supported = false;
+  uint8_t default_mode = 0;  // 0 = password, 1 = pin
+  uint32_t cooldown_remaining_ms = 0;
+  uint32_t revision = 0;
+  std::string platform;
+  std::string reason;
+  bool fallback_from_service_status = false;
 };
 
 // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
@@ -209,6 +227,14 @@ class GuiRuntime : protected gui_detail::GuiState {
                                   int quality) const;
   SessionUnlockSnapshot GetSessionUnlockSnapshot(
       const std::string& remote_id) const;
+  RemoteScreenLockSnapshot GetRemoteScreenLockSnapshot(
+      const std::string& remote_id) const;
+  bool RequestSessionUnlock(gui_detail::RemoteSession& session,
+                            bool manual = true);
+  bool RequestSessionUnlock(
+      const std::shared_ptr<gui_detail::RemoteSession>& session,
+      bool manual = true);
+  bool RequestSessionUnlock(const std::string& remote_id, bool manual = true);
   bool SubmitWindowsUnlock(const std::string& remote_id,
                            std::string_view secret, bool remember,
                            bool blank = false,
@@ -489,7 +515,11 @@ class GuiRuntime : protected gui_detail::GuiState {
 #endif
     bool locked_on_connect = false;
     bool unlock_requested = false;
+    bool unlock_request_manual = false;
+    bool unlock_reentrant_supported = false;
     bool supports_blank_password = false;
+    std::chrono::steady_clock::time_point unlock_retry_until{};
+    std::chrono::steady_clock::time_point next_unlock_retry_at{};
 #endif
     bool pending = false, invalid = false, closing = false, capable = false;
     bool IsTrusted(const TrustedDevices* devices) const {
@@ -500,6 +530,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::mutex controller_trust_mutex_;
   std::map<std::string, ControllerTrust> controller_trust_;
   void SetControllerPrivacySupport(const std::string& remote_id, bool supported);
+  void SendPrivacyStatusToController(const std::string& remote_id);
   // Caller holds connection_status_mutex_ exclusively. Turns privacy off when
   // any connected controller lacks support, or on for the first automatic one.
   void ApplyPrivacyAdmission(bool automatic_enable);
@@ -594,6 +625,12 @@ class GuiRuntime : protected gui_detail::GuiState {
   void ResetRemoteServiceStatus(RemoteSession& props);
   void ApplyRemoteServiceStatus(RemoteSession& props,
                                 const ServiceStatus& status);
+  void ApplyRemoteScreenLockStatus(RemoteSession& props,
+                                   const ScreenLockStatusAction& status);
+  void PublishHostScreenLockStatus(const ScreenLockStatusAction& status,
+                                   bool force = false);
+  void SendCurrentScreenLockStatusToController(const std::string& remote_id);
+  void TickHostScreenLockStatus();
 #if _WIN32
   void ResetLocalWindowsServiceState(bool clear_pending_sas);
   std::string WindowsInputStage() const {

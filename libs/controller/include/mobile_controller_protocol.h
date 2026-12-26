@@ -24,6 +24,9 @@ inline std::string PrivacyMessage(int flag, bool block_local_input) {
   action.pc = {static_cast<PrivacyCommandFlag>(flag), block_local_input};
   return action.to_json();
 }
+inline std::string PrivacyQueryMessage() {
+  return PrivacyMessage(static_cast<int>(PrivacyCommandFlag::query), false);
+}
 inline std::string SecureAttentionMessage() {
   RemoteAction action{};
   action.type = service_command;

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -228,6 +229,22 @@ class FailureBackoff {
     return true;
   }
 
+  uint32_t RemainingCooldownMs(Clock::time_point now = Clock::now()) {
+    std::lock_guard lock(mutex_);
+    if (!cooldown_active_) return 0;
+    if (now >= cooldown_until_) {
+      cooldown_active_ = false;
+      failures_.clear();
+      return 0;
+    }
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        cooldown_until_ - now);
+    if (remaining.count() <= 0) return 0;
+    constexpr int64_t kMaxMs = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+    return remaining.count() > kMaxMs ? std::numeric_limits<uint32_t>::max()
+                                      : static_cast<uint32_t>(remaining.count());
+  }
+
   // Records one authentication failure and returns true if cooldown is now active.
   bool RecordFailure(Clock::time_point now = Clock::now()) {
     std::lock_guard lock(mutex_);
@@ -279,9 +296,19 @@ class FailureBackoff {
   Clock::time_point cooldown_until_{};
 };
 
+struct LockStatusSnapshot {
+  bool locked = false;
+  bool unlockable = false;
+  uint32_t cooldown_remaining_ms = 0;
+  std::string reason;
+};
+
 struct HostRequest;
 
 LockedConsole CurrentLock();
+LockStatusSnapshot QueryLockStatus();
+void EnsureLockNotificationObserver();
+uint64_t LockNotificationGeneration();
 bool StillLocked(const LockedConsole& console);
 std::shared_ptr<HostRequest> Request(const LockedConsole& console, std::string_view password);
 Outcome Poll(const std::shared_ptr<HostRequest>& request);

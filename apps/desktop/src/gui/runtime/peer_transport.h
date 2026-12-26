@@ -30,6 +30,7 @@ int PeerReconnectSignal(MiniRtcPeerPtr*);
 int PeerDisconnectPeerConnection(MiniRtcPeerPtr*, const char*, const char*);
 int PeerUpdateConnectionParams(MiniRtcPeerPtr* peer, const MiniRtcConnectionParams& params);
 int PeerNotifyNetworkChanged(MiniRtcPeerPtr* peer, bool has_active_network);
+int PeerSendPrivacyQuery(MiniRtcPeerPtr* peer);
 
 }  // namespace crossdesk
 

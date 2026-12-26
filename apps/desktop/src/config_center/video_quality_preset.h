@@ -11,27 +11,37 @@
 
 namespace crossdesk {
 
-// 4+1 unified quality scene presets + Custom marker when user overrides
-// individual advanced parameters.
+// 4 unified crisp scene presets + Custom marker when user overrides
+// individual advanced parameters. Custom preserves wire/storage value 5 so
+// legacy value 4 (removed LowBandwidth) migrates cleanly back to SmartBalanced.
 enum class VideoQualityPreset : int {
   SmartBalanced = 0,  // Default: daily office & multi-tasking
   OfficeText = 1,     // Crisp code/docs/spreadsheets (4:4:4 + TextEnhance)
   CinemaOriginal = 2, // High-bitrate video/HDR/color grading
   Esports = 3,        // High-FPS lowest-latency gaming
-  LowBandwidth = 4,   // Weak network / metered / relay economy
   Custom = 5,         // Manual advanced override
 };
 
+inline constexpr int kLegacyLowBandwidthPresetValue = 4;
 inline constexpr int kMinVideoQualityPreset =
     static_cast<int>(VideoQualityPreset::SmartBalanced);
 inline constexpr int kMaxVideoQualityPreset =
     static_cast<int>(VideoQualityPreset::Custom);
 
 inline constexpr VideoQualityPreset NormalizeVideoQualityPreset(int value) noexcept {
-  if (value < kMinVideoQualityPreset || value > kMaxVideoQualityPreset) {
+  if (value == kLegacyLowBandwidthPresetValue) {
     return VideoQualityPreset::SmartBalanced;
   }
-  return static_cast<VideoQualityPreset>(value);
+  switch (value) {
+    case static_cast<int>(VideoQualityPreset::SmartBalanced):
+    case static_cast<int>(VideoQualityPreset::OfficeText):
+    case static_cast<int>(VideoQualityPreset::CinemaOriginal):
+    case static_cast<int>(VideoQualityPreset::Esports):
+    case static_cast<int>(VideoQualityPreset::Custom):
+      return static_cast<VideoQualityPreset>(value);
+    default:
+      return VideoQualityPreset::SmartBalanced;
+  }
 }
 
 struct VideoQualityPresetProfile {
@@ -94,15 +104,6 @@ inline VideoQualityPresetProfile ResolveVideoQualityPreset(
       p.sharpness_mode = 0;  // Off
       p.low_load_encoding = true;
       break;
-    case VideoQualityPreset::LowBandwidth:
-      p.quality = 0;  // Low (4M)
-      p.frame_rate_index = 0;  // 30 FPS
-      p.adaptation_policy = 2;  // Balanced
-      p.prefer_true_color_444 = false;
-      p.prefer_hdr_10bit = false;
-      p.sharpness_mode = 1;  // Standard
-      p.low_load_encoding = true;
-      break;
   }
   return p;
 }
@@ -116,7 +117,6 @@ inline VideoQualityPreset InferVideoQualityPreset(
       VideoQualityPreset::OfficeText,
       VideoQualityPreset::CinemaOriginal,
       VideoQualityPreset::Esports,
-      VideoQualityPreset::LowBandwidth,
   };
   for (auto preset : kCandidates) {
     const auto p = ResolveVideoQualityPreset(preset, ctx);

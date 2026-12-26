@@ -945,8 +945,9 @@ bool TestPinLockCurtainWakeAndUiaFocusPolicy() {
 
   // 11. Timeout hierarchy prevents premature pipe/worker expiration during wake.
   ok &= ExpectTrue(
-      "timeout budgets accommodate 3.2s wake + typing + 0.7s auto-submit + 4s verify",
-      kServiceHelperPinPipeTimeoutMs >= 8500 &&
+      "timeout budgets accommodate 5.5s wake + typing + 0.7s auto-submit + 4s verify",
+      kLockCurtainWakeBudgetMs == 5500 &&
+          kServiceHelperPinPipeTimeoutMs >= 11500 &&
           kServiceHelperPinPipeTimeoutMs > kLockCurtainWakeBudgetMs + 2000 &&
           kUnlockWorkerPollBudgetMs >
               kServiceHelperPinPipeTimeoutMs + kServiceUnlockVerifyTimeoutMs &&
@@ -1321,7 +1322,9 @@ int main() {
   ok &= ExpectContains("service_host.cpp", service_host,
                        "DeleteFileW");
   ok &= ExpectContains("service_host.cpp", service_host,
-                       "kPinUnlockHelperPipeTimeoutMs = 9000");
+                       "kPinUnlockHelperPipeTimeoutMs = 11500");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "SetThreadExecutionState");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
                        "ActivePipeClientTracker");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
@@ -1337,9 +1340,11 @@ int main() {
   ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
                        "SecureZeroMemory");
   ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
-                       "kPinWorkerPollBudgetMs = 17000");
+                       "SetThreadExecutionState");
   ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
-                       "kPinRequestLifetimeMs = 20000");
+                       "kPinWorkerPollBudgetMs = 20000");
+  ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
+                       "kPinRequestLifetimeMs = 24000");
   ok &= ExpectContains("virtual_display_provisioner.cpp", provisioner_cpp,
                        "PrivacyOutputState::isolated");
   ok &= ExpectContains("virtual_display_provisioner.cpp", provisioner_cpp,

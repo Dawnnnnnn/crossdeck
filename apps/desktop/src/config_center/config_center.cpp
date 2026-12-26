@@ -236,6 +236,8 @@ int ConfigCenter::Load(LoadMode mode) {
   // The legacy global flag carries no release identity.
   persist_config_migration |=
       ini_->Delete(section_, "sponsorship_prompt_dismissed");
+  persist_config_migration |=
+      ini_->Delete(section_, "stutter_hint_suppressed");
 
   language_ = LanguageFromSetting(
       ini_->GetLongValue(section_, "language", LanguageSettingValue(language_)));
@@ -625,8 +627,6 @@ int ConfigCenter::Load(LoadMode mode) {
       ini_->GetBoolValue(section_, "gamepad_rumble_enabled", true));
   hide_floating_ball_in_fullscreen_.store(
       ini_->GetBoolValue(section_, "hide_floating_ball_in_fullscreen", false));
-  stutter_hint_suppressed_.store(
-      ini_->GetBoolValue(section_, "stutter_hint_suppressed", false));
 
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
@@ -835,8 +835,6 @@ int ConfigCenter::Save() {
                      gamepad_rumble_enabled_.load());
   ini_->SetBoolValue(section_, "hide_floating_ball_in_fullscreen",
                      hide_floating_ball_in_fullscreen_.load());
-  ini_->SetBoolValue(section_, "stutter_hint_suppressed",
-                     stutter_hint_suppressed_.load());
   {
     std::lock_guard lock(ini_->mapping_mutex);
     ini_->SetValue(section_, "function_shortcuts",
@@ -1682,16 +1680,6 @@ int ConfigCenter::SetHideFloatingBallInFullscreen(bool hidden) {
   return 0;
 }
 
-int ConfigCenter::SetStutterHintSuppressed(bool suppressed) {
-  if (stutter_hint_suppressed_.load() == suppressed) return 0;
-  if (StoreValues({{"stutter_hint_suppressed",
-                    suppressed ? "true" : "false"}}) != 0) {
-    return -1;
-  }
-  stutter_hint_suppressed_.store(suppressed);
-  return 0;
-}
-
 int ConfigCenter::ResetAllDeviceMemories() {
   std::lock_guard lock(ini_->mapping_mutex);
   std::map<std::string, std::string> kept_mappings;
@@ -1714,7 +1702,6 @@ int ConfigCenter::ResetAllDeviceMemories() {
           {"render_scale_mode", std::to_string(kDefaultRenderScaleMode)},
           {"game_mouse_always_lock", "false"},
           {"auto_match_resolution", "false"},
-          {"stutter_hint_suppressed", "false"},
       }) != 0) {
     return -1;
   }
@@ -1730,7 +1717,6 @@ int ConfigCenter::ResetAllDeviceMemories() {
   render_scale_mode_.store(kDefaultRenderScaleMode);
   game_mouse_always_lock_.store(false);
   auto_match_resolution_.store(false);
-  stutter_hint_suppressed_.store(false);
   return 0;
 }
 

@@ -11,8 +11,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cmath>
-#include <optional>
 
 #include "minirtc.h"
 
@@ -153,126 +151,6 @@ class InSessionReconnectBackoff {
   int attempt_ = 0;
   Clock::time_point started_at_{};
   Clock::time_point next_attempt_at_{};
-};
-
-// Active stutter root-cause detector (fires after 5 consecutive degraded seconds).
-class StutterAttributionTracker {
- public:
-  using Clock = std::chrono::steady_clock;
-
-  enum class Cause {
-    NoStutter = 0,
-    HighPacketLoss = 1,
-    HighRtt = 2,
-    CodecLoad = 3,
-  };
-
-  struct Sample {
-    bool connected = false;
-    bool is_lan = false;
-    bool is_relay = false;
-    std::optional<double> rtt_ms;
-    double loss_rate_percent = 0.0;
-    int display_fps = 0;
-    int target_fps = 0;
-    std::optional<double> video_latency_ms;
-  };
-
-  struct Diagnosis {
-    Cause cause = Cause::NoStutter;
-    int rtt_ms = 0;
-    int loss_percent = 0;
-    int display_fps = 0;
-    int target_fps = 0;
-  };
-
-  static constexpr auto kTriggerDuration = std::chrono::seconds(5);
-  static constexpr auto kCooldownDuration = std::chrono::seconds(45);
-
-  void Reset() {
-    candidate_cause_ = Cause::NoStutter;
-    candidate_since_ = {};
-    active_ = {};
-  }
-
-  void Dismiss(Clock::time_point now) {
-    active_ = {};
-    candidate_cause_ = Cause::NoStutter;
-    candidate_since_ = {};
-    cooldown_until_ = now + kCooldownDuration;
-  }
-
-  const Diagnosis& Current() const noexcept { return active_; }
-
-  Diagnosis Update(const Sample& sample, Clock::time_point now,
-                   bool suppressed) {
-    if (suppressed || !sample.connected) {
-      Reset();
-      return active_;
-    }
-
-    Cause observed = Cause::NoStutter;
-    const double rtt = sample.rtt_ms.value_or(0.0);
-    const bool high_loss = sample.loss_rate_percent >= 3.0;
-    const bool high_rtt = sample.rtt_ms.has_value() && rtt >= 120.0;
-    const bool low_fps =
-        sample.target_fps >= 30 && sample.display_fps > 0 &&
-        sample.display_fps < static_cast<int>(sample.target_fps * 0.6);
-    const bool high_video_latency =
-        sample.video_latency_ms.has_value() &&
-        *sample.video_latency_ms >= 55.0 &&
-        (!sample.rtt_ms.has_value() || rtt < 80.0);
-
-    if (high_loss) {
-      observed = Cause::HighPacketLoss;
-    } else if (high_rtt) {
-      observed = Cause::HighRtt;
-    } else if (low_fps || high_video_latency) {
-      observed = Cause::CodecLoad;
-    }
-
-    if (observed == Cause::NoStutter) {
-      candidate_cause_ = Cause::NoStutter;
-      candidate_since_ = {};
-      if (active_.cause != Cause::NoStutter) {
-        if (healthy_since_ == Clock::time_point{}) {
-          healthy_since_ = now;
-        } else if (now - healthy_since_ >= std::chrono::seconds(4)) {
-          active_ = {};
-          healthy_since_ = {};
-        }
-      }
-      return active_;
-    }
-
-    healthy_since_ = {};
-    if (now < cooldown_until_ && active_.cause == Cause::NoStutter) {
-      return active_;
-    }
-
-    if (observed != candidate_cause_) {
-      candidate_cause_ = observed;
-      candidate_since_ = now;
-      return active_;
-    }
-
-    if (now - candidate_since_ >= kTriggerDuration) {
-      active_.cause = observed;
-      active_.rtt_ms = static_cast<int>(std::lround(rtt));
-      active_.loss_percent =
-          static_cast<int>(std::lround(sample.loss_rate_percent));
-      active_.display_fps = sample.display_fps;
-      active_.target_fps = sample.target_fps;
-    }
-    return active_;
-  }
-
- private:
-  Cause candidate_cause_ = Cause::NoStutter;
-  Clock::time_point candidate_since_{};
-  Clock::time_point healthy_since_{};
-  Clock::time_point cooldown_until_{};
-  Diagnosis active_{};
 };
 
 }  // namespace crossdesk::gui_detail

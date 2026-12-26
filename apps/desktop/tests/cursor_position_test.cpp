@@ -1157,6 +1157,71 @@ int main() {
         ok &= Expect(!reader.GetTrueColor444("other-host").has_value(),
                      "Unset device 4:4:4 preference must return nullopt to inherit ConfigCenter default");
       }
+
+      // One-time LowBandwidth (1A) persistence self-healing migration test.
+      {
+        const auto mig_path = tmp_dir / "legacy_low_bw_settings.json";
+        {
+          std::ofstream out(mig_path, std::ios::binary | std::ios::trunc);
+          out << R"({
+  "devices": {
+    "legacy-preset-4": {
+      "video_quality": 0,
+      "video_frame_rate": 30,
+      "video_preference": 2,
+      "quality_preset": 4
+    },
+    "polluted-tuple": {
+      "video_quality": 0,
+      "video_frame_rate": 30,
+      "video_preference": 0
+    },
+    "esports-clean": {
+      "video_quality": 2,
+      "video_frame_rate": 120,
+      "video_preference": 1,
+      "quality_preset": 3
+    }
+  }
+})";
+        }
+        crossdesk::RemoteDisplaySettingsStore migrated;
+        ok &= Expect(migrated.Load(mig_path),
+                     "legacy LowBandwidth settings store Load must succeed");
+        const auto dev_a = migrated.GetVideoSettings("legacy-preset-4");
+        const auto dev_b = migrated.GetVideoSettings("polluted-tuple");
+        const auto dev_c = migrated.GetVideoSettings("esports-clean");
+        const auto preset_a = migrated.GetQualityPreset("legacy-preset-4");
+        const auto preset_b = migrated.GetQualityPreset("polluted-tuple");
+        const auto preset_c = migrated.GetQualityPreset("esports-clean");
+        ok &= Expect(dev_a.has_value() && dev_a->quality == 2 &&
+                         dev_a->frame_rate == 60 && dev_a->preference == 1 &&
+                         preset_a.has_value() && *preset_a == 0,
+                     "legacy quality_preset=4 device must migrate to SmartBalanced {2,60,1}");
+        ok &= Expect(dev_b.has_value() && dev_b->quality == 2 &&
+                         dev_b->frame_rate == 60 && dev_b->preference == 1 &&
+                         preset_b.has_value() && *preset_b == 0,
+                     "polluted {0,30,!=1} device must migrate to SmartBalanced {2,60,1}");
+        ok &= Expect(dev_c.has_value() && dev_c->quality == 2 &&
+                         dev_c->frame_rate == 120 && dev_c->preference == 1 &&
+                         preset_c.has_value() && *preset_c == 3,
+                     "clean Esports device must not be altered by migration");
+
+        // Post-migration explicit custom settings must not be re-migrated.
+        crossdesk::VideoSettings manual_low{};
+        manual_low.quality = 0;
+        manual_low.frame_rate = 30;
+        manual_low.preference = 2;
+        ok &= Expect(migrated.RememberVideoSettings("polluted-tuple", manual_low),
+                     "explicit post-migration custom settings must save");
+        crossdesk::RemoteDisplaySettingsStore reloaded;
+        ok &= Expect(reloaded.Load(mig_path),
+                     "reloading migrated store must succeed");
+        const auto kept = reloaded.GetVideoSettings("polluted-tuple");
+        ok &= Expect(kept.has_value() && kept->quality == 0 &&
+                         kept->frame_rate == 30 && kept->preference == 2,
+                     "migration must be one-time and preserve post-migration user override");
+      }
       std::filesystem::remove_all(tmp_dir, ec);
 #endif
     }
