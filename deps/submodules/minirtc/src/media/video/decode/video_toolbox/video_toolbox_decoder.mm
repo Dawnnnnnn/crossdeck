@@ -94,6 +94,20 @@ bool IsDecoderSessionMalfunction(OSStatus status) {
          status == kVTVideoDecoderCallbackMessagingErr;
 }
 
+// kVTDecodeInfo_FrameInterrupted (1UL << 4) was added in the macOS 26 / iOS 26
+// VideoToolbox SDK (VTErrors.h). Define the matching bitmask when building
+// against older SDKs (e.g. macOS 15) while preserving runtime handling on
+// macOS 26+.
+#if (defined(__MAC_26_0) && defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && \
+     __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0) || \
+    (defined(__IPHONE_26_0) && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && \
+     __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_26_0)
+constexpr VTDecodeInfoFlags kVtDecodeInfoFrameInterrupted =
+    kVTDecodeInfo_FrameInterrupted;
+#else
+constexpr VTDecodeInfoFlags kVtDecodeInfoFrameInterrupted = 1UL << 4;
+#endif
+
 bool IsUsingHardwareAcceleratedDecoder(
     [[maybe_unused]] VTDecompressionSessionRef session) {
   if (!session) return false;
@@ -1049,7 +1063,7 @@ void VideoToolboxDecoder::Impl::HandleDecodeOutput(
   if (state->recovery.load() != Recovery::None) return;
 
   if (info_flags & kVTDecodeInfo_FrameDropped) return;
-  if (info_flags & kVTDecodeInfo_FrameInterrupted) {
+  if (info_flags & kVtDecodeInfoFrameInterrupted) {
     if (timestamps.generation == state->session_generation.load()) {
       state->RequestRecovery(Recovery::DecodeError);
       LOG_WARN("Decode callback frame interrupted; requesting keyframe recovery");
