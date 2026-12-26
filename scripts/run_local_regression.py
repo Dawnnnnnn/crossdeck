@@ -1644,6 +1644,7 @@ def run_android_pure_jvm_tests(ctx: BuildContext) -> CaseResult:
         jvm_root / "stubs/cn/crossdesk/mobile/RemoteShortcuts.java",
         jvm_root / "stubs/cn/crossdesk/mobile/RemoteVersionCheck.java",
         jvm_root / "stubs/cn/crossdesk/mobile/NativeSession.java",
+        jvm_root / "stubs/android/content/SharedPreferences.java",
         prod_pkg / "AppUpdatePackage.java",
         prod_pkg / "AppUpdateChecker.java",
         prod_pkg / "RemoteNetworkStatistics.java",
@@ -1651,6 +1652,9 @@ def run_android_pure_jvm_tests(ctx: BuildContext) -> CaseResult:
         prod_pkg / "RemoteViewport.java",
         prod_pkg / "TwoFingerScroll.java",
         prod_pkg / "TwoFingerGesture.java",
+        prod_pkg / "RemoteVideoSettings.java",
+        prod_pkg / "RemotePrivacyScreen.java",
+        prod_pkg / "RemoteScreenLockState.java",
         jvm_root / "AndroidPureJvmTests.java",
     ]
     missing = [str(p) for p in sources if not p.is_file()]

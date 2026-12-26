@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"Tela de privacidade"</string>
     <string name="text_e157fafb76aad954" formatted="false">"Privacidade desativada"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"A tela está desprotegida. Quem estiver em frente ao computador remoto poderá ver suas ações."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"Não foi possível confirmar a proteção da tela. Quem estiver em frente ao computador remoto poderá ver suas ações."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"Privacidade ativada"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"Tela de privacidade desbloqueada"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"Anormalidade na tela de privacidade"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"A tela de privacidade está temporariamente indisponível"</string>
-    <string name="text_4d59be3c75189032" formatted="false">"O status da tela de privacidade expirou, aguardando confirmação do computador"</string>
     <string name="text_1674532c70ed1db2" formatted="false">"Status da tela de privacidade a ser confirmado"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"Política de Privacidade"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"A política de privacidade não pode ser lida temporariamente. Recuse-se a se conectar à Internet e reinstale o aplicativo."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"Código, documentos e planilhas com nitidez nativa"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Formato de código de compartilhamento inválido"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Alternar monitor"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"Economizar dados"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Sincronização automática bidirecional da área de transferência"</string>
     <string name="text_afe208254a0462ad" formatted="false">"Sincronizar área de transferência por padrão"</string>
     <string name="text_69340fe31bedff60" formatted="false">"Escritório e texto"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"Ferramentas"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Pílula de rede minimalista no canto superior esquerdo, 100% transparente ao toque"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Alternado para controle virtual Xbox padrão"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"Alternado para modo fluido econômico para reduzir travamentos"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Comando de bloqueio de tela enviado"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"Tela de segurança remota aberta. Selecione Reiniciar no menu de energia."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"Layout importado: {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"Modos de cena de vídeo"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"Vídeo"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"A proporção difere do celular. Toque para ajustar à tela cheia."</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"Rede fraca"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"Fluido econômico"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"Confirmar reinicialização"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"Confirmar bloqueio"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"Baixa taxa de bits para dados móveis ou redes fracas"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"Ajustar agora"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"Tentar agora"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"Retrato"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"Combo"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"Vincular combinação de teclas"</string>
     <string name="text_401c5589fb81466d" formatted="false">"Codec, servidor, periféricos e perfis por dispositivo"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"Alta latência de rede ou perda de pacotes"</string>
     <string name="text_daa33584003096ce" formatted="false">"Diagnóstico de rede"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"Ajustar automaticamente à tela"</string>
     <string name="text_d663c0432827efb6" formatted="false">"Falha ao reconectar automaticamente"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"Silenciar áudio do host remoto"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"Sensibilidade da câmera: {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"Codec de vídeo e rede"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"Alta carga de decodificação ou queda de FPS"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"Trackpad · toque duplo arrastar"</string>
     <string name="text_59748124a68abf50" formatted="false">"Modo toque"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Selecione Reiniciar no menu do sistema no canto superior esquerdo do computador remoto."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"Redefinir predefinição: Barra MMO"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"Redefinir predefinição: FPS universal"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"Bloquear o computador remoto?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"Baixar p/ 60fps / Econom."</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"Privacidade e sobre"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"Áudio e microfone"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"Controle avançado"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"Otimizando P2P direto automaticamente"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"Diagnóstico de link"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"Verifique sua rede e tente novamente."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"Desbloquear"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"Desbloqueando…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"A tela remota está bloqueada"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"Aguarde ({0}s)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"Conceda permissão de acessibilidade no dispositivo remoto para ativar o desbloqueio em um clique"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"O ambiente de área de trabalho atual não oferece suporte ao desbloqueio automático"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"O serviço de tela de bloqueio remoto não está disponível. Desbloqueie manualmente"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"O desbloqueio automático não está ativado no dispositivo remoto. Desbloqueie manualmente"</string>
+    <string name="text_6d96f74332343246" formatted="false">"O desbloqueio automático não é suportado. Desbloqueie manualmente"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"O desbloqueio automático não foi concluído. Suas credenciais salvas foram mantidas; tente novamente."</string>
 </resources>

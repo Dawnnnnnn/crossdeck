@@ -289,12 +289,10 @@
 "隐私屏" = "Tela de privacidade";
 "隐私屏已关闭" = "Privacidade desativada";
 "当前屏幕未受保护，被控电脑前的人可能看到你的操作。" = "A tela está desprotegida. Quem estiver em frente ao computador remoto poderá ver suas ações.";
-"暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。" = "Não foi possível confirmar a proteção da tela. Quem estiver em frente ao computador remoto poderá ver suas ações.";
 "隐私屏已开启" = "Privacidade ativada";
 "隐私屏已被解锁" = "Tela de privacidade desbloqueada";
 "隐私屏异常" = "Anormalidade na tela de privacidade";
 "隐私屏暂不可用" = "A tela de privacidade está temporariamente indisponível";
-"隐私屏状态已过期，等待电脑确认" = "O status da tela de privacidade expirou, aguardando confirmação do computador";
 "隐私屏状态待确认" = "Status da tela de privacidade a ser confirmado";
 "隐私政策" = "Política de Privacidade";
 "隐私政策暂时无法读取，请拒绝联网并重新安装应用。" = "A política de privacidade não pode ser lida temporariamente. Recuse-se a se conectar à Internet e reinstale o aplicativo.";

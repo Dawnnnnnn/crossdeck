@@ -321,12 +321,10 @@ final class LocalizationKeys {
         IDS.put("隐私屏", R.string.text_6cad42fd3da85585);
         IDS.put("隐私屏已关闭", R.string.text_e157fafb76aad954);
         IDS.put("当前屏幕未受保护，被控电脑前的人可能看到你的操作。", R.string.text_11a35e83a67480ee);
-        IDS.put("暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。", R.string.text_934c8d0236b295ed);
         IDS.put("隐私屏已开启", R.string.text_bbef0eac0c04f214);
         IDS.put("隐私屏已被解锁", R.string.text_0c7535f7c5e43b6f);
         IDS.put("隐私屏异常", R.string.text_b62ac3dfb606c00b);
         IDS.put("隐私屏暂不可用", R.string.text_598a2747dbd21dd5);
-        IDS.put("隐私屏状态已过期，等待电脑确认", R.string.text_4d59be3c75189032);
         IDS.put("隐私屏状态待确认", R.string.text_1674532c70ed1db2);
         IDS.put("隐私政策", R.string.text_e464b41fd5c45ba5);
         IDS.put("隐私政策暂时无法读取，请拒绝联网并重新安装应用。", R.string.text_554e957e8e3c00af);
@@ -790,7 +788,6 @@ final class LocalizationKeys {
         IDS.put("写代码、文档与表格，优先原生清晰度", R.string.text_663abf0c92168a4f);
         IDS.put("分享码格式无效", R.string.text_5a54f1eb04c0d968);
         IDS.put("切换显示器", R.string.text_63e9cbfa49ef186f);
-        IDS.put("切省流", R.string.text_884eb2a4c3e1536b);
         IDS.put("剪贴板双向自动同步", R.string.text_ef8f770d16f12799);
         IDS.put("剪贴板默认双向自动同步", R.string.text_afe208254a0462ad);
         IDS.put("办公文字", R.string.text_69340fe31bedff60);
@@ -816,7 +813,6 @@ final class LocalizationKeys {
         IDS.put("工具", R.string.text_5ca6730d44152201);
         IDS.put("左上角常驻极简网络胶囊，100% 触控透传不挡操作", R.string.text_ad3ad3fa1ea3d781);
         IDS.put("已切换至标准 Xbox 虚拟手柄", R.string.text_73eea5040a2d6ee2);
-        IDS.put("已切换至流畅省流模式以缓解卡顿", R.string.text_2d1c19dfac94d9e7);
         IDS.put("已发送锁屏指令", R.string.text_ff0f2257f262e666);
         IDS.put("已唤起远端系统安全界面，请在电源选项中选择重启", R.string.text_e1ea82f81ae772df);
         IDS.put("已导入布局：{0}", R.string.text_b0ed62c36d2fa965);
@@ -872,18 +868,14 @@ final class LocalizationKeys {
         IDS.put("画质场景模式", R.string.text_7e6f4546117013be);
         IDS.put("画面", R.string.text_d051df30a6362ad3);
         IDS.put("画面比例与手机不同，可一键匹配全屏", R.string.text_bf68fd7b4603ea47);
-        IDS.put("省流弱网", R.string.text_c4f6727270c64e6d);
-        IDS.put("省流流畅", R.string.text_c19357a85c117cdc);
         IDS.put("确认重启", R.string.text_4a7dfba7106183fc);
         IDS.put("确认锁定", R.string.text_7e645b675d43baa3);
-        IDS.put("移动流量或弱网环境，低码率保流畅", R.string.text_748d7c995b7c21bd);
         IDS.put("立即匹配", R.string.text_46c7d6ea18f98675);
         IDS.put("立即重试", R.string.text_77c30e62fbac3631);
         IDS.put("竖屏", R.string.text_c35bd83b94b433f4);
         IDS.put("组合键", R.string.text_cb676ba8973b7f54);
         IDS.put("绑定组合键", R.string.text_fad1e347f7116f2f);
         IDS.put("编码器、服务器、外设与设备配置", R.string.text_401c5589fb81466d);
-        IDS.put("网络延迟或丢包偏高", R.string.text_bb1e63d227dc679d);
         IDS.put("网络诊断", R.string.text_daa33584003096ce);
         IDS.put("自动匹配手机屏幕", R.string.text_4e06ccbca348bd59);
         IDS.put("自动重连失败", R.string.text_d663c0432827efb6);
@@ -893,7 +885,6 @@ final class LocalizationKeys {
         IDS.put("被控端静音运行", R.string.text_9dc2b21e6d76f840);
         IDS.put("视角灵敏度：{0}x", R.string.text_1883442f16dbd59f);
         IDS.put("视频编码与网络", R.string.text_2eab9ff4c3a80ca0);
-        IDS.put("解码负载偏高或帧率下降", R.string.text_0af6fd68bc4126f8);
         IDS.put("触控板 · 双击拖拽", R.string.text_32441dc6040b3a27);
         IDS.put("触控模式", R.string.text_59748124a68abf50);
         IDS.put("请在远端左上角系统菜单中选择重新启动", R.string.text_1f63b1bbb0761899);
@@ -914,7 +905,6 @@ final class LocalizationKeys {
         IDS.put("重置预设：MMO 技能栏", R.string.text_a8e13f0ce40b1a42);
         IDS.put("重置预设：通用 FPS 键鼠", R.string.text_a32d29aac51d0945);
         IDS.put("锁定远端电脑？", R.string.text_5487eb86de2f1249);
-        IDS.put("降 60fps / 省流", R.string.text_a4133f92d32f7e62);
         IDS.put("隐私与关于", R.string.text_0f3c6f7b5bd043b5);
         IDS.put("音频与麦克风", R.string.text_7cc486d2e960b898);
         IDS.put("高级操控", R.string.text_cf33f8407ed17989);
@@ -951,6 +941,16 @@ final class LocalizationKeys {
         IDS.put("自动优化直连中", R.string.text_aa20d6e812ea79cb);
         IDS.put("专业链路诊断", R.string.text_42fe09d122e9157e);
         IDS.put("请检查网络状态后重试", R.string.text_fa40d4a4eee1f3ba);
+        IDS.put("一键解锁", R.string.text_4e60c67c7ec1e309);
+        IDS.put("解锁中…", R.string.text_671b588e07746a7a);
+        IDS.put("检测到远端已锁屏", R.string.text_244071da3c7594f8);
+        IDS.put("冷却中 ({0}s)", R.string.text_37196f6373bb37c2);
+        IDS.put("请在被控端授予辅助功能权限以启用一键解锁", R.string.text_db6b281fe8b78f85);
+        IDS.put("当前桌面环境暂不支持自动解锁", R.string.text_0c2efd3b27ddc94d);
+        IDS.put("被控端锁屏服务暂不可用，请手动解锁", R.string.text_58b16a8b05d59fb5);
+        IDS.put("被控端未启用自动解锁，请手动解锁", R.string.text_f6b02b5fc23e6c6a);
+        IDS.put("暂不支持自动解锁，请手动解锁", R.string.text_6d96f74332343246);
+        IDS.put("自动解锁未完成，已保留保存的凭据，请重试。", R.string.text_2fb2bd97e93b8022);
     }
     private LocalizationKeys() {}
 }

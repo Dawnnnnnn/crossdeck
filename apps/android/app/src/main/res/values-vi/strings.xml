@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"Màn hình riêng tư"</string>
     <string name="text_e157fafb76aad954" formatted="false">"Đã tắt màn hình riêng tư"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"Màn hình hiện không được bảo vệ. Người ở trước máy tính từ xa có thể thấy thao tác của bạn."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"Chưa xác nhận được trạng thái bảo vệ quyền riêng tư. Người ở trước máy tính từ xa có thể thấy thao tác của bạn."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"Đã bật màn hình riêng tư"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"Đã mở khóa màn hình riêng tư"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"Lỗi màn hình riêng tư"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"Màn hình riêng tư tạm thời không khả dụng"</string>
-    <string name="text_4d59be3c75189032" formatted="false">"Trạng thái màn hình riêng tư đã hết hiệu lực, đang chờ máy tính xác nhận"</string>
     <string name="text_1674532c70ed1db2" formatted="false">"Đang chờ xác nhận trạng thái màn hình riêng tư"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"Chính sách quyền riêng tư"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"Tạm thời không đọc được chính sách quyền riêng tư. Vui lòng từ chối kết nối Internet và cài đặt lại ứng dụng."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"Lập trình, tài liệu và bảng tính ưu tiên độ nét chữ"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Định dạng mã chia sẻ không hợp lệ"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Chuyển màn hình"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"Tiết kiệm dữ liệu"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Tự đồng bộ khay nhớ tạm hai chiều"</string>
     <string name="text_afe208254a0462ad" formatted="false">"Mặc định tự đồng bộ khay nhớ tạm hai chiều"</string>
     <string name="text_69340fe31bedff60" formatted="false">"Văn phòng &amp; Chữ"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"Công cụ"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Hiển thị viên trạng thái mạng góc trên trái, xuyên chạm 100%"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Đã chuyển sang tay cầm ảo Xbox tiêu chuẩn"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"Đã chuyển sang chế độ mượt tiết kiệm dữ liệu để giảm giật"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Đã gửi lệnh khóa màn hình"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"Đã mở màn hình bảo mật từ xa. Hãy chọn Khởi động lại trong menu nguồn."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"Đã nhập bố cục: {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"Chế độ cảnh hình ảnh"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"Hình ảnh"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"Tỷ lệ màn hình khác với điện thoại. Chạm để khớp toàn màn hình."</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"Mạng yếu / Tiết kiệm"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"Mượt tiết kiệm"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"Xác nhận khởi động lại"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"Xác nhận khóa"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"Bitrate thấp giữ độ mượt khi dùng mạng di động hoặc mạng yếu"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"Khớp ngay"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"Thử lại ngay"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"Dọc"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"Tổ hợp"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"Gán tổ hợp phím"</string>
     <string name="text_401c5589fb81466d" formatted="false">"Codec, máy chủ, thiết bị ngoại vi và hồ sơ từng máy"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"Độ trễ mạng hoặc mất gói cao"</string>
     <string name="text_daa33584003096ce" formatted="false">"Chẩn đoán mạng"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"Tự khớp màn hình điện thoại"</string>
     <string name="text_d663c0432827efb6" formatted="false">"Tự động kết nối lại thất bại"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"Tắt tiếng trên máy bị điều khiển"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"Độ nhạy góc nhìn: {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"Codec video và mạng"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"Tải giải mã cao hoặc tụt tốc độ khung hình"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"Bàn di chuột · chạm đúp để kéo"</string>
     <string name="text_59748124a68abf50" formatted="false">"Chế độ chạm"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Vui lòng chọn Khởi động lại trong menu hệ thống ở góc trên bên trái của máy từ xa."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"Đặt lại mẫu: Thanh kỹ năng MMO"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"Đặt lại mẫu: FPS phổ thông"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"Khóa máy tính từ xa?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"Giảm 60fps / Tiết kiệm"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"Quyền riêng tư &amp; Giới thiệu"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"Âm thanh &amp; Micrô"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"Điều khiển nâng cao"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"Đang tự động tối ưu P2P trực tiếp"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"Chẩn đoán đường truyền"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"Vui lòng kiểm tra mạng rồi thử lại."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"Mở khóa nhanh"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"Đang mở khóa…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"Màn hình từ xa đang bị khóa"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"Chờ ({0}s)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"Vui lòng cấp quyền Trợ năng trên thiết bị từ xa để bật mở khóa nhanh"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"Môi trường máy tính để bàn hiện tại chưa hỗ trợ tự động mở khóa"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"Dịch vụ màn hình khóa trên thiết bị từ xa hiện không khả dụng, vui lòng mở khóa thủ công"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"Thiết bị từ xa chưa bật tự động mở khóa, vui lòng mở khóa thủ công"</string>
+    <string name="text_6d96f74332343246" formatted="false">"Chưa hỗ trợ tự động mở khóa, vui lòng mở khóa thủ công"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"Tự động mở khóa chưa hoàn tất. Thông tin đăng nhập đã lưu vẫn được giữ nguyên, vui lòng thử lại."</string>
 </resources>

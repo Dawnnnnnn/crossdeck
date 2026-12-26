@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"개인정보 보호 화면"</string>
     <string name="text_e157fafb76aad954" formatted="false">"화면 보호 꺼짐"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"현재 화면이 보호되지 않습니다. 원격 컴퓨터 앞에 있는 사람이 작업 내용을 볼 수 있습니다."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"현재 프라이버시 보호 상태를 확인할 수 없습니다. 원격 컴퓨터 앞에 있는 사람이 작업 내용을 볼 수 있습니다."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"화면 보호 켜짐"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"개인정보 보호 화면 잠금 해제됨"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"개인정보 화면 이상"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"개인 정보 보호 화면을 일시적으로 사용할 수 없습니다."</string>
-    <string name="text_4d59be3c75189032" formatted="false">"개인 정보 보호 화면 상태가 만료되어 컴퓨터 확인을 기다리는 중입니다."</string>
     <string name="text_1674532c70ed1db2" formatted="false">"개인정보 보호 화면 상태 확인 예정"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"개인정보 보호정책"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"개인정보취급방침은 일시적으로 열람할 수 없습니다. 인터넷 연결을 거부하고 애플리케이션을 다시 설치하십시오."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"코드·문서·표 작업에 선명한 화질 우선"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"잘못된 공유 코드 형식입니다"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"디스플레이 전환"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"데이터 절약"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"클립보드 양방향 자동 동기화"</string>
     <string name="text_afe208254a0462ad" formatted="false">"클립보드 양방향 자동 동기화 기본 사용"</string>
     <string name="text_69340fe31bedff60" formatted="false">"오피스 텍스트"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"도구"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"좌측 상단 미니 네트워크 캡슐 표시 (100% 터치 통과)"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"표준 Xbox 가상 게임패드로 전환했습니다"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"끊김 완화를 위해 부드러운 데이터 절약 모드로 전환했습니다"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"화면 잠금 명령을 보냈습니다"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"원격 보안 화면을 열었습니다. 전원 메뉴에서 다시 시작을 선택하세요."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"레이아웃을 가져왔습니다: {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"화질 장면 프리셋"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"영상"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"화면 비율이 기기와 다릅니다. 한 번의 탭으로 전체 화면에 맞추세요."</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"저대역폭 / 약한 네트워크"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"절약 부드러움"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"다시 시작 확인"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"잠금 확인"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"모바일 데이터나 약한 네트워크에서 저비트레이트로 부드러움 유지"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"지금 맞추기"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"지금 다시 시도"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"세로"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"조합키"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"조합키 지정"</string>
     <string name="text_401c5589fb81466d" formatted="false">"코덱, 서버, 주변기기 및 기기별 설정"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"네트워크 지연 또는 패킷 손실이 높습니다"</string>
     <string name="text_daa33584003096ce" formatted="false">"네트워크 진단"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"휴대폰 화면에 자동 맞춤"</string>
     <string name="text_d663c0432827efb6" formatted="false">"자동 재연결 실패"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"원격 호스트 음소거"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"시점 감도: {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"비디오 코덱 및 네트워크"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"디코딩 부하가 높거나 프레임률이 저하되었습니다"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"트랙패드 · 더블탭 드래그"</string>
     <string name="text_59748124a68abf50" formatted="false">"터치 모드"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"원격 화면 왼쪽 상단 시스템 메뉴에서 다시 시동을 선택하세요."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"프리셋 초기화: MMO 스킬 바"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"프리셋 초기화: 범용 FPS 키보드+마우스"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"원격 컴퓨터를 잠글까요?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"60fps 낮춤 / 절약"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"개인정보 및 정보"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"오디오 및 마이크"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"고급 제어"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"P2P 직접 연결 자동 최적화 중"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"전문 링크 진단"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"네트워크 상태를 확인하고 다시 시도하세요."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"원클릭 잠금 해제"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"잠금 해제 중…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"원격 화면이 잠겨 있습니다"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"대기 중 ({0}초)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"원클릭 잠금 해제를 사용하려면 원격 기기에서 손쉬운 사용 권한을 허용하세요"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"현재 데스크톱 환경에서는 자동 잠금 해제를 지원하지 않습니다"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"원격 잠금 화면 서비스를 사용할 수 없습니다. 수동으로 잠금을 해제하세요"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"원격 기기에서 자동 잠금 해제가 활성화되지 않았습니다. 수동으로 잠금을 해제하세요"</string>
+    <string name="text_6d96f74332343246" formatted="false">"자동 잠금 해제가 지원되지 않습니다. 수동으로 잠금을 해제하세요"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"자동 잠금 해제가 완료되지 않았습니다. 저장된 자격 증명은 유지되었습니다. 다시 시도해 주세요."</string>
 </resources>

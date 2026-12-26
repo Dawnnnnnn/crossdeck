@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"プライバシー画面"</string>
     <string name="text_e157fafb76aad954" formatted="false">"プライバシー画面：オフ"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"画面は保護されていません。接続先のコンピューターの前にいる人に操作内容が見える可能性があります。"</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"プライバシー保護を確認できません。接続先のコンピューターの前にいる人に操作内容が見える可能性があります。"</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"プライバシー画面：オン"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"プライバシー画面のロックが解除されました"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"プライバシー画面異常"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"プライバシー画面が一時的に利用できなくなります"</string>
-    <string name="text_4d59be3c75189032" formatted="false">"プライバシー画面のステータスが期限切れになり、コンピュータの確認を待っています"</string>
     <string name="text_1674532c70ed1db2" formatted="false">"プライバシー画面のステータスを確認する"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"プライバシーポリシー"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"一時的にプライバシーポリシーが閲覧できなくなります。インターネットへの接続を拒否し、アプリケーションを再インストールしてください。"</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"コード・文書・表計算向けに文字の鮮明さを優先"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"共有コードの形式が無効です"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"ディスプレイ切替"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"省データ"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"クリップボード双方向自動同期"</string>
     <string name="text_afe208254a0462ad" formatted="false">"クリップボード自動同期を既定で有効化"</string>
     <string name="text_69340fe31bedff60" formatted="false">"オフィス・文字"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"ツール"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"左上に極小ネットワークカプセルを常駐（100%タッチ透過）"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"標準 Xbox 仮想ゲームパッドに切り替えました"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"カクつき軽減のため滑らか省データモードに切り替えました"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"画面ロックコマンドを送信しました"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"リモートのセキュリティ画面を開きました。電源メニューから再起動を選択してください。"</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"レイアウトをインポートしました：{0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"画質シーンプリセット"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"ビデオ"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"画面比率が端末と異なります。ワンタップで全画面に合わせられます。"</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"省帯域・弱回線"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"省データ滑らか"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"再起動を確認"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"ロックを確認"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"モバイル回線や低速環境向けに低ビットレートで滑らかさを維持"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"今すぐ合わせる"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"今すぐ再試行"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"縦画面"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"コンボ"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"キーコンボを割り当て"</string>
     <string name="text_401c5589fb81466d" formatted="false">"コーデック・サーバー・周辺機器・デバイス別設定"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"ネットワーク遅延またはパケットロスが高い状態です"</string>
     <string name="text_daa33584003096ce" formatted="false">"ネットワーク診断"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"端末画面に自動適合"</string>
     <string name="text_d663c0432827efb6" formatted="false">"自動再接続に失敗しました"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"リモート側の音声をミュート"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"視点感度：{0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"映像コーデックとネットワーク"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"デコード負荷が高いかフレームレートが低下しています"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"トラックパッド・ダブルタップドラッグ"</string>
     <string name="text_59748124a68abf50" formatted="false">"タッチモード"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"リモート画面左上のシステムメニューから「再起動」を選択してください。"</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"プリセットをリセット：MMO スキルバー"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"プリセットをリセット：汎用 FPS キーボード＆マウス"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"リモートコンピュータをロックしますか？"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"60fps低下 / 省データ"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"プライバシーとこのアプリについて"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"オーディオとマイク"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"詳細操作設定"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"P2P直接接続を自動最適化中"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"回線診断"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"ネットワーク状態を確認して再試行してください。"</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"ワンクリック解除"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"ロック解除中…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"リモート画面がロックされています"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"待機中 ({0}秒)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"ワンクリック解除を有効にするには、リモート側でアクセシビリティ権限を許可してください"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"現在のデスクトップ環境は自動ロック解除に対応していません"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"リモートのロック画面サービスが利用できません。手動で解除してください"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"リモート側で自動ロック解除が有効になっていません。手動で解除してください"</string>
+    <string name="text_6d96f74332343246" formatted="false">"自動ロック解除には対応していません。手動で解除してください"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"自動ロック解除が完了しませんでした。保存済みの資格情報は保持されています。再試行してください。"</string>
 </resources>

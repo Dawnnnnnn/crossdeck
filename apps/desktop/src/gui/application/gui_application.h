@@ -328,9 +328,6 @@ private:
   void ResolveStreamFileConflict(StreamView& view, uint32_t wire_file_id, int choice);
   void StartInSessionReconnect(StreamView& view, bool immediate = false);
   void TickInSessionReconnect(StreamView& view);
-  void SyncStutterAttribution(StreamView& view, std::optional<double> rtt_ms,
-                              double loss_pct, std::optional<double> video_latency_ms,
-                              bool is_relay);
   void SendDroppedFilesToDefaultDirectory(const std::shared_ptr<RemoteSession>& session,
                                           const std::vector<std::string>& paths);
   bool SaveClipboardSyncSetting(bool enabled);

@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"Pantalla de privacidad"</string>
     <string name="text_e157fafb76aad954" formatted="false">"Privacidad desactivada"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"La pantalla está desprotegida. Quienes estén frente al equipo remoto podrían ver lo que haces."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"No se ha podido confirmar la protección de la pantalla. Quienes estén frente al equipo remoto podrían ver lo que haces."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"Privacidad activada"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"Pantalla de privacidad desbloqueada"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"Anormalidad en la pantalla de privacidad"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"La pantalla de privacidad no está disponible temporalmente"</string>
-    <string name="text_4d59be3c75189032" formatted="false">"El estado de la pantalla de privacidad ha caducado, esperando confirmación por computadora"</string>
     <string name="text_1674532c70ed1db2" formatted="false">"Estado de la pantalla de privacidad por confirmar"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"Política de privacidad"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"La política de privacidad no se puede leer temporalmente. Rechace conectarse a Internet y reinstale la aplicación."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"Código, documentos y hojas con máxima nitidez"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Formato de código para compartir no válido"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Cambiar monitor"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"Ahorro de datos"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Sincronización automática bidireccional del portapapeles"</string>
     <string name="text_afe208254a0462ad" formatted="false">"Sincronizar portapapeles automáticamente por defecto"</string>
     <string name="text_69340fe31bedff60" formatted="false">"Oficina y texto"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"Herramientas"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Cápsula de red minimalista arriba a la izquierda, 100 % transparente al toque"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Cambiado a mando virtual Xbox estándar"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"Cambiado a modo fluido de ahorro para reducir tirones"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Comando de bloqueo de pantalla enviado"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"Pantalla de seguridad remota abierta. Elige Reiniciar en el menú de energía."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"Diseño importado: {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"Modos de escena de video"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"Vídeo"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"La relación de aspecto difiere del teléfono. ¿Ajustar a pantalla completa?"</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"Red débil"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"Fluido ahorro"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"Confirmar reinicio"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"Confirmar bloqueo"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"Baja tasa de bits para datos móviles o redes débiles"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"Ajustar ahora"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"Reintentar ahora"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"Vertical"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"Combo"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"Asignar combinación de teclas"</string>
     <string name="text_401c5589fb81466d" formatted="false">"Códec, servidor, periféricos y perfiles por dispositivo"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"Alta latencia de red o pérdida de paquetes"</string>
     <string name="text_daa33584003096ce" formatted="false">"Diagnóstico de red"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"Ajustar automáticamente a la pantalla"</string>
     <string name="text_d663c0432827efb6" formatted="false">"Error al reconectar automáticamente"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"Silenciar audio del equipo remoto"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"Sensibilidad de cámara: {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"Códec de video y red"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"Alta carga de decodificación o caída de FPS"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"Panel táctil · doble toque arrastrar"</string>
     <string name="text_59748124a68abf50" formatted="false">"Modo táctil"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Selecciona Reiniciar en el menú del sistema arriba a la izquierda del equipo remoto."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"Restablecer preajuste: Barra MMO"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"Restablecer preajuste: FPS universal"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"¿Bloquear el equipo remoto?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"Bajar a 60 fps / Ahorro"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"Privacidad y acerca de"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"Audio y micrófono"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"Control avanzado"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"Optimizando P2P directo automáticamente"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"Diagnóstico de enlace"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"Comprueba tu red y vuelve a intentarlo."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"Desbloquear"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"Desbloqueando…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"La pantalla remota está bloqueada"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"Espera ({0}s)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"Conceda el permiso de accesibilidad en el dispositivo remoto para habilitar el desbloqueo en un clic"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"El entorno de escritorio actual no admite el desbloqueo automático"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"El servicio de pantalla de bloqueo remoto no está disponible. Desbloquee manualmente"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"El desbloqueo automático no está habilitado en el dispositivo remoto. Desbloquee manualmente"</string>
+    <string name="text_6d96f74332343246" formatted="false">"No se admite el desbloqueo automático. Desbloquee manualmente"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"El desbloqueo automático no se completó. Se conservaron sus credenciales guardadas; inténtelo de nuevo."</string>
 </resources>

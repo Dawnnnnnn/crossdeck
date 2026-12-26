@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"Écran de confidentialité"</string>
     <string name="text_e157fafb76aad954" formatted="false">"Confidentialité inactive"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"L’écran n’est pas protégé. Les personnes devant l’ordinateur distant peuvent voir vos actions."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"La protection de l’écran n’est pas confirmée. Les personnes devant l’ordinateur distant pourraient voir vos actions."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"Confidentialité active"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"Écran de confidentialité déverrouillé"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"Anomalie de l\'écran de confidentialité"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"L\'écran de confidentialité est temporairement indisponible"</string>
-    <string name="text_4d59be3c75189032" formatted="false">"L\'état de l\'écran de confidentialité a expiré, en attente de confirmation par l\'ordinateur"</string>
     <string name="text_1674532c70ed1db2" formatted="false">"Statut de l\'écran de confidentialité à confirmer"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"Politique de confidentialité"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"La politique de confidentialité ne peut pas être lue temporairement. Veuillez refuser de vous connecter à Internet et réinstaller l\'application."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"Code, documents et tableurs avec netteté maximale"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Format de code de partage invalide"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Changer d’écran"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"Mode éco"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Synchro auto bidirectionnelle du presse-papiers"</string>
     <string name="text_afe208254a0462ad" formatted="false">"Synchroniser le presse-papiers par défaut"</string>
     <string name="text_69340fe31bedff60" formatted="false">"Bureautique"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"Outils"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Pastille réseau minimale en haut à gauche, 100 % transparente au toucher"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Manette virtuelle Xbox standard activée"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"Mode fluide économe activé pour réduire les saccades"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Commande de verrouillage envoyée"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"Écran de sécurité distant ouvert. Choisissez Redémarrer dans le menu d’alimentation."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"Disposition importée : {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"Modes de scène vidéo"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"Vidéo"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"Le format diffère de votre téléphone. Adapter au plein écran ?"</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"Réseau faible"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"Fluide éco"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"Confirmer le redémarrage"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"Confirmer le verrouillage"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"Bas débit pour réseau mobile ou instable"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"Adapter"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"Réessayer"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"Portrait"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"Combo"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"Assigner un raccourci"</string>
     <string name="text_401c5589fb81466d" formatted="false">"Codec, serveur, périphériques et profils"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"Latence réseau ou perte de paquets élevée"</string>
     <string name="text_daa33584003096ce" formatted="false">"Diagnostic réseau"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"Adapter à l’écran du téléphone"</string>
     <string name="text_d663c0432827efb6" formatted="false">"Échec de la reconnexion automatique"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"Couper le son de l’hôte distant"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"Sensibilité caméra : {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"Codec vidéo et réseau"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"Charge de décodage élevée ou baisse de FPS"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"Pavé tactile · double appui glisser"</string>
     <string name="text_59748124a68abf50" formatted="false">"Mode tactile"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Veuillez choisir Redémarrer dans le menu système en haut à gauche de l’écran distant."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"Réinitialiser : Barre MMO"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"Réinitialiser : FPS universel"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"Verrouiller l’ordinateur distant ?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"Passer à 60 fps / Éco"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"Confidentialité et à propos"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"Audio et microphone"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"Contrôles avancés"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"Optimisation auto du P2P direct"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"Diagnostic réseau"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"Vérifiez votre réseau puis réessayez."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"Déverrouiller"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"Déverrouillage…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"L\'écran distant est verrouillé"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"Attente ({0}s)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"Accordez l\'autorisation d\'accessibilité sur l\'appareil distant pour activer le déverrouillage en un clic"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"L\'environnement de bureau actuel ne prend pas en charge le déverrouillage automatique"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"Le service d\'écran de verrouillage distant est indisponible. Veuillez déverrouiller manuellement"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"Le déverrouillage automatique n\'est pas activé sur l\'appareil distant. Veuillez déverrouiller manuellement"</string>
+    <string name="text_6d96f74332343246" formatted="false">"Le déverrouillage automatique n\'est pas pris en charge. Veuillez déverrouiller manuellement"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"Le déverrouillage automatique n\'a pas abouti. Vos identifiants enregistrés ont été conservés ; veuillez réessayer."</string>
 </resources>

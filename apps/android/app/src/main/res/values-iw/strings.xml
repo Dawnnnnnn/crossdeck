@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"מסך פרטיות"</string>
     <string name="text_e157fafb76aad954" formatted="false">"מסך הפרטיות כבוי"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"המסך אינו מוגן. מי שנמצא ליד המחשב המרוחק עשוי לראות את הפעולות שלך."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"לא ניתן לאשר שהגנת הפרטיות פעילה. מי שנמצא ליד המחשב המרוחק עשוי לראות את הפעולות שלך."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"מסך הפרטיות פועל"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"הנעילה של מסך הפרטיות בוטלה"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"תקלה במסך הפרטיות"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"מסך הפרטיות לא זמין כרגע"</string>
-    <string name="text_4d59be3c75189032" formatted="false">"פג תוקף מצב מסך הפרטיות, ממתין לאישור מהמחשב"</string>
     <string name="text_1674532c70ed1db2" formatted="false">"מצב מסך הפרטיות ממתין לאישור"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"מדיניות פרטיות"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"לא ניתן לקרוא כרגע את מדיניות הפרטיות. דחו את הגישה לאינטרנט והתקינו מחדש את האפליקציה."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"קוד, מסמכים וגיליונות עם חדות מרבית"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"תבנית קוד שיתוף לא תקינה"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"החלף צג"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"חיסכון בנתונים"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"סנכרון אוטומטי דו-כיווני של הלוח"</string>
     <string name="text_afe208254a0462ad" formatted="false">"סנכרן לוח אוטומטית כברירת מחדל"</string>
     <string name="text_69340fe31bedff60" formatted="false">"משרד וטקסט"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"כלים"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"גלולת רשת מינימלית בפינה העליונה עם מעבר מגע מלא"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"הוחלף לבקר Xbox וירטואלי רגיל"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"הועבר למצב חלק וחסכוני להפחתת גמגומים"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"פקודת נעילת מסך נשלחה"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"מסך האבטחה המרוחק נפתח. בחר הפעלה מחדש מתפריט ההפעלה."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"פריסה יובאה: {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"מצבי סצנת וידאו"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"וידאו"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"יחס התצוגה שונה ממסך הטלפון. הקש להתאמה למסך מלא."</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"רשת חלשה"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"חלק וחסכוני"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"אשר הפעלה מחדש"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"אשר נעילה"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"קצב נתונים נמוך לרשת סלולרית או חלשה"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"התאם עכשיו"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"נסה עכשיו"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"לאורך"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"צירוף"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"שיוך צירוף מקשים"</string>
     <string name="text_401c5589fb81466d" formatted="false">"קודק, שרת, ציוד היקפי ופרופילים למכשירים"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"השהיית רשת או אובדן חבילות גבוהים"</string>
     <string name="text_daa33584003096ce" formatted="false">"אבחון רשת"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"התאמה אוטומטית למסך הטלפון"</string>
     <string name="text_d663c0432827efb6" formatted="false">"החיבור מחדש האוטומטי נכשל"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"השתק שמע במחשב המרוחק"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"רגישות מבט: {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"קודק וידאו ורשת"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"עומס פענוח גבוה או ירידת קצב פריימים"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"משטח מגע · הקשה כפולה לגרירה"</string>
     <string name="text_59748124a68abf50" formatted="false">"מצב מגע"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"אנא בחר הפעלה מחדש מתפריט המערכת בפינה השמאלית העליונה במחשב המרוחק."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"אפס תבנית: סרגל MMO"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"אפס תבנית: FPS אוניברסלי"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"לנעול את המחשב המרוחק?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"הורד ל-60fps / חיסכון"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"פרטיות ואודות"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"שמע ומיקרופון"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"שליטה מתקדמת"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"ממטב חיבור P2P ישיר אוטומטית"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"אבחון קישור"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"בדוק את מצב הרשת ונסה שוב."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"ביטול נעילה בקליק"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"מבטל נעילה…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"המסך המרוחק נעול"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"המתנה ({0} שנ׳)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"הענק הרשאת נגישות במכשיר המרוחק כדי להפעיל ביטול נעילה בקליק"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"סביבת שולחן העבודה הנוכחית אינה תומכת בביטול נעילה אוטומטי"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"שירות מסך הנעילה המרוחק אינו זמין. אנא בטל נעילה ידנית"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"ביטול נעילה אוטומטי אינו מופעל במכשיר המרוחק. אנא בטל נעילה ידנית"</string>
+    <string name="text_6d96f74332343246" formatted="false">"ביטול נעילה אוטומטי אינו נתמך. אנא בטל נעילה ידנית"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"ביטול הנעילה האוטומטי לא הושלם. פרטי ההתחברות השמורים נשמרו; נסה שוב."</string>
 </resources>

@@ -289,12 +289,10 @@
 "隐私屏" = "Màn hình riêng tư";
 "隐私屏已关闭" = "Đã tắt màn hình riêng tư";
 "当前屏幕未受保护，被控电脑前的人可能看到你的操作。" = "Màn hình hiện không được bảo vệ. Người ở trước máy tính từ xa có thể thấy thao tác của bạn.";
-"暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。" = "Chưa xác nhận được trạng thái bảo vệ quyền riêng tư. Người ở trước máy tính từ xa có thể thấy thao tác của bạn.";
 "隐私屏已开启" = "Đã bật màn hình riêng tư";
 "隐私屏已被解锁" = "Đã mở khóa màn hình riêng tư";
 "隐私屏异常" = "Lỗi màn hình riêng tư";
 "隐私屏暂不可用" = "Màn hình riêng tư tạm thời không khả dụng";
-"隐私屏状态已过期，等待电脑确认" = "Trạng thái màn hình riêng tư đã hết hiệu lực, đang chờ máy tính xác nhận";
 "隐私屏状态待确认" = "Đang chờ xác nhận trạng thái màn hình riêng tư";
 "隐私政策" = "Chính sách quyền riêng tư";
 "隐私政策暂时无法读取，请拒绝联网并重新安装应用。" = "Tạm thời không đọc được chính sách quyền riêng tư. Vui lòng từ chối kết nối Internet và cài đặt lại ứng dụng.";

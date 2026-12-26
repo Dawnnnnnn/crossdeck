@@ -289,12 +289,10 @@
 "隐私屏" = "Écran de confidentialité";
 "隐私屏已关闭" = "Confidentialité inactive";
 "当前屏幕未受保护，被控电脑前的人可能看到你的操作。" = "L’écran n’est pas protégé. Les personnes devant l’ordinateur distant peuvent voir vos actions.";
-"暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。" = "La protection de l’écran n’est pas confirmée. Les personnes devant l’ordinateur distant pourraient voir vos actions.";
 "隐私屏已开启" = "Confidentialité active";
 "隐私屏已被解锁" = "Écran de confidentialité déverrouillé";
 "隐私屏异常" = "Anomalie de l'écran de confidentialité";
 "隐私屏暂不可用" = "L'écran de confidentialité est temporairement indisponible";
-"隐私屏状态已过期，等待电脑确认" = "L'état de l'écran de confidentialité a expiré, en attente de confirmation par l'ordinateur";
 "隐私屏状态待确认" = "Statut de l'écran de confidentialité à confirmer";
 "隐私政策" = "Politique de confidentialité";
 "隐私政策暂时无法读取，请拒绝联网并重新安装应用。" = "La politique de confidentialité ne peut pas être lue temporairement. Veuillez refuser de vous connecter à Internet et réinstaller l'application.";

@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"Приватный экран"</string>
     <string name="text_e157fafb76aad954" formatted="false">"Приватный экран выкл."</string>
     <string name="text_11a35e83a67480ee" formatted="false">"Экран не защищён. Люди рядом с удалённым компьютером могут видеть ваши действия."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"Не удалось подтвердить защиту экрана. Люди рядом с удалённым компьютером могут видеть ваши действия."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"Приватный экран вкл."</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"Приватный экран разблокирован"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"Неисправность экрана конфиденциальности."</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"Экран конфиденциальности временно недоступен."</string>
-    <string name="text_4d59be3c75189032" formatted="false">"Срок действия статуса экрана конфиденциальности истек, ожидание подтверждения от компьютера."</string>
     <string name="text_1674532c70ed1db2" formatted="false">"Статус экрана конфиденциальности подлежит подтверждению."</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"Политика конфиденциальности"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"Политику конфиденциальности временно невозможно прочитать. Пожалуйста, откажитесь от подключения к Интернету и переустановите приложение."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"Код, документы и таблицы с максимальной чёткостью"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Неверный формат кода обмена"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Переключить монитор"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"Экономия трафика"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Двусторонняя автосинхронизация буфера"</string>
     <string name="text_afe208254a0462ad" formatted="false">"Автосинхронизация буфера по умолчанию"</string>
     <string name="text_69340fe31bedff60" formatted="false">"Офис и текст"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"Инструменты"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Компактный индикатор сети вверху слева с полным пропусканием касаний"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Включён стандартный виртуальный геймпад Xbox"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"Включён плавный экономный режим для устранения задержек"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Команда блокировки экрана отправлена"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"Открыт экран безопасности. Выберите «Перезагрузка» в меню питания."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"Импортирована раскладка: {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"Сценарии качества видео"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"Видео"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"Соотношение сторон отличается от экрана телефона. Подогнать?"</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"Слабая сеть"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"Плавный эконом"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"Подтвердить перезагрузку"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"Заблокировать"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"Низкий битрейт для мобильной или слабой сети"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"Подогнать"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"Повторить сейчас"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"Книжная"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"Комбинация"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"Назначить комбинацию клавиш"</string>
     <string name="text_401c5589fb81466d" formatted="false">"Кодек, сервер, периферия и профили устройств"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"Высокая задержка или потеря пакетов"</string>
     <string name="text_daa33584003096ce" formatted="false">"Диагностика сети"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"Автоподгонка под экран телефона"</string>
     <string name="text_d663c0432827efb6" formatted="false">"Не удалось автоматически переподключиться"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"Без звука на удалённом ПК"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"Чувствительность обзора: {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"Видеокодек и сеть"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"Высокая нагрузка декодирования или падение FPS"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"Тачпад · двойное касание для перетаскивания"</string>
     <string name="text_59748124a68abf50" formatted="false">"Режим касания"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Выберите «Перезагрузить» в системном меню в левом верхнем углу удалённого экрана."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"Сбросить пресет: Панель MMO"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"Сбросить пресет: Универсальный FPS"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"Заблокировать удалённый компьютер?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"Снизить до 60fps / Эконом"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"Приватность и о приложении"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"Звук и микрофон"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"Расширенное управление"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"Автооптимизация прямого P2P"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"Диагностика канала"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"Проверьте сеть и повторите попытку."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"Разблокировать"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"Разблокировка…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"Удалённый экран заблокирован"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"Пауза ({0} с)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"Предоставьте доступ к универсальному доступу на удалённом устройстве для разблокировки в один клик"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"Текущее окружение рабочего стола не поддерживает автоматическую разблокировку"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"Служба экрана блокировки на удалённом устройстве недоступна. Разблокируйте вручную"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"Автоматическая разблокировка не включена на удалённом устройстве. Разблокируйте вручную"</string>
+    <string name="text_6d96f74332343246" formatted="false">"Автоматическая разблокировка не поддерживается. Разблокируйте вручную"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"Автоматическая разблокировка не завершилась. Сохранённые учётные данные сохранены — повторите попытку."</string>
 </resources>

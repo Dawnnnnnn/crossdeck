@@ -315,12 +315,10 @@
     <string name="text_6cad42fd3da85585" formatted="false">"Privacy screen"</string>
     <string name="text_e157fafb76aad954" formatted="false">"Privacy screen off"</string>
     <string name="text_11a35e83a67480ee" formatted="false">"The screen is unprotected. People at the remote computer may see what you do."</string>
-    <string name="text_934c8d0236b295ed" formatted="false">"Privacy protection is unconfirmed. People at the remote computer may see what you do."</string>
     <string name="text_bbef0eac0c04f214" formatted="false">"Privacy screen on"</string>
     <string name="text_0c7535f7c5e43b6f" formatted="false">"Privacy screen unlocked"</string>
     <string name="text_b62ac3dfb606c00b" formatted="false">"Privacy screen abnormality"</string>
     <string name="text_598a2747dbd21dd5" formatted="false">"Privacy screen is temporarily unavailable"</string>
-    <string name="text_4d59be3c75189032" formatted="false">"Privacy screen status has expired, waiting for computer confirmation"</string>
     <string name="text_1674532c70ed1db2" formatted="false">"Privacy screen status to be confirmed"</string>
     <string name="text_e464b41fd5c45ba5" formatted="false">"Privacy Policy"</string>
     <string name="text_554e957e8e3c00af" formatted="false">"The privacy policy cannot be read temporarily. Please refuse to connect to the Internet and reinstall the application."</string>
@@ -784,7 +782,6 @@
     <string name="text_663abf0c92168a4f" formatted="false">"Code, docs &amp; spreadsheets with crisp text clarity"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Invalid share code format"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Switch display"</string>
-    <string name="text_884eb2a4c3e1536b" formatted="false">"Data saver"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Auto-sync clipboard both ways"</string>
     <string name="text_afe208254a0462ad" formatted="false">"Auto-sync clipboard by default"</string>
     <string name="text_69340fe31bedff60" formatted="false">"Office Text"</string>
@@ -810,7 +807,6 @@
     <string name="text_5ca6730d44152201" formatted="false">"Tools"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Minimal top-left network pill with 100% touch pass-through"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Switched to Standard Xbox Virtual Gamepad"</string>
-    <string name="text_2d1c19dfac94d9e7" formatted="false">"Switched to smooth data-saver mode to reduce stutter"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Lock screen command sent"</string>
     <string name="text_e1ea82f81ae772df" formatted="false">"Remote security screen opened. Select Restart from the power menu."</string>
     <string name="text_b0ed62c36d2fa965" formatted="false">"Imported layout: {0}"</string>
@@ -866,18 +862,14 @@
     <string name="text_7e6f4546117013be" formatted="false">"Video Scene Presets"</string>
     <string name="text_d051df30a6362ad3" formatted="false">"Video"</string>
     <string name="text_bf68fd7b4603ea47" formatted="false">"Aspect ratio differs from your phone. Tap to fit full screen."</string>
-    <string name="text_c4f6727270c64e6d" formatted="false">"Weak Network"</string>
-    <string name="text_c19357a85c117cdc" formatted="false">"Smooth Saver"</string>
     <string name="text_4a7dfba7106183fc" formatted="false">"Confirm Restart"</string>
     <string name="text_7e645b675d43baa3" formatted="false">"Confirm Lock"</string>
-    <string name="text_748d7c995b7c21bd" formatted="false">"Low bitrate for cellular or weak networks"</string>
     <string name="text_46c7d6ea18f98675" formatted="false">"Match Now"</string>
     <string name="text_77c30e62fbac3631" formatted="false">"Retry now"</string>
     <string name="text_c35bd83b94b433f4" formatted="false">"Portrait"</string>
     <string name="text_cb676ba8973b7f54" formatted="false">"Combo"</string>
     <string name="text_fad1e347f7116f2f" formatted="false">"Bind Key Combo"</string>
     <string name="text_401c5589fb81466d" formatted="false">"Codec, server, peripherals &amp; per-device profiles"</string>
-    <string name="text_bb1e63d227dc679d" formatted="false">"High network latency or packet loss"</string>
     <string name="text_daa33584003096ce" formatted="false">"Network Diagnostics"</string>
     <string name="text_4e06ccbca348bd59" formatted="false">"Auto-Match Phone Screen"</string>
     <string name="text_d663c0432827efb6" formatted="false">"Auto-Reconnect Failed"</string>
@@ -887,7 +879,6 @@
     <string name="text_9dc2b21e6d76f840" formatted="false">"Mute Remote Host Audio"</string>
     <string name="text_1883442f16dbd59f" formatted="false">"Look Sensitivity: {0}x"</string>
     <string name="text_2eab9ff4c3a80ca0" formatted="false">"Video Codec &amp; Network"</string>
-    <string name="text_0af6fd68bc4126f8" formatted="false">"High decode load or frame rate drop"</string>
     <string name="text_32441dc6040b3a27" formatted="false">"Trackpad · Double-Tap Drag"</string>
     <string name="text_59748124a68abf50" formatted="false">"Touch Mode"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Please select Restart from the top-left system menu on the remote computer."</string>
@@ -908,7 +899,6 @@
     <string name="text_a8e13f0ce40b1a42" formatted="false">"Reset Preset: MMO Skill Bar"</string>
     <string name="text_a32d29aac51d0945" formatted="false">"Reset Preset: Universal FPS KB+Mouse"</string>
     <string name="text_5487eb86de2f1249" formatted="false">"Lock Remote Computer?"</string>
-    <string name="text_a4133f92d32f7e62" formatted="false">"Drop to 60fps / Saver"</string>
     <string name="text_0f3c6f7b5bd043b5" formatted="false">"Privacy &amp; About"</string>
     <string name="text_7cc486d2e960b898" formatted="false">"Audio &amp; Microphone"</string>
     <string name="text_cf33f8407ed17989" formatted="false">"Advanced Controls"</string>
@@ -945,4 +935,14 @@
     <string name="text_aa20d6e812ea79cb" formatted="false">"Auto-optimizing direct P2P"</string>
     <string name="text_42fe09d122e9157e" formatted="false">"Link diagnostics"</string>
     <string name="text_fa40d4a4eee1f3ba" formatted="false">"Check your network and retry."</string>
+    <string name="text_4e60c67c7ec1e309" formatted="false">"One-click unlock"</string>
+    <string name="text_671b588e07746a7a" formatted="false">"Unlocking…"</string>
+    <string name="text_244071da3c7594f8" formatted="false">"Remote screen is locked"</string>
+    <string name="text_37196f6373bb37c2" formatted="false">"Cooldown ({0}s)"</string>
+    <string name="text_db6b281fe8b78f85" formatted="false">"Grant Accessibility permission on the remote device to enable one-click unlock"</string>
+    <string name="text_0c2efd3b27ddc94d" formatted="false">"The current desktop environment does not support automatic unlock"</string>
+    <string name="text_58b16a8b05d59fb5" formatted="false">"Remote lock-screen service is unavailable. Please unlock manually"</string>
+    <string name="text_f6b02b5fc23e6c6a" formatted="false">"Automatic unlock is not enabled on the remote device. Please unlock manually"</string>
+    <string name="text_6d96f74332343246" formatted="false">"Automatic unlock is not supported. Please unlock manually"</string>
+    <string name="text_2fb2bd97e93b8022" formatted="false">"Automatic unlock did not complete. Your saved credentials were kept; please try again."</string>
 </resources>

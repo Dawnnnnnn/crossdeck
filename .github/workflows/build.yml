@@ -1921,6 +1921,7 @@ jobs:
             apps/android/test/jvm/stubs/cn/crossdesk/mobile/RemoteShortcuts.java \
             apps/android/test/jvm/stubs/cn/crossdesk/mobile/RemoteVersionCheck.java \
             apps/android/test/jvm/stubs/cn/crossdesk/mobile/NativeSession.java \
+            apps/android/test/jvm/stubs/android/content/SharedPreferences.java \
             apps/android/app/src/main/java/cn/crossdesk/mobile/AppUpdatePackage.java \
             apps/android/app/src/main/java/cn/crossdesk/mobile/AppUpdateChecker.java \
             apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteNetworkStatistics.java \
@@ -1928,6 +1929,9 @@ jobs:
             apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteViewport.java \
             apps/android/app/src/main/java/cn/crossdesk/mobile/TwoFingerScroll.java \
             apps/android/app/src/main/java/cn/crossdesk/mobile/TwoFingerGesture.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteVideoSettings.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/RemotePrivacyScreen.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteScreenLockState.java \
             apps/android/test/jvm/AndroidPureJvmTests.java
           java -cp "${JVM_OUT}" cn.crossdesk.mobile.AndroidPureJvmTests
 

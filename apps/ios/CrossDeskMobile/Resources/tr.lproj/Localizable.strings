@@ -289,12 +289,10 @@
 "隐私屏" = "Gizlilik ekranı";
 "隐私屏已关闭" = "Gizlilik ekranı kapalı";
 "当前屏幕未受保护，被控电脑前的人可能看到你的操作。" = "Ekran şu anda korunmuyor. Uzak bilgisayarın başındaki kişiler yaptıklarınızı görebilir.";
-"暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。" = "Gizlilik koruması doğrulanamadı. Uzak bilgisayarın başındaki kişiler yaptıklarınızı görebilir.";
 "隐私屏已开启" = "Gizlilik ekranı açık";
 "隐私屏已被解锁" = "Gizlilik ekranının kilidi açıldı";
 "隐私屏异常" = "Gizlilik ekranı hatası";
 "隐私屏暂不可用" = "Gizlilik ekranı geçici olarak kullanılamıyor";
-"隐私屏状态已过期，等待电脑确认" = "Gizlilik ekranı durumu güncel değil. Bilgisayarın onayı bekleniyor";
 "隐私屏状态待确认" = "Gizlilik ekranı durumu onay bekliyor";
 "隐私政策" = "Gizlilik politikası";
 "隐私政策暂时无法读取，请拒绝联网并重新安装应用。" = "Gizlilik politikası şu anda okunamıyor. Ağ erişimini reddedin ve uygulamayı yeniden kurun.";
