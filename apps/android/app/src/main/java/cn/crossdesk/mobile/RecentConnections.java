@@ -284,7 +284,6 @@ final class RecentConnections {
             if (!newRef.isEmpty()) secrets.remove(boundCredential(server, id, newRef));
             throw new IllegalStateException("Cannot save recent connection");
         }
-        if (!remember) secrets.remove(unlockKey(server, id));
         if (!oldRef.isEmpty()) secrets.remove(boundCredential(server, id, oldRef));
         for (int i = 0; i < old.length(); i++) {
             JSONObject dropped = old.optJSONObject(i);

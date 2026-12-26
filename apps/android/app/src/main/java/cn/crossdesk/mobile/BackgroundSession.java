@@ -25,7 +25,7 @@ final class BackgroundSession implements NativeSession.Listener {
     RemoteExtendedDisplay.Config extendedDisplayConfig;
     RemoteExtendedDisplay.Status extendedDisplayStatus;
     int signalState, selectedDisplay, width, height, activePortForwardCount;
-    boolean muted, remoteServiceAvailable, background, ended, tunnelOnly, fileTransferOnly, remoteUpdateOnly, extendedDisplayOnly, hasActiveFileTransfers;
+    boolean muted, remoteServiceAvailable, background, ended, tunnelOnly, fileTransferOnly, remoteUpdateOnly, extendedDisplayOnly, hasActiveFileTransfers, desiredPrivacyEnabled;
 
     BackgroundSession(Context context, NativeSession session, String host, int port, String remote) {
         this.context = context.getApplicationContext();
@@ -138,6 +138,7 @@ final class BackgroundSession implements NativeSession.Listener {
         if (view != null) view.audioPausedByNoisy();
     }
     @Override public void windowsUnlockChanged() { if (view != null) view.windowsUnlockChanged(); }
+    @Override public void screenLockChanged() { if (view != null) view.screenLockChanged(); }
     @Override public void interactiveStageChanged() { if (view != null) view.interactiveStageChanged(); }
     @Override public void privacyChanged() { if (view != null) view.privacyChanged(); }
     @Override public void portForwardChanged() {

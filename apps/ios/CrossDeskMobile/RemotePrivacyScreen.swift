@@ -28,6 +28,8 @@ struct RemotePrivacyScreen {
     private var failure = ""
     private var lastHostFailure: String?
     private var sawFailureAtRevision = false
+    private var disableRequested = false
+    private var unexpectedProtectionDropped = false
 
     mutating func setInteractiveStage(_ stage: String) {
         userDesktop = !["lock-screen", "credential-ui", "secure-desktop"].contains(stage)
@@ -37,35 +39,31 @@ struct RemotePrivacyScreen {
         guard let s = snapshot else { return false }
         return s.overlayActive || s.remotePaused || [2, 3, 4].contains(s.state)
     }
-    func fresh(at now: TimeInterval) -> Bool { snapshot != nil && now - receivedAt <= 5 }
     func enabled(at now: TimeInterval) -> Bool {
         guard let s = snapshot else { return false }
-        return fresh(at: now) && s.state == 3 && s.overlayActive && !s.remotePaused
+        return s.state == 3 && s.overlayActive && !s.remotePaused
     }
     func buttonTitle(at now: TimeInterval) -> String {
         if enabled(at: now) { return NSLocalizedString("隐私屏已开启", comment: "") }
-        if fresh(at: now), let s = snapshot, s.supported && s.state == 1 && !active {
+        if let s = snapshot, s.supported && s.state == 1 && !active {
             return NSLocalizedString("隐私屏已关闭", comment: "")
         }
         return NSLocalizedString("隐私屏", comment: "")
     }
     func sessionWarning(at now: TimeInterval) -> String {
-        if lastHostFailure != nil, fresh(at: now), snapshot?.state == 1, !active {
+        guard let s = snapshot else { return "" }
+        if s.state == 5 || unexpectedProtectionDropped
+            || (lastHostFailure != nil && ((s.state == 1 && !active) || !s.supported || s.state == 0)) {
             return NSLocalizedString("当前屏幕未受保护，被控电脑前的人可能看到你的操作。", comment: "")
-        }
-        let awaitingConfirmation = (snapshot?.state == 2 || snapshot?.state == 3)
-            && (!fresh(at: now) || !desktopAvailable)
-        if lastHostFailure != nil || awaitingConfirmation {
-            return NSLocalizedString("暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。", comment: "")
         }
         return ""
     }
     func feedback(at now: TimeInterval) -> String {
         if !desktopAvailable { return "" }
-        if failure.isEmpty && (pending || fresh(at: now) && [2, 4].contains(snapshot?.state ?? -1)) {
+        if failure.isEmpty && (pending || [2, 4].contains(snapshot?.state ?? -1)) {
             return ""
         }
-        if failure.isEmpty, fresh(at: now), let s = snapshot, s.supported {
+        if failure.isEmpty, let s = snapshot, s.supported {
             if enabled(at: now) { return "" }
             if s.state == 1 && !active {
                 guard let reason = lastHostFailure else { return "" }
@@ -79,7 +77,7 @@ struct RemotePrivacyScreen {
     }
     func canToggle(at now: TimeInterval) -> Bool {
         guard let s = snapshot else { return false }
-        return desktopAvailable && !pending && fresh(at: now) && s.state != 4 && (active || s.supported && s.state == 1)
+        return desktopAvailable && !pending && s.state != 4 && (active || s.supported && s.state == 1)
     }
     mutating func receive(_ data: Data, at now: TimeInterval) {
         struct Envelope: Decodable { let type: Int; let privacyStatus: RemotePrivacyStatus }
@@ -93,6 +91,9 @@ struct RemotePrivacyScreen {
         let locallyUnlocked = snapshot.map {
             Int32(bitPattern: (s.localUnlockRevision ?? 0) &- ($0.localUnlockRevision ?? 0)) > 0
         } ?? false
+        let wasProtected = snapshot.map { $0.state == 2 || $0.state == 3 || $0.overlayActive } ?? false
+        let enableAttemptInFlight = pending && !disableRequested
+        let nextActive = s.overlayActive || s.remotePaused || [2, 3, 4].contains(s.state)
         if locallyUnlocked { unlockNotice = true }
         if s.state == 3 { unlockNotice = false }
         // A temporary unsupported status can share the revision of a later failure.
@@ -100,8 +101,16 @@ struct RemotePrivacyScreen {
         if s.state == 5 {
             if !sawFailureAtRevision { lastHostFailure = s.reason }
             sawFailureAtRevision = true
+            unexpectedProtectionDropped = false
         } else if locallyUnlocked || s.state == 2 || s.state == 3 {
             lastHostFailure = nil
+            unexpectedProtectionDropped = false
+        } else if (wasProtected || enableAttemptInFlight)
+            && ((s.state == 1 && !nextActive && !disableRequested) || !s.supported || s.state == 0) {
+            unexpectedProtectionDropped = true
+        }
+        if (s.state == 1 && !nextActive) || s.state == 5 || !s.supported || s.state == 0 {
+            disableRequested = false
         }
         snapshot = s; receivedAt = now; failure = ""
         if pending && Int32(bitPattern: s.revision &- requestRevision) > 0 && ![2, 4].contains(s.state) {
@@ -109,28 +118,35 @@ struct RemotePrivacyScreen {
         }
     }
     func canLock(at now: TimeInterval) -> Bool {
-        desktopAvailable && !pending && fresh(at: now) && snapshot?.supported == true
+        desktopAvailable && !pending && snapshot?.supported == true
     }
     mutating func begin(at now: TimeInterval, lock: Bool = false) -> UInt32? {
         tick(at: now)
         guard (lock ? canLock(at: now) : canToggle(at: now)), let s = snapshot else { return nil }
+        disableRequested = !lock && active
         pending = true; requestedAt = now; requestRevision = s.revision; failure = ""
         lastHostFailure = nil
+        unexpectedProtectionDropped = false
         requestID &+= 1
         return requestID
     }
     mutating func failed(request: UInt32) {
-        if pending && requestID == request { pending = false; failure = NSLocalizedString("指令发送失败，请重试", comment: "") }
+        if pending && requestID == request {
+            pending = false
+            disableRequested = false
+            failure = NSLocalizedString("指令发送失败，请重试", comment: "")
+        }
     }
     mutating func tick(at now: TimeInterval) {
         if pending && now - requestedAt >= 15 {
-            pending = false; failure = NSLocalizedString("请求超时，尚未确认电脑的隐私屏状态", comment: "")
+            pending = false
+            disableRequested = false
+            failure = NSLocalizedString("请求超时，尚未确认电脑的隐私屏状态", comment: "")
         }
     }
     func status(at now: TimeInterval) -> String {
         if !failure.isEmpty { return failure }
         guard let s = snapshot else { return NSLocalizedString("等待电脑返回隐私屏状态；旧版电脑端可能不支持", comment: "") }
-        if !fresh(at: now) { return NSLocalizedString("隐私屏状态已过期，等待电脑确认", comment: "") }
         if s.state == 2 { return NSLocalizedString("正在开启隐私屏…", comment: "") }
         if s.state == 4 { return NSLocalizedString("正在关闭隐私屏…", comment: "") }
         if pending { return NSLocalizedString("指令已发送，等待电脑确认…", comment: "") }
@@ -142,7 +158,7 @@ struct RemotePrivacyScreen {
         return s.state == 1 && !active ? NSLocalizedString("隐私屏已关闭", comment: "") : NSLocalizedString("隐私屏状态待确认", comment: "")
     }
     func detail(at now: TimeInterval) -> String {
-        guard let s = snapshot, fresh(at: now), s.state == 0 || s.state == 5 || !s.supported else { return "" }
+        guard let s = snapshot, s.state == 0 || s.state == 5 || !s.supported else { return "" }
         return s.reason
     }
 }

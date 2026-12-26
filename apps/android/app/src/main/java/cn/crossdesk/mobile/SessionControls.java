@@ -20,7 +20,7 @@ import static cn.crossdesk.mobile.MobileUi.DANGER_FILL;
 /**
  * Safe-area overlay: draggable orb (with optional full-screen hide + edge-swipe wake),
  * 100% touch-passthrough mini network HUD, bottom/side 4-Tab in-place-refresh control center,
- * docked/floating sticky shortcut keyboard, reconnect overlay, stutter attribution & gesture guide.
+ * docked/floating sticky shortcut keyboard, reconnect overlay & gesture guide.
  */
 @android.annotation.SuppressLint("ViewConstructor")
 final class SessionControls extends FrameLayout {
@@ -97,7 +97,7 @@ final class SessionControls extends FrameLayout {
         default void restartRemoteHost() {}
         default void reconnectNow() {}
         default void exitAfterDisconnect() { disconnect(); }
-        default void applyStutterRelief() {}
+        default void requestRemoteUnlock() {}
     }
 
     private final MobileUi ui;
@@ -112,8 +112,6 @@ final class SessionControls extends FrameLayout {
     private final ProgressBar reconnectSpinner;
     private final TextView reconnectTitle, reconnectDetail;
     private final TextView reconnectRetryBtn, reconnectExitBtn;
-    private final LinearLayout stutterBanner;
-    private final TextView stutterText, stutterPrimaryBtn;
     private final LinearLayout autoMatchPromptBanner;
     private final LinearLayout gestureGuideBubble;
     private final Runnable hideGestureGuide = this::dismissGestureGuide;
@@ -216,12 +214,14 @@ final class SessionControls extends FrameLayout {
     private final LinearLayout privacyNotice;
     private final TextView privacyNoticeText;
     private final LinearLayout lockBanner;
-    private final TextView lockBannerText, lockSasButton, lockKeyboardButton;
+    private final LinearLayout lockActionRow;
+    private final TextView lockBannerText, lockReasonText, lockUnlockButton, lockSasButton, lockKeyboardButton;
     private final LinearLayout updateBanner;
     private final TextView updateBannerText, updateBannerCancel;
     private final ImageButton updateBannerDismiss;
     private final ProgressBar updateBannerProgress;
-    private boolean remoteLocked, unlockDialogShowing, lockBannerDismissed;
+    private RemoteScreenLockState lockState = new RemoteScreenLockState();
+    private boolean unlockDialogShowing;
     private boolean autoMatchPromptDismissed;
     private TextView viewOnlyNotice;
     private int videoBottom;
@@ -232,8 +232,6 @@ final class SessionControls extends FrameLayout {
     private String menuPage = "controls";
     private String browserReturnPage = "files";
     private RemoteNetworkStatistics.Snapshot network = new RemoteNetworkStatistics().snapshot(0);
-    private final RemoteNetworkStatistics.StutterDetector stutterDetector = new RemoteNetworkStatistics.StutterDetector();
-    private RemoteNetworkStatistics.StutterCause activeStutter = RemoteNetworkStatistics.StutterCause.NONE;
     private RemoteVideoSettings settings = new RemoteVideoSettings(1);
     private TextView[][] trafficCells;
     private LinearLayout[] trafficRows;
@@ -388,20 +386,53 @@ final class SessionControls extends FrameLayout {
         updateBanner.setVisibility(GONE);
         addView(updateBanner, updateLayout);
 
-        // Lock screen quick banner.
-        lockBanner = ui.row();
+        // Lock screen quick banner (cross-platform status + one-tap unlock + Ctrl+Alt+Del + keyboard).
+        lockBanner = ui.column();
         GradientDrawable lockBg = ui.background(0xF224262B, 14);
         lockBg.setStroke(ui.dp(1), 0xFF46494F);
         lockBanner.setBackground(lockBg);
-        lockBanner.setPadding(ui.dp(12), ui.dp(4), ui.dp(4), ui.dp(4));
+        lockBanner.setPadding(ui.dp(12), ui.dp(6), ui.dp(6), ui.dp(8));
         lockBanner.setClickable(true);
         lockBanner.setOnGenericMotionListener(CONSUME_MOUSE_BUTTONS);
-        lockBanner.addView(ui.icon("lock", 0xFFFFC56D), ui.size(18, 18));
-        lockBannerText = ui.text(L10n.tr("远端已锁屏"), 13, true);
+        LinearLayout lockHeaderRow = ui.row();
+        lockHeaderRow.addView(ui.icon("lock", 0xFFFFC56D), ui.size(18, 18));
+        lockBannerText = ui.text(L10n.tr("检测到远端已锁屏"), 13, true);
         lockBannerText.setTextColor(Color.WHITE);
         lockBannerText.setPadding(ui.dp(8), 0, ui.dp(8), 0);
         lockBannerText.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
-        lockBanner.addView(lockBannerText);
+        lockHeaderRow.addView(lockBannerText, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton dismissLock = new ImageButton(context, null, android.R.attr.borderlessButtonStyle);
+        dismissLock.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
+        dismissLock.setColorFilter(0xFFD4D6DA);
+        dismissLock.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        dismissLock.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
+        dismissLock.setContentDescription(L10n.tr("知道了"));
+        dismissLock.setOnClickListener(v -> {
+            if (lockState != null) lockState.dismissBanner();
+            renderLockBanner();
+        });
+        lockHeaderRow.addView(dismissLock, ui.size(36, 36));
+        lockBanner.addView(lockHeaderRow, ui.size(-1, -2));
+
+        lockReasonText = ui.text("", 11, false);
+        lockReasonText.setTextColor(0xFFD4D6DA);
+        lockReasonText.setPadding(0, ui.dp(2), ui.dp(6), ui.dp(4));
+        lockReasonText.setMaxWidth(ui.dp(320));
+        lockReasonText.setVisibility(GONE);
+        lockBanner.addView(lockReasonText);
+
+        lockActionRow = ui.row();
+        lockActionRow.setPadding(0, ui.dp(4), ui.dp(6), 0);
+        lockUnlockButton = ui.action(L10n.tr("一键解锁"), Color.WHITE, actions::requestRemoteUnlock);
+        lockUnlockButton.setTextSize(12);
+        lockUnlockButton.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        lockUnlockButton.setMinHeight(ui.dp(32));
+        lockUnlockButton.setPadding(ui.dp(12), 0, ui.dp(12), 0);
+        lockUnlockButton.setBackground(ui.background(ui.primaryFill, 8));
+        LinearLayout.LayoutParams unlockParams = ui.size(-2, 32);
+        unlockParams.rightMargin = ui.dp(6);
+        lockActionRow.addView(lockUnlockButton, unlockParams);
+
         lockSasButton = ui.action("Ctrl+Alt+Del", Color.WHITE, actions::secureAttention);
         lockSasButton.setContentDescription(L10n.tr("发送 Ctrl+Alt+Del"));
         lockSasButton.setTextSize(12);
@@ -410,7 +441,8 @@ final class SessionControls extends FrameLayout {
         lockSasButton.setBackground(ui.background(0xFF3A4E73, 8));
         LinearLayout.LayoutParams sasParams = ui.size(-2, 32);
         sasParams.rightMargin = ui.dp(6);
-        lockBanner.addView(lockSasButton, sasParams);
+        lockActionRow.addView(lockSasButton, sasParams);
+
         lockKeyboardButton = ui.action(L10n.tr("键盘"), Color.WHITE, () -> {
             if (!keyboard.isOpen()) toggleKeyboard();
         });
@@ -418,60 +450,13 @@ final class SessionControls extends FrameLayout {
         lockKeyboardButton.setMinHeight(ui.dp(32));
         lockKeyboardButton.setPadding(ui.dp(10), 0, ui.dp(10), 0);
         lockKeyboardButton.setBackground(ui.background(0xFF3B3E46, 8));
-        LinearLayout.LayoutParams kbParams = ui.size(-2, 32);
-        kbParams.rightMargin = ui.dp(2);
-        lockBanner.addView(lockKeyboardButton, kbParams);
-        ImageButton dismissLock = new ImageButton(context, null, android.R.attr.borderlessButtonStyle);
-        dismissLock.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
-        dismissLock.setColorFilter(0xFFD4D6DA);
-        dismissLock.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        dismissLock.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
-        dismissLock.setContentDescription(L10n.tr("知道了"));
-        dismissLock.setOnClickListener(v -> { lockBannerDismissed = true; renderLockBanner(); });
-        lockBanner.addView(dismissLock, ui.size(36, 36));
+        lockActionRow.addView(lockKeyboardButton, ui.size(-2, 32));
+        lockBanner.addView(lockActionRow, ui.size(-2, -2));
+
         LayoutParams lockLayout = new LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         lockLayout.setMargins(ui.dp(12), ui.dp(10), ui.dp(12), 0);
         lockBanner.setVisibility(GONE);
         addView(lockBanner, lockLayout);
-
-        // Stutter attribution top banner (triggered after 5s sustained high RTT/loss or decode lag).
-        stutterBanner = ui.row();
-        GradientDrawable stutterBg = ui.background(0xF22B231D, 14);
-        stutterBg.setStroke(ui.dp(1), 0xFF6B5138);
-        stutterBanner.setBackground(stutterBg);
-        stutterBanner.setPadding(ui.dp(12), ui.dp(6), ui.dp(4), ui.dp(6));
-        stutterBanner.setClickable(true);
-        stutterBanner.setOnGenericMotionListener(CONSUME_MOUSE_BUTTONS);
-        stutterText = ui.text("", 12, false);
-        stutterText.setTextColor(Color.WHITE);
-        stutterText.setMaxWidth(ui.dp(200));
-        stutterBanner.addView(stutterText, new LinearLayout.LayoutParams(-2, -2));
-        stutterPrimaryBtn = pillButton("", 0xFF2E7ADB, Color.WHITE, () -> {
-            stutterDetector.dismiss(SystemClock.elapsedRealtime(), false);
-            stutterBanner.setVisibility(GONE);
-            activeStutter = RemoteNetworkStatistics.StutterCause.NONE;
-            positionTopBanners();
-            actions.applyStutterRelief();
-        });
-        LinearLayout.LayoutParams spLp = ui.size(-2, 30);
-        spLp.leftMargin = ui.dp(8);
-        stutterBanner.addView(stutterPrimaryBtn, spLp);
-        ImageButton dismissStutter = new ImageButton(context, null, android.R.attr.borderlessButtonStyle);
-        dismissStutter.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
-        dismissStutter.setColorFilter(0xFFD4D6DA);
-        dismissStutter.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8));
-        dismissStutter.setContentDescription(L10n.tr("关闭"));
-        dismissStutter.setOnClickListener(v -> {
-            stutterDetector.dismiss(SystemClock.elapsedRealtime(), true);
-            activeStutter = RemoteNetworkStatistics.StutterCause.NONE;
-            stutterBanner.setVisibility(GONE);
-            positionTopBanners();
-        });
-        stutterBanner.addView(dismissStutter, ui.size(34, 34));
-        LayoutParams stutterLp = new LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        stutterLp.setMargins(ui.dp(10), ui.dp(10), ui.dp(10), 0);
-        stutterBanner.setVisibility(GONE);
-        addView(stutterBanner, stutterLp);
 
         // Non-blocking first-time notched/aspect-mismatch auto-match prompt banner.
         autoMatchPromptBanner = ui.row();
@@ -731,13 +716,6 @@ final class SessionControls extends FrameLayout {
         updateOrbVisibility();
     }
 
-    void resetStutterDetector() {
-        stutterDetector.reset();
-        activeStutter = RemoteNetworkStatistics.StutterCause.NONE;
-        stutterBanner.setVisibility(GONE);
-        positionTopBanners();
-    }
-
     void setRelative(boolean value) {
         relative = value;
         refreshControlsInPlace();
@@ -935,9 +913,8 @@ final class SessionControls extends FrameLayout {
         renderLockBanner();
     }
 
-    void setRemoteLocked(boolean locked) {
-        if (locked && !remoteLocked) lockBannerDismissed = false;
-        remoteLocked = locked;
+    void setScreenLockState(RemoteScreenLockState state) {
+        lockState = state != null ? state : new RemoteScreenLockState();
         renderLockBanner();
     }
 
@@ -947,12 +924,33 @@ final class SessionControls extends FrameLayout {
     }
 
     private void renderLockBanner() {
-        boolean show = remoteLocked && !unlockDialogShowing && !lockBannerDismissed && !pictureInPicture;
+        long now = SystemClock.elapsedRealtime();
+        boolean show = lockState != null && lockState.shouldShowBanner(unlockDialogShowing, pictureInPicture);
         lockBanner.setVisibility(show ? VISIBLE : GONE);
         if (!show) { positionTopBanners(); return; }
-        boolean canControl = gameSession != null && !gameSession.isViewOnly();
-        lockSasButton.setVisibility(canControl && "windows".equals(hostPlatform) ? VISIBLE : GONE);
+        boolean viewOnly = gameSession == null || gameSession.isViewOnly();
+        boolean canControl = !viewOnly;
+        String effectivePlatform = !lockState.platform().isEmpty() ? lockState.platform() : hostPlatform;
+        boolean showUnlockBtn = canControl && lockState.isUnlockable();
+        lockUnlockButton.setVisibility(showUnlockBtn ? VISIBLE : GONE);
+        if (showUnlockBtn) {
+            boolean enabled = lockState.canTriggerOneTapUnlock(viewOnly, now);
+            String label = lockState.oneTapButtonLabel(now);
+            if (!android.text.TextUtils.equals(lockUnlockButton.getText(), label)) {
+                lockUnlockButton.setText(label);
+            }
+            lockUnlockButton.setEnabled(enabled);
+            lockUnlockButton.setAlpha(enabled ? 1f : 0.6f);
+            lockUnlockButton.setBackground(ui.background(enabled ? ui.primaryFill : 0xFF45536B, 8));
+        }
+        lockSasButton.setVisibility(canControl && "windows".equals(effectivePlatform) ? VISIBLE : GONE);
         lockKeyboardButton.setVisibility(canControl ? VISIBLE : GONE);
+        lockActionRow.setVisibility(canControl ? VISIBLE : GONE);
+        String subtitle = lockState.bannerSubtitle(now);
+        if (!android.text.TextUtils.equals(lockReasonText.getText(), subtitle)) {
+            lockReasonText.setText(subtitle);
+        }
+        lockReasonText.setVisibility(subtitle.isEmpty() ? GONE : VISIBLE);
         positionTopBanners();
     }
 
@@ -972,7 +970,7 @@ final class SessionControls extends FrameLayout {
 
     private void positionTopBanners() {
         int yOffset = 0;
-        View[] banners = {updateBanner, lockBanner, stutterBanner, autoMatchPromptBanner};
+        View[] banners = {updateBanner, lockBanner, autoMatchPromptBanner};
         for (View banner : banners) {
             if (banner.getVisibility() != VISIBLE) {
                 banner.setTranslationY(0);
@@ -1065,27 +1063,6 @@ final class SessionControls extends FrameLayout {
         updateMiniHud();
         updateHeaderStatus();
         renderNetwork();
-        evaluateStutter(value);
-    }
-
-    private void evaluateStutter(RemoteNetworkStatistics.Snapshot snap) {
-        if (pictureInPicture || reconnectOverlay.getVisibility() == VISIBLE || waiting.getVisibility() == VISIBLE) {
-            return;
-        }
-        int targetFps = settings != null && settings.applied.frameRate > 0 ? settings.applied.frameRate : 60;
-        RemoteNetworkStatistics.StutterCause cause = stutterDetector.observe(snap, targetFps, SystemClock.elapsedRealtime());
-        if (cause == RemoteNetworkStatistics.StutterCause.NONE || cause == activeStutter) return;
-        activeStutter = cause;
-        if (cause == RemoteNetworkStatistics.StutterCause.NETWORK) {
-            stutterText.setText(L10n.tr("网络延迟或丢包偏高"));
-            stutterPrimaryBtn.setText(L10n.tr("省流流畅"));
-        } else {
-            stutterText.setText(L10n.tr("解码负载偏高或帧率下降"));
-            stutterPrimaryBtn.setText(L10n.tr("降 60fps / 省流"));
-        }
-        stutterPrimaryBtn.setVisibility(VISIBLE);
-        stutterBanner.setVisibility(VISIBLE);
-        positionTopBanners();
     }
 
     private int qualityDotColor() {
@@ -1693,7 +1670,7 @@ final class SessionControls extends FrameLayout {
     private LinearLayout buildVideoTab() {
         LinearLayout panel = ui.column();
 
-        // 4+1 scenario video quality presets at top.
+        // 4 scenario video quality presets (2x2 grid) at top.
         LinearLayout presetCard = subCard();
         presetCard.addView(ui.text(L10n.tr("画质场景模式"), 13, true));
         ui.gap(presetCard, 8);
@@ -1710,11 +1687,11 @@ final class SessionControls extends FrameLayout {
             pill.setMinHeight(ui.dp(34));
             pill.setPadding(ui.dp(6), 0, ui.dp(6), 0);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ui.dp(34), 1);
-            if (i < 3) {
+            if (i < 2) {
                 if (i > 0) lp.leftMargin = ui.dp(6);
                 row1.addView(pill, lp);
             } else {
-                if (i > 3) lp.leftMargin = ui.dp(6);
+                if (i > 2) lp.leftMargin = ui.dp(6);
                 row2.addView(pill, lp);
             }
             presetButtons[i] = pill;

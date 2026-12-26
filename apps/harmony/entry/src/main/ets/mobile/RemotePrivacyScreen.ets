@@ -21,6 +21,8 @@ export class RemotePrivacyScreen {
   private failure: string = '';
   private lastHostFailure?: string;
   private sawFailureAtRevision: boolean = false;
+  private disableRequested: boolean = false;
+  private unexpectedProtectionDropped: boolean = false;
 
   setInteractiveStage(stage: string): void {
     this.userDesktop = stage !== 'lock-screen' && stage !== 'credential-ui' && stage !== 'secure-desktop';
@@ -37,6 +39,10 @@ export class RemotePrivacyScreen {
     const unlock = s.local_unlock_revision ?? 0;
     if (!Number.isInteger(unlock) || unlock < 0 || unlock > 0xffffffff) return;
     const locallyUnlocked = this.snapshot !== undefined && ((unlock - (this.snapshot.local_unlock_revision ?? 0)) | 0) > 0;
+    const wasProtected = this.snapshot !== undefined
+      && (this.snapshot.state === 2 || this.snapshot.state === 3 || this.snapshot.overlay_active);
+    const enableAttemptInFlight = this.pending && !this.disableRequested;
+    const nextActive = s.overlay_active || s.remote_paused || s.state === 2 || s.state === 3 || s.state === 4;
     if (locallyUnlocked) this.unlockNotice = true;
     if (s.state === 3) this.unlockNotice = false;
     // A temporary unsupported status can share the revision of a later failure.
@@ -44,8 +50,16 @@ export class RemotePrivacyScreen {
     if (s.state === 5) {
       if (!this.sawFailureAtRevision) this.lastHostFailure = s.reason;
       this.sawFailureAtRevision = true;
+      this.unexpectedProtectionDropped = false;
     } else if (locallyUnlocked || s.state === 2 || s.state === 3) {
       this.lastHostFailure = undefined;
+      this.unexpectedProtectionDropped = false;
+    } else if ((wasProtected || enableAttemptInFlight)
+      && ((s.state === 1 && !nextActive && !this.disableRequested) || !s.supported || s.state === 0)) {
+      this.unexpectedProtectionDropped = true;
+    }
+    if ((s.state === 1 && !nextActive) || s.state === 5 || !s.supported || s.state === 0) {
+      this.disableRequested = false;
     }
     this.snapshot = s; this.receivedAt = now; this.failure = '';
     if (this.pending && ((s.revision - this.requestRevision) | 0) > 0 && s.state !== 2 && s.state !== 4) this.pending = false;
@@ -54,31 +68,30 @@ export class RemotePrivacyScreen {
     const s = this.snapshot;
     return s !== undefined && (s.overlay_active || s.remote_paused || s.state === 2 || s.state === 3 || s.state === 4);
   }
-  fresh(now: number): boolean { return this.snapshot !== undefined && now - this.receivedAt <= 5000; }
   enabled(now: number): boolean {
     const s = this.snapshot;
-    return s !== undefined && this.fresh(now) && s.state === 3 && s.overlay_active && !s.remote_paused;
+    return s !== undefined && s.state === 3 && s.overlay_active && !s.remote_paused;
   }
   buttonTitle(now: number): string {
     if (this.enabled(now)) return tr("隐私屏已开启");
     const s = this.snapshot;
-    if (this.fresh(now) && s?.supported && s.state === 1 && !this.active()) return tr("隐私屏已关闭");
+    if (s?.supported && s.state === 1 && !this.active()) return tr("隐私屏已关闭");
     return tr("隐私屏");
   }
   sessionWarning(now: number): string {
-    const state = this.snapshot?.state;
-    if (this.lastHostFailure !== undefined && this.fresh(now) && state === 1 && !this.active())
+    const s = this.snapshot;
+    if (!s) return '';
+    if (s.state === 5 || this.unexpectedProtectionDropped
+      || (this.lastHostFailure !== undefined && ((s.state === 1 && !this.active()) || !s.supported || s.state === 0))) {
       return tr("当前屏幕未受保护，被控电脑前的人可能看到你的操作。");
-    const awaitingConfirmation = (state === 2 || state === 3) && (!this.fresh(now) || !this.desktopAvailable);
-    if (this.lastHostFailure !== undefined || awaitingConfirmation)
-      return tr("暂时无法确认隐私保护，被控电脑前的人可能看到你的操作。");
+    }
     return '';
   }
   feedback(now: number): string {
     if (!this.desktopAvailable) return '';
     const s = this.snapshot;
-    if (!this.failure && (this.pending || this.fresh(now) && (s?.state === 2 || s?.state === 4))) return '';
-    if (!this.failure && this.fresh(now) && s?.supported) {
+    if (!this.failure && (this.pending || (s !== undefined && (s.state === 2 || s.state === 4)))) return '';
+    if (!this.failure && s?.supported) {
       if (this.enabled(now)) return '';
       if (s.state === 1 && !this.active())
         return this.lastHostFailure === undefined ? '' : this.withDetail(tr("隐私屏异常"), this.lastHostFailure);
@@ -90,32 +103,39 @@ export class RemotePrivacyScreen {
   }
   canToggle(now: number): boolean {
     const s = this.snapshot;
-    return this.desktopAvailable && s !== undefined && !this.pending && this.fresh(now) && s.state !== 4 && (this.active() || s.supported && s.state === 1);
+    return this.desktopAvailable && s !== undefined && !this.pending && s.state !== 4 && (this.active() || s.supported && s.state === 1);
   }
   canLock(now: number): boolean {
-    return this.desktopAvailable && !this.pending && this.fresh(now) && this.snapshot?.supported === true;
+    return this.desktopAvailable && !this.pending && this.snapshot?.supported === true;
   }
   begin(now: number, lock: boolean = false): number {
     this.tick(now);
     if (!(lock ? this.canLock(now) : this.canToggle(now)) || !this.snapshot) return -1;
+    this.disableRequested = !lock && this.active();
     this.pending = true; this.requestedAt = now; this.requestRevision = this.snapshot.revision; this.failure = '';
     this.lastHostFailure = undefined;
+    this.unexpectedProtectionDropped = false;
     this.requestId = (this.requestId + 1) >>> 0;
     return this.requestId;
   }
   failed(id: number): void {
-    if (this.pending && this.requestId === id) { this.pending = false; this.failure = tr("指令发送失败，请重试"); }
+    if (this.pending && this.requestId === id) {
+      this.pending = false;
+      this.disableRequested = false;
+      this.failure = tr("指令发送失败，请重试");
+    }
   }
   tick(now: number): void {
     if (this.pending && now - this.requestedAt >= 15000) {
-      this.pending = false; this.failure = tr("请求超时，尚未确认电脑的隐私屏状态");
+      this.pending = false;
+      this.disableRequested = false;
+      this.failure = tr("请求超时，尚未确认电脑的隐私屏状态");
     }
   }
   status(now: number): string {
     if (this.failure) return this.failure;
     const s = this.snapshot;
     if (!s) return tr("等待电脑返回隐私屏状态；旧版电脑端可能不支持");
-    if (!this.fresh(now)) return tr("隐私屏状态已过期，等待电脑确认");
     if (s.state === 2) return tr("正在开启隐私屏…");
     if (s.state === 4) return tr("正在关闭隐私屏…");
     if (this.pending) return tr("指令已发送，等待电脑确认…");
@@ -127,6 +147,6 @@ export class RemotePrivacyScreen {
   }
   detail(now: number): string {
     const s = this.snapshot;
-    return s && this.fresh(now) && (s.state === 0 || s.state === 5 || !s.supported) ? s.reason : '';
+    return s && (s.state === 0 || s.state === 5 || !s.supported) ? s.reason : '';
   }
 }

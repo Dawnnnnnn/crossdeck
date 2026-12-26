@@ -47,6 +47,7 @@ final class NativeSession implements AutoCloseable {
         default void hostAudioChanged() { }
         default void audioPausedByNoisy() { }
         default void windowsUnlockChanged() { }
+        default void screenLockChanged() { }
         default void interactiveStageChanged() { }
         default void privacyChanged() { }
         default void portForwardChanged() { }
@@ -123,18 +124,17 @@ final class NativeSession implements AutoCloseable {
         return L10n.isChinese() ? zh : en;
     }
     boolean isDirectSession() { return direct; }
-    private boolean unlockSubmitted, unlockFromStore;
+    private boolean unlockSubmitted, unlockFromStore, unlockManualTrigger;
     boolean unlockAllowsBlank;
     private final Runnable unlockTimeout = () -> finishWindowsUnlock("expired", "", 0L);
     private volatile boolean unlockForeground;
     private volatile String interactiveStage = "";
+    private volatile String remoteHostPlatform = "";
     private volatile boolean supportsChunkedClipboardText;
+    final RemoteScreenLockState screenLockState = new RemoteScreenLockState();
+    RemoteScreenLockState screenLockState() { return screenLockState; }
     String interactiveStage() { return interactiveStage; }
-    boolean isRemoteLocked() {
-        return "lock-screen".equals(interactiveStage)
-                || "credential-ui".equals(interactiveStage)
-                || "secure-desktop".equals(interactiveStage);
-    }
+    boolean isRemoteLocked() { return screenLockState.isLocked(); }
 
     private final int port;
     private final Object handleLock = new Object();
@@ -152,6 +152,9 @@ final class NativeSession implements AutoCloseable {
     void onNetworkChanged(boolean hasActiveNetwork) {
         signalingResumePending = !hasActiveNetwork;
         execute(() -> { if (handle != 0) nNetworkChanged(handle, hasActiveNetwork); });
+        if (hasActiveNetwork && connected && !isNoScreenOnly() && !extendedDisplayOnly) {
+            ui(() -> queryPrivacyScreen(true));
+        }
     }
     private boolean signalReady, joining, started;
     private volatile boolean connected, supportsTextInput, supportsRelativeMouse, supportsNativeTouch, supportsNativePen;
@@ -232,6 +235,8 @@ final class NativeSession implements AutoCloseable {
             stopAllPortForwardRules();
             stopMicrophone();
             cancelWindowsUnlock();
+            screenLockState.onUnlockCancelled();
+            listener.screenLockChanged();
             listener.windowsUnlockChanged();
         }
         listener.disconnectLockChanged();
@@ -239,13 +244,67 @@ final class NativeSession implements AutoCloseable {
         listener.gamepadHostStatusChanged();
     }
     void setUnlockForeground(boolean foreground) {
+        boolean becameForeground = foreground && !unlockForeground;
         unlockForeground = foreground;
-        if (!foreground) cancelWindowsUnlock();
+        if (!foreground) {
+            cancelWindowsUnlock();
+        } else if (becameForeground) {
+            consumePendingUnlockOffer();
+        }
+    }
+    boolean consumePendingUnlockOffer() {
+        if (closed || !connected || viewOnly || !unlockForeground || hasWindowsUnlockOffer()) return false;
+        long now = android.os.SystemClock.elapsedRealtime();
+        JSONObject pending = screenLockState.takePendingOffer(now);
+        if (pending == null) return false;
+        boolean manual = pending.optBoolean("manual", false) || screenLockState.isManualTrigger();
+        if (!windowsUnlockEnabled && !manual) return false;
+        applyWindowsUnlockOffer(pending, manual, now);
+        return true;
+    }
+    boolean requestManualRemoteUnlock() {
+        if (closed || !connected || viewOnly || isNoScreenOnly() || extendedDisplayOnly) return false;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (screenLockState.isRequestInFlight()) return false;
+        long remainingCooldownMs = screenLockState.cooldownRemainingMs(now);
+        if (remainingCooldownMs > 0L) {
+            int seconds = cooldownSeconds(remainingCooldownMs);
+            listener.controlFeedback(L10n.format("冷却中 ({0}s)", seconds));
+            return false;
+        }
+        if (hasWindowsUnlockOffer()) {
+            unlockManualTrigger = true;
+            listener.windowsUnlockChanged();
+            return true;
+        }
+        if (screenLockState.hasPendingOffer(now)) {
+            JSONObject pending = screenLockState.takePendingOffer(now);
+            if (pending != null) {
+                applyWindowsUnlockOffer(pending, true, now);
+                return true;
+            }
+        }
+        if (!screenLockState.beginManualRequest(now)) return false;
+        listener.screenLockChanged();
+        execute(() -> {
+            boolean sent = !closed && connected && !viewOnly && handle != 0
+                    && nRequestRemoteUnlock(handle, true);
+            if (!sent) {
+                ui(() -> {
+                    screenLockState.onManualRequestFailed();
+                    listener.screenLockChanged();
+                    listener.controlFeedback(L10n.tr("暂不支持自动解锁，请手动解锁"));
+                });
+            }
+        });
+        return true;
     }
     private void windowsUnlockEvent(JSONObject event) {
         String target = event.optString("target"), state = event.optString("state");
         if (target.isEmpty()) return;
+        long now = android.os.SystemClock.elapsedRealtime();
         if (!"offer".equals(state)) {
+            screenLockState.clearPendingOfferIfTarget(target);
             if (target.equals(unlockTarget)) {
                 String reason = event.optString("reason", "");
                 long cooldownMs = Math.max(0L, event.optLong("cooldown_remaining_ms", 0L));
@@ -253,11 +312,24 @@ final class NativeSession implements AutoCloseable {
             }
             return;
         }
-        if (!windowsUnlockEnabled || viewOnly || !unlockForeground) return;
+        if (viewOnly || isNoScreenOnly() || extendedDisplayOnly) return;
+        boolean manual = event.optBoolean("manual", false) || screenLockState.isManualTrigger();
+        if (!windowsUnlockEnabled && !manual) return;
+        if (!unlockForeground) {
+            screenLockState.stashPendingOffer(event, now);
+            listener.screenLockChanged();
+            return;
+        }
+        applyWindowsUnlockOffer(event, manual, now);
+    }
+    private void applyWindowsUnlockOffer(JSONObject event, boolean manual, long now) {
+        String target = event.optString("target");
+        if (target.isEmpty()) return;
         String platform = event.optString("platform", "");
         unlockPlatform = "macos".equals(platform) || "linux".equals(platform) ? platform : "windows";
         boolean isWindows = "windows".equals(unlockPlatform);
         unlockTarget = target;
+        unlockManualTrigger = manual;
         unlockAllowsBlank = event.optBoolean("blank") && isWindows;
         unlockPasswordSupported = !isWindows || event.optBoolean("password_supported", true);
         unlockPinSupported = isWindows && event.optBoolean("pin_supported", false);
@@ -269,15 +341,17 @@ final class NativeSession implements AutoCloseable {
                 ? RecentConnections.UNLOCK_MODE_PIN
                 : RecentConnections.UNLOCK_MODE_PASSWORD;
         long cooldownMs = isWindows ? Math.max(0L, event.optLong("cooldown_remaining_ms", 0L)) : 0L;
-        unlockCooldownUntilElapsedMs = cooldownMs > 0L
-                ? android.os.SystemClock.elapsedRealtime() + cooldownMs : 0L;
+        unlockCooldownUntilElapsedMs = cooldownMs > 0L ? now + cooldownMs : 0L;
+        screenLockState.onUnlockOfferArrived(manual, cooldownMs, now);
+        main.removeCallbacks(unlockTimeout);
         main.postDelayed(unlockTimeout, 120000);
+        listener.screenLockChanged();
         listener.windowsUnlockChanged();
     }
     boolean hasWindowsUnlockOffer() { return !unlockTarget.isEmpty() && !unlockSubmitted; }
     private String unlockKey() { return RecentConnections.unlockKey(host + ":" + port, remote); }
     boolean trySavedWindowsUnlock() {
-        if (!hasWindowsUnlockOffer()) return false;
+        if (!hasWindowsUnlockOffer() || screenLockState.wasLastCredentialRejected()) return false;
         try {
             String saved = secrets.get(unlockKey());
             boolean pending = saved.startsWith(RecentConnections.PENDING_UNLOCK);
@@ -368,6 +442,8 @@ final class NativeSession implements AutoCloseable {
         String target = unlockTarget;
         unlockSubmitted = true;
         unlockSubmittedMode = effectiveMode;
+        screenLockState.onUnlockSubmitted(android.os.SystemClock.elapsedRealtime());
+        listener.screenLockChanged();
         if (remember) {
             String encoded = isPin ? ("N" + password) : (blank ? "B" : "P" + password);
             unlockToSave = target + ":" + encoded;
@@ -384,11 +460,14 @@ final class NativeSession implements AutoCloseable {
         return true;
     }
     private void finishWindowsUnlock(String state, String reason, long cooldownMs) {
+        long now = android.os.SystemClock.elapsedRealtime();
         String platform = unlockPlatform;
         String submittedMode = unlockSubmittedMode;
+        boolean wasSubmitted = unlockSubmitted;
+        boolean wasFromStore = unlockFromStore;
         boolean isPinAttempt = "windows".equals(platform)
                 && RecentConnections.UNLOCK_MODE_PIN.equals(submittedMode);
-        if (unlockSubmitted) {
+        if (wasSubmitted) {
             if ("accepted".equals(state) && !unlockToSave.isEmpty() && !viewOnly && unlockForeground) {
                 try { secrets.put(unlockKey(), unlockToSave); }
                 catch (Exception error) {
@@ -399,8 +478,13 @@ final class NativeSession implements AutoCloseable {
             } else if ("accepted".equals(state) && hasUnlockDraft()) {
                 secrets.remove(unlockKey());
             } else if ("rejected".equals(state)) {
-                if (unlockFromStore) secrets.remove(unlockKey());
-                if ("macos".equals(platform)) {
+                boolean isCredRejection = RemoteScreenLockState.isCredentialRejection(state, reason);
+                if (RemoteScreenLockState.shouldDeleteSavedCredential(state, reason, wasFromStore)) {
+                    secrets.remove(unlockKey());
+                }
+                if (!isCredRejection) {
+                    listener.controlFeedback(L10n.tr("自动解锁未完成，已保留保存的凭据，请重试。"));
+                } else if ("macos".equals(platform)) {
                     listener.controlFeedback(L10n.tr("macOS 拒绝了密码，请在远端登录界面重试。"));
                 } else if ("linux".equals(platform)) {
                     listener.controlFeedback(L10n.tr("Linux 拒绝了密码，请在远端登录界面重试。"));
@@ -424,7 +508,9 @@ final class NativeSession implements AutoCloseable {
                             "Windows 拒绝了账号密码。请关闭此提示，在远端登录界面重试或选择 PIN。"));
                 }
             } else if ("failed".equals(state)) {
-                listener.controlFeedback(RecentConnections.unlockSubmitError(platform, submittedMode));
+                listener.controlFeedback(wasFromStore
+                        ? L10n.tr("自动解锁未完成，已保留保存的凭据，请重试。")
+                        : RecentConnections.unlockSubmitError(platform, submittedMode));
             } else if ("expired".equals(state)) {
                 if ("pin_unlock_cooldown".equals(reason)) {
                     int seconds = cooldownSeconds(cooldownMs);
@@ -442,12 +528,20 @@ final class NativeSession implements AutoCloseable {
                     listener.controlFeedback(bi(
                             "PIN 自动解锁超时，请在远端登录界面确认或重试（已保留保存的 PIN）。",
                             "PIN unlock timed out. Confirm on the remote lock screen or retry (saved PIN kept)."));
+                } else if (wasFromStore) {
+                    listener.controlFeedback(L10n.tr("自动解锁未完成，已保留保存的凭据，请重试。"));
                 } else {
                     listener.controlFeedback(L10n.tr("请在远端登录界面完成解锁。"));
                 }
             }
         }
+        screenLockState.onUnlockFinished(state, reason, cooldownMs, now);
+        if ("accepted".equals(state)) {
+            privacyScreen.setRemoteLocked(false);
+            listener.privacyChanged();
+        }
         cancelWindowsUnlock();
+        listener.screenLockChanged();
         listener.windowsUnlockChanged();
     }
     void cancelWindowsUnlock() {
@@ -459,7 +553,8 @@ final class NativeSession implements AutoCloseable {
         unlockPasswordSupported = true;
         unlockPinSupported = false;
         unlockCooldownUntilElapsedMs = 0L;
-        unlockSubmitted = unlockFromStore = false;
+        unlockSubmitted = unlockFromStore = unlockManualTrigger = false;
+        screenLockState.onUnlockCancelled();
     }
 
     Boolean lockOnDisconnect;
@@ -667,8 +762,15 @@ final class NativeSession implements AutoCloseable {
     private final RemoteNetworkStatistics networkStatistics=new RemoteNetworkStatistics();
     private final Runnable statisticsTick=new Runnable(){public void run(){
         if(closed)return;
-        privacyScreen.tick(android.os.SystemClock.elapsedRealtime());
+        long now = android.os.SystemClock.elapsedRealtime();
+        privacyScreen.tick(now);
+        if (connected && !isNoScreenOnly() && !extendedDisplayOnly && privacyScreen.needsSync(now)) {
+            queryPrivacyScreen(false);
+        }
         listener.privacyChanged();
+        if (screenLockState.tick(now) || screenLockState.cooldownRemainingMs(now) > 0L) {
+            listener.screenLockChanged();
+        }
         listener.statistics(networkStatistics.snapshot(RemoteNetworkStatistics.now()));
         if(!closed)main.postDelayed(this,1000);
     }};
@@ -952,6 +1054,7 @@ final class NativeSession implements AutoCloseable {
                     if(info!=null){
                         String version = info.optString("app_version");
                         String platform = info.optString("platform");
+                        remoteHostPlatform = RemoteScreenLockState.normalizePlatform(platform);
                         networkStatistics.receiveHost(platform, nValidAppVersion(version) ? version : "");
                         // The first audio request can arrive before the host admits this controller.
                         AudioPlayer player = audio;
@@ -1057,13 +1160,30 @@ final class NativeSession implements AutoCloseable {
                         if(event.optInt("type",-1)==10){
                             privacyScreen.receive(event,android.os.SystemClock.elapsedRealtime());
                             listener.privacyChanged();
+                        } else if (event.optInt("type", -1) == 37) {
+                            JSONObject lockStatus = event.optJSONObject("screen_lock_status");
+                            long now = android.os.SystemClock.elapsedRealtime();
+                            if (lockStatus != null && screenLockState.applyScreenLockStatus(lockStatus, now)) {
+                                privacyScreen.setRemoteLocked(screenLockState.isLocked());
+                                if (!screenLockState.isLocked()) {
+                                    cancelWindowsUnlock();
+                                    listener.windowsUnlockChanged();
+                                }
+                                listener.privacyChanged();
+                                listener.screenLockChanged();
+                                listener.interactiveStageChanged();
+                            }
                         } else if(event.optInt("type",-1)==5){
                             JSONObject service=event.optJSONObject("service_status");
                             String stage = service == null ? "" : service.optString("interactive_stage", "");
                             boolean stageChanged = !stage.equals(interactiveStage);
                             interactiveStage = stage;
-                            privacyScreen.setInteractiveStage(stage);
+                            boolean lockChanged = screenLockState.applyLegacyServiceStage(stage, remoteHostPlatform);
+                            if (!screenLockState.isProtocolReceived()) {
+                                privacyScreen.setInteractiveStage(stage);
+                            }
                             listener.privacyChanged();
+                            if (lockChanged) listener.screenLockChanged();
                             if (stageChanged) listener.interactiveStageChanged();
                         }
                         listener.data(event);
@@ -1096,6 +1216,20 @@ final class NativeSession implements AutoCloseable {
                 } else if (type == 16) {
                     portForwardSnapshot = event;
                     ui(() -> listener.portForwardChanged());
+                } else if (type == 17) {
+                    ui(() -> {
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (screenLockState.applyScreenLockStatus(event, now)) {
+                            privacyScreen.setRemoteLocked(screenLockState.isLocked());
+                            if (!screenLockState.isLocked()) {
+                                cancelWindowsUnlock();
+                                listener.windowsUnlockChanged();
+                            }
+                            listener.privacyChanged();
+                            listener.screenLockChanged();
+                            listener.interactiveStageChanged();
+                        }
+                    });
                 }
             } catch (Exception error) {
                 if (type == 3) fail(L10n.tr("设备身份保存失败，请检查安全存储"));
@@ -1351,8 +1485,20 @@ final class NativeSession implements AutoCloseable {
             }
         });
     }
-    void lockPrivacy() { sendPrivacy(true); }
-    void togglePrivacy() { sendPrivacy(false); }
+    boolean lockPrivacy() { return sendPrivacy(true); }
+    boolean togglePrivacy() { return sendPrivacy(false); }
+    boolean enablePrivacySilently() {
+        if (viewOnly || closed || !connected || privacyScreen.active()) return false;
+        return sendPrivacy(false);
+    }
+    void queryPrivacyScreen(boolean force) {
+        if (closed || !connected || isNoScreenOnly() || extendedDisplayOnly) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (!privacyScreen.consumeQuerySlot(now, force)) return;
+        execute(() -> {
+            if (!closed && connected && handle != 0) nQueryPrivacyScreen(handle);
+        });
+    }
     void toggleHostAudioMute() { sendHostAudioMute(!hostLocalAudioMuted); }
     void sendHostAudioMute(boolean muteLocalOutput) {
         if (closed || !connected) return;
@@ -1378,15 +1524,16 @@ final class NativeSession implements AutoCloseable {
             }
         });
     }
-    private void sendPrivacy(boolean lock) {
-        if (viewOnly || closed || !connected) return;
+    private boolean sendPrivacy(boolean lock) {
+        if (viewOnly || closed || !connected) return false;
         boolean enable=!privacyScreen.active();
         long request=privacyScreen.begin(android.os.SystemClock.elapsedRealtime(),lock);
-        if(request<0)return;
+        if(request<0)return false;
         listener.privacyChanged();
         execute(()->{if(connected&&!nPrivacy(handle,lock?3:enable?1:2,true))ui(()->{
             privacyScreen.failed(request);listener.privacyChanged();
         });});
+        return true;
     }
     private void sendAutomaticClipboard(String value) {
         sendClipboard(value, error -> {
@@ -1638,6 +1785,7 @@ final class NativeSession implements AutoCloseable {
     static native boolean isDomainEndpoint(String input);
     private static native boolean nConnect(long handle, String identity, String remote, String password, String expectedKey, boolean saved, boolean forceRelay, boolean windowsUnlock);
     private static native boolean nWindowsUnlock(long handle, String target, byte[] password, boolean blank, String mode);
+    private static native boolean nRequestRemoteUnlock(long handle, boolean manual);
     private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly, boolean fileTransferOnly, boolean remoteUpdateOnly, boolean extendedDisplayOnly);
     private static native boolean nPromoteHeadlessForLegacyUpdate(long handle, String appVersion);
     private static native boolean nSendExtendedDisplayCommand(long handle, int action, String requestId, int placement, int width, int height, int refreshRate, int dpiPercent, boolean allowInput, boolean hasCustomPosition, int customLeft, int customTop);
@@ -1675,6 +1823,7 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nAutoMatchResolution(long handle, boolean enabled, int width, int height, boolean allowVirtualDisplay, long requestId);
     private static native boolean nSetPreferredVideoCodec(long handle, int codec);
     private static native boolean nPrivacy(long handle,int flag,boolean blockLocalInput);
+    private static native boolean nQueryPrivacyScreen(long handle);
     private static native boolean nHostAudioMute(long handle, boolean muteLocalOutput, long requestId);
     private static native void nFileDirectory(long handle,String directory);
     private static native boolean nSendFile(long handle,String path,byte[] name);

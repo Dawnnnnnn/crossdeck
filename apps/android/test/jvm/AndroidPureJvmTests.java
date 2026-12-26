@@ -1,10 +1,15 @@
 package cn.crossdesk.mobile;
 
+import android.content.SharedPreferences;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -237,7 +242,7 @@ public final class AndroidPureJvmTests {
     }
 
     // -------------------------------------------------------------------------
-    // 3. RemoteNetworkStatistics (P2P/Relay badges, modes, diagnostics, stutter)
+    // 3. RemoteNetworkStatistics (P2P/Relay badges, modes, diagnostics)
     // -------------------------------------------------------------------------
 
     private static JSONObject traffic(long in, long out, double loss) throws Exception {
@@ -463,7 +468,7 @@ public final class AndroidPureJvmTests {
                 "subsequent VPN change after hydration notifies");
     }
 
-    private static void testRemoteNetworkStatisticsRuntimeAndStutter() throws Exception {
+    private static void testRemoteNetworkStatisticsRuntime() throws Exception {
         RemoteNetworkStatistics state = new RemoteNetworkStatistics();
         state.receiveHost("macos", "1.8.4");
         state.receiveVideoStatus("VideoToolbox", "SCK");
@@ -499,32 +504,6 @@ public final class AndroidPureJvmTests {
         assertEquals("2.5%", RemoteNetworkStatistics.loss(0.025), "loss format");
         assertEquals("<1 ms", RemoteNetworkStatistics.latency(0.4), "sub-ms latency");
         assertEquals("18 ms", RemoteNetworkStatistics.latency(18.2), "ms latency");
-
-        // StutterDetector: 5 consecutive degraded seconds trigger attribution
-        RemoteNetworkStatistics.StutterDetector detector = new RemoteNetworkStatistics.StutterDetector();
-        RemoteNetworkStatistics.Report highRttReport = new RemoteNetworkStatistics.Report(statsReport(0, true, 160.0));
-        RemoteNetworkStatistics.Snapshot netBad = new RemoteNetworkStatistics.Snapshot(
-                highRttReport, 60, 1920, 1080, 30.0, 160.0, "H265", "MediaCodec", "Win", "DXGI");
-        for (int s = 0; s < 4; s++) {
-            assertEquals(RemoteNetworkStatistics.StutterCause.NONE, detector.observe(netBad, 60, s * 1000L),
-                    "no premature stutter before 5s");
-        }
-        assertEquals(RemoteNetworkStatistics.StutterCause.NETWORK, detector.observe(netBad, 60, 4000L),
-                "5th bad network second triggers NETWORK");
-        detector.dismiss(4000L, false);
-        assertEquals(RemoteNetworkStatistics.StutterCause.NONE, detector.observe(netBad, 60, 10_000L),
-                "cooldown suppresses stutter");
-
-        detector.reset();
-        RemoteNetworkStatistics.Report okNetReport = new RemoteNetworkStatistics.Report(statsReport(0, true, 20.0));
-        RemoteNetworkStatistics.Snapshot decBad = new RemoteNetworkStatistics.Snapshot(
-                okNetReport, 20, 1920, 1080, 130.0, 20.0, "H265", "MediaCodec", "Win", "DXGI");
-        for (int s = 0; s < 4; s++) {
-            assertEquals(RemoteNetworkStatistics.StutterCause.NONE, detector.observe(decBad, 60, s * 1000L),
-                    "no premature decode stutter");
-        }
-        assertEquals(RemoteNetworkStatistics.StutterCause.DECODE, detector.observe(decBad, 60, 4000L),
-                "5th bad decode second triggers DECODE");
     }
 
     // -------------------------------------------------------------------------
@@ -818,17 +797,380 @@ public final class AndroidPureJvmTests {
         assertTrue(notifications[0] > 0, "observer notified");
     }
 
+    // -------------------------------------------------------------------------
+    // 8. RemoteVideoSettings (1A: 4 presets, BALANCED=CLARITY, DATA_SAVER migration)
+    // -------------------------------------------------------------------------
+
+    private static final class InMemorySharedPreferences implements SharedPreferences {
+        private final Map<String, Object> store = new HashMap<>();
+
+        @Override public Map<String, ?> getAll() { return new HashMap<>(store); }
+        @Override public String getString(String key, String defValue) {
+            Object v = store.get(key); return v instanceof String s ? s : defValue;
+        }
+        @Override @SuppressWarnings("unchecked")
+        public Set<String> getStringSet(String key, Set<String> defValues) {
+            Object v = store.get(key); return v instanceof Set<?> s ? new HashSet<>((Set<String>) s) : defValues;
+        }
+        @Override public int getInt(String key, int defValue) {
+            Object v = store.get(key); return v instanceof Integer i ? i : defValue;
+        }
+        @Override public long getLong(String key, long defValue) {
+            Object v = store.get(key); return v instanceof Long l ? l : defValue;
+        }
+        @Override public float getFloat(String key, float defValue) {
+            Object v = store.get(key); return v instanceof Float f ? f : defValue;
+        }
+        @Override public boolean getBoolean(String key, boolean defValue) {
+            Object v = store.get(key); return v instanceof Boolean b ? b : defValue;
+        }
+        @Override public boolean contains(String key) { return store.containsKey(key); }
+
+        @Override public Editor edit() {
+            return new Editor() {
+                private final Map<String, Object> staged = new HashMap<>();
+                private final Set<String> removals = new HashSet<>();
+                private boolean clearAll;
+
+                @Override public Editor putString(String k, String v) { staged.put(k, v); removals.remove(k); return this; }
+                @Override public Editor putStringSet(String k, Set<String> v) { staged.put(k, v == null ? null : new HashSet<>(v)); removals.remove(k); return this; }
+                @Override public Editor putInt(String k, int v) { staged.put(k, v); removals.remove(k); return this; }
+                @Override public Editor putLong(String k, long v) { staged.put(k, v); removals.remove(k); return this; }
+                @Override public Editor putFloat(String k, float v) { staged.put(k, v); removals.remove(k); return this; }
+                @Override public Editor putBoolean(String k, boolean v) { staged.put(k, v); removals.remove(k); return this; }
+                @Override public Editor remove(String k) { removals.add(k); staged.remove(k); return this; }
+                @Override public Editor clear() { clearAll = true; staged.clear(); removals.clear(); return this; }
+                @Override public boolean commit() { apply(); return true; }
+                @Override public void apply() {
+                    if (clearAll) store.clear();
+                    for (String k : removals) store.remove(k);
+                    for (Map.Entry<String, Object> e : staged.entrySet()) {
+                        if (e.getValue() == null) store.remove(e.getKey());
+                        else store.put(e.getKey(), e.getValue());
+                    }
+                }
+            };
+        }
+    }
+
+    private static void testRemoteVideoSettingsMigrationAndPresets() {
+        // Exactly 4 clear presets remain; DATA_SAVER is removed and BALANCED uses PREFERENCE_CLARITY(1).
+        RemoteVideoSettings.Preset[] presets = RemoteVideoSettings.Preset.values();
+        assertEquals(4, presets.length, "exactly 4 video presets remain");
+        for (RemoteVideoSettings.Preset p : presets) {
+            assertFalse("DATA_SAVER".equals(p.name()), "DATA_SAVER preset must be removed");
+        }
+        RemoteVideoSettings.Values balanced = RemoteVideoSettings.valuesForPreset(
+                RemoteVideoSettings.Preset.BALANCED, 1, true, true);
+        assertEquals(1, balanced.quality, "BALANCED quality");
+        assertEquals(60, balanced.frameRate, "BALANCED frameRate");
+        assertEquals(RemoteVideoSettings.PREFERENCE_CLARITY, balanced.preference,
+                "BALANCED must use PREFERENCE_CLARITY(1)");
+        assertEquals(RemoteVideoSettings.PREFERENCE_CLARITY,
+                RemoteVideoSettings.valuesForPreset(RemoteVideoSettings.Preset.BALANCED).preference,
+                "default BALANCED must use PREFERENCE_CLARITY(1)");
+
+        // Legacy DATA_SAVER polluted SharedPreferences auto-heals back to clarity defaults once.
+        InMemorySharedPreferences polluted = new InMemorySharedPreferences();
+        polluted.edit()
+                .putInt(RemoteVideoSettings.VIDEO_PREFERENCE, RemoteVideoSettings.PREFERENCE_SMOOTHNESS)
+                .putInt(RemoteVideoSettings.DEFAULT_QUALITY, 0)
+                .putInt(RemoteVideoSettings.DEFAULT_FRAME_RATE, 30)
+                .apply();
+        RemoteVideoSettings healed = new RemoteVideoSettings(polluted, 1920);
+        assertTrue(polluted.getBoolean(RemoteVideoSettings.DATA_SAVER_MIGRATED_KEY, false),
+                "migration marker persisted");
+        assertFalse(polluted.contains(RemoteVideoSettings.DEFAULT_QUALITY),
+                "polluted quality=0 cleared to screen recommendation");
+        assertEquals(60, polluted.getInt(RemoteVideoSettings.DEFAULT_FRAME_RATE, -1),
+                "polluted 30fps restored to 60fps");
+        assertEquals(RemoteVideoSettings.PREFERENCE_CLARITY,
+                polluted.getInt(RemoteVideoSettings.VIDEO_PREFERENCE, -1),
+                "polluted smoothness preference restored to clarity");
+        assertEquals(1, healed.selection.quality, "healed selection quality");
+        assertEquals(60, healed.selection.frameRate, "healed selection frameRate");
+        assertEquals(RemoteVideoSettings.PREFERENCE_CLARITY, healed.selection.preference,
+                "healed selection preference");
+        assertEquals(RemoteVideoSettings.Preset.BALANCED, healed.activePreset(),
+                "healed selection matches BALANCED preset");
+
+        // Migration runs only once: subsequent intentional manual choice of (0, 30, 0) is preserved.
+        polluted.edit()
+                .putInt(RemoteVideoSettings.VIDEO_PREFERENCE, RemoteVideoSettings.PREFERENCE_SMOOTHNESS)
+                .putInt(RemoteVideoSettings.DEFAULT_QUALITY, 0)
+                .putInt(RemoteVideoSettings.DEFAULT_FRAME_RATE, 30)
+                .apply();
+        RemoteVideoSettings manualAfterMigration = new RemoteVideoSettings(polluted, 1920);
+        assertEquals(0, manualAfterMigration.selection.quality, "manual quality preserved post-migration");
+        assertEquals(30, manualAfterMigration.selection.frameRate, "manual fps preserved post-migration");
+        assertEquals(RemoteVideoSettings.PREFERENCE_SMOOTHNESS, manualAfterMigration.selection.preference,
+                "manual smoothness preserved post-migration");
+
+        // Unpolluted ESPORTS user profile is left untouched while recording migration marker.
+        InMemorySharedPreferences esportsPrefs = new InMemorySharedPreferences();
+        esportsPrefs.edit()
+                .putInt(RemoteVideoSettings.VIDEO_PREFERENCE, RemoteVideoSettings.PREFERENCE_SMOOTHNESS)
+                .putInt(RemoteVideoSettings.DEFAULT_QUALITY, 3)
+                .putInt(RemoteVideoSettings.DEFAULT_FRAME_RATE, 120)
+                .apply();
+        RemoteVideoSettings esports = new RemoteVideoSettings(esportsPrefs, 1920);
+        assertTrue(esportsPrefs.getBoolean(RemoteVideoSettings.DATA_SAVER_MIGRATED_KEY, false),
+                "esports migration marker persisted");
+        assertEquals(3, esports.selection.quality, "esports quality preserved");
+        assertEquals(120, esports.selection.frameRate, "esports fps preserved");
+        assertEquals(RemoteVideoSettings.PREFERENCE_SMOOTHNESS, esports.selection.preference,
+                "esports preference preserved");
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. RemoteScreenLockState (2A: cross-platform lock status, UAC isolation,
+    //    reentrant unlock, foreground offer stash & credential preservation)
+    // -------------------------------------------------------------------------
+
+    private static JSONObject screenLockJson(boolean locked, boolean unlockable, boolean passwordSupported,
+                                             boolean pinSupported, int defaultMode, long cooldownMs,
+                                             long revision, String platform, String reason) throws Exception {
+        return new JSONObject()
+                .put("locked", locked)
+                .put("unlockable", unlockable)
+                .put("password_supported", passwordSupported)
+                .put("pin_supported", pinSupported)
+                .put("default_mode", defaultMode)
+                .put("cooldown_remaining_ms", cooldownMs)
+                .put("revision", revision)
+                .put("platform", platform)
+                .put("reason", reason);
+    }
+
+    private static void testRemoteScreenLockStateAndUnlockRetry() throws Exception {
+        // Legacy fallback before authoritative screen_lock_status arrives.
+        RemoteScreenLockState legacy = new RemoteScreenLockState();
+        assertTrue(legacy.applyLegacyServiceStage("lock-screen", "windows"), "legacy lock-screen triggers lock");
+        assertTrue(legacy.isLocked(), "legacy locked");
+        assertTrue(legacy.isLegacyFallback(), "legacy fallback flag");
+        assertTrue(legacy.shouldShowBanner(false, false), "legacy lock banner visible");
+        assertTrue(legacy.applyLegacyServiceStage("user-desktop", "windows"), "legacy unlock clears lock");
+        assertFalse(legacy.isLocked(), "legacy unlocked");
+
+        // Authoritative screen_lock_status isolates Windows UAC (secure-desktop) from real lock screen.
+        RemoteScreenLockState state = new RemoteScreenLockState();
+        assertTrue(state.applyScreenLockStatus(
+                screenLockJson(false, false, true, true, 1, 0L, 1L, "windows", ""), 1000L),
+                "initial unlocked status accepted");
+        assertTrue(state.isProtocolReceived(), "protocolReceived set");
+        assertFalse(state.isLocked(), "not locked initially");
+        assertFalse(state.applyLegacyServiceStage("secure-desktop", "windows"),
+                "Windows UAC secure-desktop must NOT override authoritative screen_lock_status");
+        assertFalse(state.isLocked(), "UAC does not falsely mark locked");
+        assertFalse(state.shouldShowBanner(false, false), "UAC does not pop lockBanner");
+
+        // Real Windows lock with unlockable=true.
+        assertTrue(state.applyScreenLockStatus(
+                screenLockJson(true, true, true, true, 1, 0L, 2L, "windows", ""), 2000L),
+                "real lock accepted");
+        assertTrue(state.isLocked() && state.isUnlockable(), "locked and unlockable");
+        assertEquals("windows", state.platform(), "windows platform");
+        assertEquals("一键解锁", state.oneTapButtonLabel(2000L), "primary button label");
+        assertTrue(state.canTriggerOneTapUnlock(false, 2000L), "can trigger one-tap unlock");
+        assertFalse(state.canTriggerOneTapUnlock(true, 2000L), "viewOnly blocks one-tap unlock");
+
+        // Stale revision rejected.
+        assertFalse(state.applyScreenLockStatus(
+                screenLockJson(false, false, true, true, 1, 0L, 1L, "windows", ""), 2500L),
+                "stale revision ignored");
+        assertTrue(state.isLocked(), "still locked after stale packet");
+
+        // Foreground race: pending offer stashed while backgrounded and consumed on resume.
+        JSONObject stashedOffer = new JSONObject()
+                .put("state", "offer").put("target", "CrossDeck/WindowsUnlock/viewer/abc").put("manual", true);
+        state.stashPendingOffer(stashedOffer, 3000L);
+        assertTrue(state.hasPendingOffer(5000L), "pending offer retained before TTL");
+        JSONObject taken = state.takePendingOffer(5000L);
+        assertNotNull(taken, "pending offer consumed");
+        assertEquals("CrossDeck/WindowsUnlock/viewer/abc", taken.getString("target"), "offer target preserved");
+        assertFalse(state.hasPendingOffer(5001L), "offer cleared after consumption");
+        state.stashPendingOffer(stashedOffer, 6000L);
+        assertNull(state.takePendingOffer(6000L + RemoteScreenLockState.PENDING_OFFER_TTL_MS),
+                "expired pending offer discarded");
+
+        // Manual reentrant unlock + non-credential failure keeps saved credential & allows immediate retry.
+        assertTrue(state.beginManualRequest(7000L), "manual unlock request starts");
+        assertFalse(state.beginManualRequest(7100L), "duplicate manual click debounced while in-flight");
+        assertEquals("解锁中…", state.oneTapButtonLabel(7100L), "in-flight button label");
+        assertFalse(state.canTriggerOneTapUnlock(false, 7100L), "button disabled while in-flight");
+
+        // Non-credential failure reasons MUST keep saved credential.
+        for (String[] nonCred : new String[][]{
+                {"expired", "pin_unlock_timeout"},
+                {"expired", "focus_not_logon_ui"},
+                {"expired", "pin_unlock_cooldown"},
+                {"failed", ""},
+                {"rejected", "focus_not_logon_ui"},
+        }) {
+            assertFalse(RemoteScreenLockState.shouldDeleteSavedCredential(nonCred[0], nonCred[1], true),
+                    "saved credential kept on non-credential error: " + nonCred[0] + "/" + nonCred[1]);
+        }
+        state.onUnlockSubmitted(7500L);
+        state.onUnlockFinished("expired", "pin_unlock_timeout", 0L, 9000L);
+        assertFalse(state.isRequestInFlight(), "in-flight cleared after timeout");
+        assertFalse(state.wasLastCredentialRejected(), "non-credential timeout keeps silent retry eligibility");
+        assertTrue(state.isLocked(), "still locked after timeout");
+        assertTrue(state.beginManualRequest(9100L), "reentrant retry succeeds after timeout");
+
+        // Real credential rejection deletes saved credential (when fromStore=true) and enters cooldown.
+        for (String credReason : new String[]{"", "password_rejected", "pin_rejected", "invalid_credentials", "bad_password"}) {
+            assertTrue(RemoteScreenLockState.shouldDeleteSavedCredential("rejected", credReason, true),
+                    "saved credential deleted on real rejection: " + credReason);
+            assertFalse(RemoteScreenLockState.shouldDeleteSavedCredential("rejected", credReason, false),
+                    "non-stored attempt does not trigger store deletion");
+        }
+        state.onUnlockFinished("rejected", "pin_rejected", 15_000L, 10_000L);
+        assertTrue(state.wasLastCredentialRejected(), "credential rejection recorded for current lock cycle");
+        assertEquals(15, state.cooldownSeconds(10_000L), "15s cooldown active");
+        assertEquals("冷却中 (15s)", state.oneTapButtonLabel(10_000L), "cooldown button label");
+        assertFalse(state.canTriggerOneTapUnlock(false, 10_000L), "button disabled during cooldown");
+        assertTrue(state.tick(25_000L), "cooldown expiry notifies tick");
+        assertEquals(0, state.cooldownSeconds(25_000L), "cooldown expired");
+        assertEquals("一键解锁", state.oneTapButtonLabel(25_000L), "button label restored after cooldown");
+        assertTrue(state.canTriggerOneTapUnlock(false, 25_000L), "button re-enabled after cooldown");
+
+        // Dismissing hides banner for current revision, unlock hides cleanly, next revision re-shows.
+        state.dismissBanner();
+        assertFalse(state.shouldShowBanner(false, false), "dismissed hides banner");
+        assertTrue(state.applyScreenLockStatus(
+                screenLockJson(true, true, true, true, 1, 0L, 3L, "windows", ""), 26_000L),
+                "new lock revision accepted");
+        assertTrue(state.shouldShowBanner(false, false), "new revision re-shows banner");
+        assertFalse(state.wasLastCredentialRejected(), "new revision resets rejection latch");
+        state.onUnlockFinished("accepted", "", 0L, 27_000L);
+        assertFalse(state.isLocked(), "accepted unlocks state");
+        assertFalse(state.shouldShowBanner(false, false), "accepted auto-hides banner");
+
+        // Cross-platform non-unlockable reason text (macOS missing Accessibility & Linux unsupported desktop).
+        RemoteScreenLockState macLock = new RemoteScreenLockState();
+        assertTrue(macLock.applyScreenLockStatus(
+                screenLockJson(true, false, false, false, 0, 0L, 1L, "macos", "no_accessibility"), 1000L),
+                "macOS lock accepted");
+        assertTrue(macLock.isLocked() && !macLock.isUnlockable(), "macOS locked but not unlockable");
+        assertEquals("请在被控端授予辅助功能权限以启用一键解锁", macLock.bannerSubtitle(1000L),
+                "macOS no_accessibility reason");
+
+        RemoteScreenLockState linuxLock = new RemoteScreenLockState();
+        assertTrue(linuxLock.applyScreenLockStatus(
+                screenLockJson(true, false, false, false, 0, 0L, 1L, "linux", "unsupported_desktop"), 1000L),
+                "Linux lock accepted");
+        assertEquals("当前桌面环境暂不支持自动解锁", linuxLock.bannerSubtitle(1000L),
+                "Linux unsupported_desktop reason");
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. RemotePrivacyScreen (3A: no 5s anxiety banner, silent query calibration
+    //     with 3s throttle, explicit failure warnings, reconnect auto-restore)
+    // -------------------------------------------------------------------------
+
+    private static JSONObject privacyStatusMsg(int state, boolean supported, boolean overlay,
+                                               boolean paused, long revision, String reason,
+                                               long localUnlockRevision) throws Exception {
+        return new JSONObject()
+                .put("type", 10)
+                .put("privacy_status", new JSONObject()
+                        .put("state", state)
+                        .put("supported", supported)
+                        .put("input_block_supported", true)
+                        .put("overlay_active", overlay)
+                        .put("input_blocked", overlay)
+                        .put("remote_paused", paused)
+                        .put("revision", revision)
+                        .put("reason", reason)
+                        .put("local_unlock_revision", localUnlockRevision));
+    }
+
+    private static void testRemotePrivacyScreenSyncAndReconnectRestore() throws Exception {
+        RemotePrivacyScreen privacy = new RemotePrivacyScreen();
+        privacy.receive(privacyStatusMsg(3, true, true, false, 1L, "", 0L), 1_000L);
+        assertTrue(privacy.enabled(1_000L), "confirmed ON");
+        assertEquals("", privacy.sessionWarning(1_000L), "no warning when ON");
+
+        // > 5s and > 30s without heartbeat MUST retain confirmed state and NEVER show anxiety banner.
+        assertTrue(privacy.enabled(6_500L), "still ON past 5s without heartbeat");
+        assertTrue(privacy.enabled(35_000L), "still ON past 30s without heartbeat");
+        assertTrue(privacy.canToggle(35_000L), "toggle stays enabled past 5s");
+        assertTrue(privacy.canLock(35_000L), "lock stays enabled past 5s");
+        assertEquals("", privacy.sessionWarning(6_500L), "no 5s anxiety warning");
+        assertEquals("", privacy.sessionWarning(35_000L), "no 30s anxiety warning");
+        assertEquals("", privacy.feedback(35_000L), "no expired feedback");
+        assertEquals("隐私屏已开启", privacy.status(35_000L), "status retains confirmed ON");
+
+        // Silent query calibration triggers after 3.5s stale threshold with 3s minimum throttle.
+        assertFalse(privacy.needsSync(4_499L), "not stale before 3.5s");
+        assertFalse(privacy.consumeQuerySlot(4_499L, false), "no unforced query before 3.5s");
+        assertTrue(privacy.needsSync(4_500L), "stale at 3.5s");
+        assertTrue(privacy.consumeQuerySlot(4_500L, false), "silent query allowed at 3.5s");
+        assertFalse(privacy.consumeQuerySlot(6_000L, false), "throttled within 3s");
+        assertFalse(privacy.consumeQuerySlot(6_500L, true), "forced network-change query still respects 3s throttle");
+        assertTrue(privacy.consumeQuerySlot(7_500L, true), "forced query allowed once 3s elapsed");
+
+        // Explicit unexpected drop to OFF triggers actionable unprotected warning.
+        privacy.receive(privacyStatusMsg(1, true, false, false, 2L, "", 0L), 8_000L);
+        assertEquals("当前屏幕未受保护，被控电脑前的人可能看到你的操作。", privacy.sessionWarning(8_000L),
+                "unexpected drop to OFF warns unprotected");
+
+        // Re-enable then voluntary disable clears warning cleanly.
+        assertTrue(privacy.begin(9_000L, false) > 0, "begin re-enable");
+        assertEquals("", privacy.sessionWarning(9_000L), "begin clears prior drop warning");
+        privacy.receive(privacyStatusMsg(3, true, true, false, 3L, "", 0L), 9_200L);
+        assertTrue(privacy.begin(10_000L, false) > 0, "begin voluntary disable");
+        privacy.receive(privacyStatusMsg(4, true, true, false, 4L, "", 0L), 10_100L);
+        privacy.receive(privacyStatusMsg(1, true, false, false, 5L, "", 0L), 10_300L);
+        assertEquals("", privacy.sessionWarning(10_300L), "voluntary disable produces no warning");
+
+        // Explicit host failed state triggers unprotected warning.
+        privacy.receive(privacyStatusMsg(5, true, false, false, 6L, "overlay lost", 0L), 11_000L);
+        assertEquals("当前屏幕未受保护，被控电脑前的人可能看到你的操作。", privacy.sessionWarning(11_000L),
+                "explicit failed state warns unprotected");
+
+        // Auto-reconnect privacy restore tracker.
+        RemotePrivacyScreen.ReconnectRestoreTracker tracker = new RemotePrivacyScreen.ReconnectRestoreTracker();
+        tracker.onUserAction(true);
+        assertTrue(tracker.isDesiredEnabled(), "desired ON after user enable");
+        tracker.onAutoReconnected(false);
+        assertTrue(tracker.isRestorePending(), "restore pending after auto-reconnect");
+
+        // First authoritative OFF status (not locally unlocked) triggers silent enable once.
+        RemotePrivacyScreen reconnected = new RemotePrivacyScreen();
+        reconnected.receive(privacyStatusMsg(1, true, false, false, 1L, "", 0L), 20_000L);
+        assertTrue(tracker.observeStatus(reconnected, 20_000L, false),
+                "first OFF status after reconnect triggers silent restore");
+        assertFalse(tracker.isRestorePending(), "restore pending cleared after single trigger");
+        assertFalse(tracker.observeStatus(reconnected, 21_000L, false),
+                "must not double-trigger restore");
+
+        // Local unlock clears desiredEnabled and suppresses restore on reconnect.
+        reconnected.receive(privacyStatusMsg(3, true, true, false, 2L, "", 0L), 22_000L);
+        assertFalse(tracker.observeStatus(reconnected, 22_000L, false), "already ON does not re-send");
+        assertTrue(tracker.isDesiredEnabled(), "confirmed ON keeps desiredEnabled");
+        reconnected.receive(privacyStatusMsg(1, true, false, false, 3L, "", 1L), 23_000L);
+        assertTrue(reconnected.unlockNotice, "local unlock detected");
+        assertFalse(tracker.observeStatus(reconnected, 23_000L, false), "local unlock does not restore");
+        assertFalse(tracker.isDesiredEnabled(), "local unlock clears desiredEnabled");
+        tracker.onAutoReconnected(false);
+        assertFalse(tracker.isRestorePending(), "no restore after local unlock");
+    }
+
     public static void main(String[] args) throws Exception {
         System.out.println("Running Android pure-JVM unit tests...");
         runTest("org.json minimal parser round-trip & error checks", AndroidPureJvmTests::testOrgJsonRoundTripAndErrors);
         runTest("AppUpdatePackage dated/undated/leap-year/manifest/digest", AndroidPureJvmTests::testAppUpdatePackageDatedAndUndated);
         runTest("RemoteNetworkStatistics P2P/Relay badges, modes & diagnostics", AndroidPureJvmTests::testRemoteNetworkStatisticsModesAndBadges);
         runTest("RemoteNetworkStatistics NetworkChangeTracker capability fingerprint & debounce", AndroidPureJvmTests::testNetworkChangeTrackerCapabilitiesAndDebounce);
-        runTest("RemoteNetworkStatistics runtime window, EWMA & StutterDetector", AndroidPureJvmTests::testRemoteNetworkStatisticsRuntimeAndStutter);
+        runTest("RemoteNetworkStatistics runtime window & EWMA", AndroidPureJvmTests::testRemoteNetworkStatisticsRuntime);
         runTest("RecentConnectionPresence snapshot, expiry & malformed guard", AndroidPureJvmTests::testRecentConnectionPresence);
         runTest("RemoteViewport geometry, zoom, pan & fixedPicture", AndroidPureJvmTests::testRemoteViewportGeometry);
         runTest("TwoFingerScroll & TwoFingerGesture axis lock, turn & fling", AndroidPureJvmTests::testTwoFingerScrollAndGesture);
         runTest("AppUpdateChecker dedup, cancellation & dated manifest chain", AndroidPureJvmTests::testAppUpdateCheckerStateMachine);
+        runTest("RemoteVideoSettings 4-preset BALANCED=CLARITY & DATA_SAVER migration", AndroidPureJvmTests::testRemoteVideoSettingsMigrationAndPresets);
+        runTest("RemoteScreenLockState cross-platform status, UAC isolation & unlock retry", AndroidPureJvmTests::testRemoteScreenLockStateAndUnlockRetry);
+        runTest("RemotePrivacyScreen silent query sync & auto-reconnect restore", AndroidPureJvmTests::testRemotePrivacyScreenSyncAndReconnectRestore);
         System.out.println("PASS: Android pure-JVM tests (" + passed + " suites)");
     }
 }

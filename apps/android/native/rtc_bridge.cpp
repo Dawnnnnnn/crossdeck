@@ -152,6 +152,7 @@ struct Session {
   CallbackContext identity_context{this, false}, controller_context{this, true};
   bool proxy_remote_session = false;
   std::string host, proxy, log_path, cache_directory, identity_login, controller_login, remote;
+  std::string remote_platform;
   std::unique_ptr<mobile_controller::DeviceTrustIdentity> trust;
   int port;
   std::atomic<bool> stopping{false};
@@ -565,7 +566,11 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
           {"target", response.target},
           {"blank", response.allow_blank},
           {"platform", response.platform},
+          {"manual", response.manual},
       };
+      if (!response.unlock_nonce.empty()) {
+        payload["unlock_nonce"] = response.unlock_nonce;
+      }
       if (response.event == "offer") {
         payload["default_mode"] = response.default_mode;
         payload["password_supported"] = response.password_supported;
@@ -591,6 +596,13 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
             action.i.supports_chunked_clipboard_text, std::memory_order_release);
         ctx->owner->host_supports_extended_video_quality.store(
             action.i.supports_extended_video_quality, std::memory_order_release);
+        const char* host_plat = HostPlatformName(action.i.platform);
+        if (host_plat && (std::strcmp(host_plat, "windows") == 0 ||
+                          std::strcmp(host_plat, "macos") == 0 ||
+                          std::strcmp(host_plat, "linux") == 0)) {
+          std::lock_guard<std::mutex> plat_lock(ctx->owner->peer_send_mutex);
+          ctx->owner->remote_platform = host_plat;
+        }
         if (auto pf = ctx->owner->PortForward()) {
           pf->SetRemotePolicy(action.i.supports_port_forward,
                               action.i.port_forward_allowed,
@@ -599,6 +611,31 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
         std::lock_guard lock(ctx->owner->cursor_mutex);
         ctx->owner->cursor.platform = action.i.platform;
         ctx->owner->PublishCursor();
+      }
+      if (action.type == ControlType::screen_lock_status) {
+        const auto& lock = action.screen_lock_st;
+        const std::string lock_platform(
+            lock.platform, strnlen(lock.platform, sizeof(lock.platform)));
+        const std::string lock_reason(
+            lock.reason, strnlen(lock.reason, sizeof(lock.reason)));
+        if (lock_platform == "windows" || lock_platform == "macos" ||
+            lock_platform == "linux") {
+          std::lock_guard<std::mutex> plat_lock(ctx->owner->peer_send_mutex);
+          ctx->owner->remote_platform = lock_platform;
+        }
+        ctx->owner->Event(17, {
+            {"locked", lock.locked},
+            {"unlockable", lock.unlockable},
+            {"password_supported", lock.password_supported},
+            {"pin_supported", lock.pin_supported},
+            {"default_mode", static_cast<int>(lock.default_mode)},
+            {"cooldown_remaining_ms", lock.cooldown_remaining_ms},
+            {"revision", lock.revision},
+            {"platform", lock_platform},
+            {"reason", lock_reason},
+        });
+        FreeRemoteAction(action);
+        return;
       }
       if (action.type == microphone_status) {
         if (sender) ctx->owner->microphone.Reply(std::string_view(sender, sender_size), action.microphone);
@@ -1101,6 +1138,10 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   const bool is_direct = s->remote.find(':') != std::string::npos;
   const bool use_force_relay = force_relay != JNI_FALSE && !is_direct;
   s->host_supports_extended_video_quality.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> plat_lock(s->peer_send_mutex);
+    s->remote_platform.clear();
+  }
   s->windows_unlock.Start(unlock, s->host, s->port, s->remote);
   auto params = Parameters(s, true);
   const auto codec = s->preferred_video_codec.load(std::memory_order_acquire);
@@ -1149,6 +1190,19 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nWindowsUnlock)(
       s->windows_unlock.Submit(target_str, bytes, blank != JNI_FALSE, mode_str);
   mobile_controller::DeviceTrustIdentity::ClearSecret(bytes);
   return !packet.empty() && s->SendReliable(kControlStream, packet.data(), packet.size()) == 0;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nRequestRemoteUnlock)(
+    JNIEnv*, jclass, jlong handle, jboolean manual) {
+  auto* s = From(handle);
+  if (!s || !s->HasActiveController()) return JNI_FALSE;
+  std::string platform;
+  {
+    std::lock_guard<std::mutex> plat_lock(s->peer_send_mutex);
+    platform = s->remote_platform;
+  }
+  const auto packet = s->windows_unlock.RequestUnlock(platform, manual != JNI_FALSE);
+  return !packet.empty() && s->SendReliable(kControlStream, packet.data(), packet.size()) == 0
+      ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(
     JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences,
@@ -1558,6 +1612,15 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPrivacy)(
   if (!s || !s->HasActiveController()) return false;
   const auto data = android_controller::PrivacyMessage(flag, block_input);
   return !data.empty() && s->SendReliable(kControlStream, data.data(), data.size()) == 0;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nQueryPrivacyScreen)(
+    JNIEnv*, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || !s->HasActiveController()) return JNI_FALSE;
+  const auto data = android_controller::PrivacyMessage(
+      static_cast<int>(PrivacyCommandFlag::query), false);
+  return !data.empty() && s->SendReliable(kControlStream, data.data(), data.size()) == 0
+      ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nHostAudioMute)(
     JNIEnv*, jclass, jlong handle, jboolean mute_local_output, jlong request_id) {

@@ -15,6 +15,8 @@ final class RemoteVideoSettings {
     static final int DEFAULT_FRAME_RATE_VALUE = 60;
     static final String DEFAULT_QUALITY = "defaultVideoQuality";
     static final String DEFAULT_FRAME_RATE = "defaultVideoFrameRate";
+    static final String VIDEO_PREFERENCE = "videoPreference";
+    static final String DATA_SAVER_MIGRATED_KEY = "videoSettingsDataSaverMigratedV1";
     static final int SAVE_QUALITY = 1, SAVE_FRAME_RATE = 2, SAVE_PREFERENCE = 4;
     static final int PREFERENCE_SMOOTHNESS = 0, PREFERENCE_CLARITY = 1, PREFERENCE_BALANCED = 2;
 
@@ -22,8 +24,7 @@ final class RemoteVideoSettings {
         BALANCED("智能均衡", "日常办公与多任务，兼顾清晰与流畅"),
         OFFICE_TEXT("办公文字", "写代码、文档与表格，优先原生清晰度"),
         CINEMA_ORIGINAL("影视原画", "影音娱乐与细节审看，高码率原画质"),
-        ESPORTS("极速电竞", "游戏与高刷操控，优先帧率与低延迟"),
-        DATA_SAVER("省流弱网", "移动流量或弱网环境，低码率保流畅");
+        ESPORTS("极速电竞", "游戏与高刷操控，优先帧率与低延迟");
 
         final String titleKey;
         final String subtitleKey;
@@ -41,12 +42,38 @@ final class RemoteVideoSettings {
                                   boolean highFrameRate, boolean extendedQuality) {
         int rec = Math.max(MIN_QUALITY, Math.min(LEGACY_MAX_QUALITY, recommendedQuality));
         return switch (preset) {
-            case BALANCED -> new Values(Math.max(rec, 1), 60, PREFERENCE_BALANCED);
+            case BALANCED -> new Values(Math.max(rec, 1), 60, PREFERENCE_CLARITY);
             case OFFICE_TEXT -> new Values(extendedQuality ? 3 : LEGACY_MAX_QUALITY, 60, PREFERENCE_CLARITY);
             case CINEMA_ORIGINAL -> new Values(extendedQuality ? 4 : LEGACY_MAX_QUALITY, 60, PREFERENCE_CLARITY);
             case ESPORTS -> new Values(extendedQuality ? 3 : LEGACY_MAX_QUALITY, highFrameRate ? 120 : 60, PREFERENCE_SMOOTHNESS);
-            case DATA_SAVER -> new Values(0, 30, PREFERENCE_SMOOTHNESS);
         };
+    }
+
+    static boolean isLegacyDataSaverValues(int quality, int frameRate, int preference) {
+        return preference == PREFERENCE_SMOOTHNESS && quality == MIN_QUALITY && frameRate == 30;
+    }
+
+    static boolean migrateLegacyDefaults(SharedPreferences defaults) {
+        if (defaults == null || defaults.getBoolean(DATA_SAVER_MIGRATED_KEY, false)) {
+            return false;
+        }
+        int preference = defaults.getInt(VIDEO_PREFERENCE, PREFERENCE_CLARITY);
+        int quality = defaults.getInt(DEFAULT_QUALITY, UNSET_QUALITY);
+        int frameRate = defaults.getInt(DEFAULT_FRAME_RATE, DEFAULT_FRAME_RATE_VALUE);
+        SharedPreferences.Editor editor = defaults.edit().putBoolean(DATA_SAVER_MIGRATED_KEY, true);
+        boolean migrated = isLegacyDataSaverValues(quality, frameRate, preference);
+        if (migrated) {
+            editor.remove(DEFAULT_QUALITY)
+                    .putInt(DEFAULT_FRAME_RATE, DEFAULT_FRAME_RATE_VALUE)
+                    .putInt(VIDEO_PREFERENCE, PREFERENCE_CLARITY);
+        }
+        editor.apply();
+        return migrated;
+    }
+
+    private static SharedPreferences ensureMigrated(SharedPreferences defaults) {
+        migrateLegacyDefaults(defaults);
+        return defaults;
     }
 
     Values presetValues(Preset preset) {
@@ -148,9 +175,12 @@ final class RemoteVideoSettings {
     private SharedPreferences defaults;
 
     RemoteVideoSettings(SharedPreferences defaults, int displayLongEdge) {
-        this(defaults.getInt("videoPreference", 1), displayLongEdge,
-                defaults.getInt(DEFAULT_QUALITY, UNSET_QUALITY),
-                defaults.getInt(DEFAULT_FRAME_RATE, DEFAULT_FRAME_RATE_VALUE));
+        this(defaults == null ? PREFERENCE_CLARITY
+                        : ensureMigrated(defaults).getInt(VIDEO_PREFERENCE, PREFERENCE_CLARITY),
+                displayLongEdge,
+                defaults == null ? UNSET_QUALITY : defaults.getInt(DEFAULT_QUALITY, UNSET_QUALITY),
+                defaults == null ? DEFAULT_FRAME_RATE_VALUE
+                        : defaults.getInt(DEFAULT_FRAME_RATE, DEFAULT_FRAME_RATE_VALUE));
         this.defaults = defaults;
     }
     RemoteVideoSettings(int preference){this(preference,1920);}
@@ -225,7 +255,7 @@ final class RemoteVideoSettings {
                 if ((saveFields & SAVE_QUALITY) != 0) edit.putInt(DEFAULT_QUALITY, value.quality);
                 if ((saveFields & SAVE_FRAME_RATE) != 0)
                     edit.putInt(DEFAULT_FRAME_RATE, value.frameRate);
-                if ((saveFields & SAVE_PREFERENCE) != 0) edit.putInt("videoPreference", value.preference);
+                if ((saveFields & SAVE_PREFERENCE) != 0) edit.putInt(VIDEO_PREFERENCE, value.preference);
                 edit.apply();
             }
         }

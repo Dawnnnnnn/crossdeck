@@ -753,4 +753,77 @@ int main() {
           R"({"type":35,"extended_display_command":{"action":"start","placement":"right","width":1920,"height":1080,"refresh_rate":60,"dpi_percent":100,"allow_input":true,"custom_left":40000,"custom_top":0}})"));
     }
   }
+
+  // 3A: PrivacyCommandFlag::query (flag=0) & enable/disable/lock wire round-trip.
+  {
+    const auto query_msg = android_controller::PrivacyMessage(
+        static_cast<int>(PrivacyCommandFlag::query), false);
+    assert(!query_msg.empty());
+    RemoteAction parsed_query{};
+    assert(parsed_query.from_json(query_msg));
+    assert(parsed_query.type == ControlType::privacy_command);
+    assert(parsed_query.pc.flag == PrivacyCommandFlag::query);
+    assert(!parsed_query.pc.block_local_input);
+
+    for (PrivacyCommandFlag flag : {PrivacyCommandFlag::enable,
+                                    PrivacyCommandFlag::disable,
+                                    PrivacyCommandFlag::lock}) {
+      const auto msg = android_controller::PrivacyMessage(static_cast<int>(flag), true);
+      assert(!msg.empty());
+      RemoteAction parsed{};
+      assert(parsed.from_json(msg));
+      assert(parsed.type == ControlType::privacy_command);
+      assert(parsed.pc.flag == flag);
+      assert(parsed.pc.block_local_input);
+    }
+    assert(android_controller::PrivacyMessage(-1, false).empty());
+    assert(android_controller::PrivacyMessage(4, false).empty());
+
+    // Authoritative PrivacyStatus wire round-trip (deterministic sync without 5s expiry).
+    RemoteAction ps{};
+    ps.type = ControlType::privacy_status;
+    ps.ps = {};
+    ps.ps.state = PrivacyState::on;
+    ps.ps.supported = true;
+    ps.ps.input_block_supported = true;
+    ps.ps.overlay_active = true;
+    ps.ps.input_blocked = true;
+    ps.ps.remote_paused = false;
+    ps.ps.revision = 7u;
+    ps.ps.local_unlock_revision = 2u;
+    ps.ps.lock_screen_supported = true;
+    RemoteAction parsed_ps{};
+    assert(parsed_ps.from_json(ps.to_json()));
+    assert(parsed_ps.type == ControlType::privacy_status);
+    assert(parsed_ps.ps.state == PrivacyState::on);
+    assert(parsed_ps.ps.supported && parsed_ps.ps.overlay_active);
+    assert(parsed_ps.ps.revision == 7u && parsed_ps.ps.local_unlock_revision == 2u);
+    assert(parsed_ps.ps.lock_screen_supported);
+  }
+
+  // 2A: ScreenLockStatus wire JSON contract (ControlType::screen_lock_status = 37).
+  {
+    const nlohmann::json wire = {
+        {"type", 37},
+        {"screen_lock_status", {
+            {"locked", true},
+            {"unlockable", true},
+            {"password_supported", true},
+            {"pin_supported", true},
+            {"default_mode", 1},
+            {"cooldown_remaining_ms", 15000},
+            {"revision", 3},
+            {"platform", "windows"},
+            {"reason", ""},
+        }},
+    };
+    const auto parsed = nlohmann::json::parse(wire.dump());
+    assert(parsed.at("type") == 37);
+    const auto& st = parsed.at("screen_lock_status");
+    assert(st.at("locked") == true && st.at("unlockable") == true);
+    assert(st.at("password_supported") == true && st.at("pin_supported") == true);
+    assert(st.at("default_mode") == 1 && st.at("cooldown_remaining_ms") == 15000);
+    assert(st.at("revision") == 3 && st.at("platform") == "windows");
+    assert(st.at("reason") == "");
+  }
 }
