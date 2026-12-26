@@ -118,7 +118,7 @@ function collectPackages(directory, version) {
 
     const launcher = inspect(path.join(folder, names[1]), project.name, version);
     assert.deepEqual(launcher.manifest.optionalDependencies, dependencies, `${target}: platform dependencies mismatch.`);
-    assert.deepEqual(launcher.manifest.bin, { 'crossdesk-cli': 'npm/cli.cjs' });
+    assert.deepEqual(launcher.manifest.bin, { 'crossdesk-cli': 'npm/cli.cjs', 'crossdeck-cli': 'npm/cli.cjs' });
     assert.deepEqual(JSON.parse(archiveRead(launcher.file, 'npm/platforms.json')), platforms);
     launchers.push({ target, ...launcher });
   }

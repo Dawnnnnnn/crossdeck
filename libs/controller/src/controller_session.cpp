@@ -7,9 +7,9 @@
 #include <cstring>
 #include <display_stream_id.h>
 #include <preview_subscription.h>
+#include <shell_protocol.h>
 #include <stdexcept>
 #include <stream_names.h>
-#include <type_traits>
 
 namespace crossdesk {
 using nlohmann::json;
@@ -18,12 +18,6 @@ thread_local int g_tunnel_callback_depth = 0;
 thread_local int g_shell_callback_depth = 0;
 constexpr size_t kMaxRouteTimeline = 256;
 constexpr size_t kMaxProbeEventQueue = 128;
-
-#if __has_include(<shell_protocol.h>)
-inline constexpr const char *kControllerShellStream = kShellStream;
-#else
-inline constexpr const char *kControllerShellStream = "shell";
-#endif
 
 template <size_t N> std::string CStringField(const char (&arr)[N]) {
   return SafeText(std::string(arr, std::find(arr, arr + N, '\0')));
@@ -74,72 +68,6 @@ MiniRtcVideoCodec ParseVideoCodecOption(const std::string &value) {
     return MiniRtcVideoCodecH264Only;
   throw std::invalid_argument(
       "video_codec must be h264, av1, h265 or h264_only");
-}
-
-template <typename T, typename = void>
-struct HasHostInfoShellOnly : std::false_type {};
-template <typename T>
-struct HasHostInfoShellOnly<T, std::void_t<decltype(std::declval<T &>().shell_only)>>
-    : std::true_type {};
-
-template <typename T, typename = void>
-struct HasHostInfoRemoteShellCaps : std::false_type {};
-template <typename T>
-struct HasHostInfoRemoteShellCaps<
-    T, std::void_t<decltype(std::declval<const T &>().supports_remote_shell),
-                   decltype(std::declval<const T &>().remote_shell_allowed),
-                   decltype(std::declval<const T &>().remote_shell_default)>>
-    : std::true_type {};
-
-template <typename ActionT>
-std::string SerializeHelloWithShellOnly(ActionT &hello, bool shell_only) {
-  using InfoT = std::decay_t<decltype(hello.i)>;
-  if constexpr (HasHostInfoShellOnly<InfoT>::value) {
-    hello.i.shell_only = shell_only;
-    return hello.to_json();
-  } else {
-    if (!shell_only)
-      return hello.to_json();
-    auto parsed = ParseBoundedJson(hello.to_json());
-    if (parsed.is_object() && parsed.contains("host_info") &&
-        parsed["host_info"].is_object()) {
-      parsed["host_info"]["shell_only"] = true;
-      return parsed.dump();
-    }
-    return hello.to_json();
-  }
-}
-
-template <typename InfoT>
-void ExtractRemoteShellCaps(const InfoT &info, const json &raw_json,
-                            bool &supports_remote_shell,
-                            bool &remote_shell_allowed,
-                            std::string &remote_shell_default) {
-  if constexpr (HasHostInfoRemoteShellCaps<InfoT>::value) {
-    (void)raw_json;
-    supports_remote_shell = info.supports_remote_shell;
-    remote_shell_allowed = info.remote_shell_allowed;
-    remote_shell_default = CStringField(info.remote_shell_default);
-  } else {
-    (void)info;
-    supports_remote_shell = false;
-    remote_shell_allowed = false;
-    remote_shell_default.clear();
-    if (raw_json.is_object() && raw_json.contains("host_info") &&
-        raw_json["host_info"].is_object()) {
-      const auto &hi = raw_json["host_info"];
-      if (hi.contains("supports_remote_shell") &&
-          hi["supports_remote_shell"].is_boolean())
-        supports_remote_shell = hi["supports_remote_shell"].get<bool>();
-      if (hi.contains("remote_shell_allowed") &&
-          hi["remote_shell_allowed"].is_boolean())
-        remote_shell_allowed = hi["remote_shell_allowed"].get<bool>();
-      if (hi.contains("remote_shell_default") &&
-          hi["remote_shell_default"].is_string())
-        remote_shell_default =
-            SafeText(hi["remote_shell_default"].get<std::string>(), 31);
-    }
-  }
 }
 
 int64_t NowUnixMs() noexcept {
@@ -211,7 +139,7 @@ void ControllerSession::Data(const char *data, size_t n, const char *, size_t,
         cb(reinterpret_cast<const uint8_t *>(data), n);
         return;
       }
-      if (source == kControllerShellStream) {
+      if (source == kShellStream) {
         if (!data || n == 0 || n > 64 * 1024)
           return;
         ShellFrameCallback cb;
@@ -518,7 +446,7 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
     return fail_startup("register_streams");
   for (auto stream : {kMouseStream, kKeyboardStream, kControlStream,
                       web_clipboard::kStream, kFileStream, kFileFeedbackStream,
-                      kTunnelStream, kControllerShellStream})
+                      kTunnelStream, kShellStream})
     if (MiniRtcAddDataStream(peer_, stream, true) != 0)
       return fail_startup("register_streams");
   if (MiniRtcInit(peer_) != 0)
@@ -609,8 +537,8 @@ void ControllerSession::Tick() {
           hello.i.file_transfer_only = true;
           hello.i.tunnel_only = true;
         }
-        Send(kControlStream,
-             SerializeHelloWithShellOnly(hello, options_.shell_only));
+        hello.i.shell_only = options_.shell_only;
+        Send(kControlStream, hello.to_json());
         FreeRemoteAction(hello);
         if (!options_.tunnel_only && !options_.shell_only) {
           RemoteAction mute{};
@@ -716,8 +644,9 @@ void ControllerSession::Tick() {
         port_forward_allowed_ = a.i.port_forward_allowed;
         port_forward_lan_allowed_ = a.i.port_forward_lan_allowed;
         port_forward_version_ = a.i.port_forward_version;
-        ExtractRemoteShellCaps(a.i, j, supports_remote_shell_,
-                               remote_shell_allowed_, remote_shell_default_);
+        supports_remote_shell_ = a.i.supports_remote_shell;
+        remote_shell_allowed_ = a.i.remote_shell_allowed;
+        remote_shell_default_ = CStringField(a.i.remote_shell_default);
         if (!options_.tunnel_only && !options_.shell_only) {
           if (!SelectDisplay(options_.display))
             Fail("display_not_available");
@@ -831,7 +760,7 @@ int ControllerSession::SendShellFrame(const uint8_t *data, size_t size) {
   if (!peer_ || !shell_send_ready_)
     return -1;
   return MiniRtcSendReliableDataFrame(
-      peer_, reinterpret_cast<const char *>(data), size, kControllerShellStream);
+      peer_, reinterpret_cast<const char *>(data), size, kShellStream);
 }
 void ControllerSession::SetShellFrameCallback(ShellFrameCallback callback) {
   std::unique_lock lock(shell_mutex_);
@@ -1109,7 +1038,10 @@ bool ControllerSession::Pointer(float x, float y, int flag, int wheel) {
     return false;
   RemoteAction a{};
   a.type = mouse;
-  a.m = {x, y, wheel, static_cast<MouseFlag>(flag)};
+  a.m.x = x;
+  a.m.y = y;
+  a.m.s = wheel;
+  a.m.flag = static_cast<MouseFlag>(flag);
   pointer_x_ = x;
   pointer_y_ = y;
   if (flag >= 1 && flag <= 6 && (flag & 1))

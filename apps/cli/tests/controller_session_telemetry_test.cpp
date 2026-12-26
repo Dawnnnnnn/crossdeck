@@ -2,17 +2,34 @@
  * Copyright (c) 2026 by CrossDeck contributors, All Rights Reserved.
  */
 
+#define CROSSDESK_CLI_SHELL_CORE_ONLY
 #include "controller_diagnostics.h"
 #include "controller_session.h"
+#include "gui/runtime/shell_runtime.h"
+#include "shell_command.h"
 #include <remote_action.h>
+#include <shell_protocol.h>
 #include <stream_names.h>
 
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -31,6 +48,7 @@ struct FakeMiniRtcState {
   std::vector<std::string> registered_data_streams;
   std::vector<std::pair<std::string, std::string>> sent_frames;
   int next_shell_send_rc = 0;
+  std::function<int(const char *, size_t)> on_shell_send;
   bool joined = false;
   bool destroyed = false;
 } g_rtc;
@@ -123,10 +141,15 @@ void MiniRtcDestroyPeer(MiniRtcPeerPtr **p) {
 }
 int MiniRtcSendReliableDataFrame(MiniRtcPeerPtr *, const char *data,
                                  size_t size, const char *stream) {
-  if (std::string(stream) == "shell" && g_rtc.next_shell_send_rc != 0) {
-    const int rc = g_rtc.next_shell_send_rc;
-    g_rtc.next_shell_send_rc = 0;
-    return rc;
+  if (std::string(stream) == crossdesk::kShellStream) {
+    if (g_rtc.on_shell_send) {
+      return g_rtc.on_shell_send(data, size);
+    }
+    if (g_rtc.next_shell_send_rc != 0) {
+      const int rc = g_rtc.next_shell_send_rc;
+      g_rtc.next_shell_send_rc = 0;
+      return rc;
+    }
   }
   g_rtc.sent_frames.emplace_back(stream, std::string(data, size));
   return 0;
@@ -434,11 +457,432 @@ void TestShellOnlySessionAndShellStreamFastPath() {
   session.Disconnect();
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+void TestRealEndToEndCliClientControllerSessionAndHostPty() {
+  using namespace crossdesk;
+  using namespace crossdesk::cli::shell;
+  using namespace crossdesk::shell_protocol;
+  using Clock = std::chrono::steady_clock;
+
+  g_rtc = {};
+
+  // Full-duplex async kShellStream bridge faithfully simulating MiniRTC SCTP
+  // transport in both directions with injectable MiniRtcSendWouldBlock (-3)
+  // backpressure and zero synchronous lock re-entrancy.
+  struct FullDuplexShellWire {
+    std::mutex c2h_mu;
+    std::condition_variable c2h_cv;
+    std::deque<std::string> c2h_queue;
+    bool c2h_stop = false;
+    std::thread c2h_thread;
+
+    std::mutex h2c_mu;
+    std::condition_variable h2c_cv;
+    std::deque<std::string> h2c_queue;
+    bool h2c_stop = false;
+    std::thread h2c_thread;
+
+    std::atomic<int> c2h_would_block_budget{0};
+    std::atomic<int> h2c_would_block_budget{0};
+    std::atomic<uint64_t> c2h_window_updates{0};
+    std::atomic<uint64_t> c2h_delivered{0};
+    std::atomic<uint64_t> h2c_delivered{0};
+
+    int SendClientToHost(const char *data, size_t size) {
+      int prev = c2h_would_block_budget.load(std::memory_order_relaxed);
+      while (prev > 0) {
+        if (c2h_would_block_budget.compare_exchange_weak(prev, prev - 1)) {
+          return MiniRtcSendWouldBlock;
+        }
+      }
+      {
+        std::lock_guard lock(c2h_mu);
+        if (c2h_stop) return -1;
+        c2h_queue.emplace_back(data, size);
+      }
+      c2h_cv.notify_one();
+      return 0;
+    }
+
+    int SendHostToClient(const char *data, size_t size) {
+      FrameView fv{};
+      if (DecodeFrame(data, size, &fv) && fv.header.type == FrameType::Stdout &&
+          fv.payload_size > 0) {
+        int prev = h2c_would_block_budget.load(std::memory_order_relaxed);
+        while (prev > 0) {
+          if (h2c_would_block_budget.compare_exchange_weak(prev, prev - 1)) {
+            return ShellRuntime::kSendWouldBlock;
+          }
+        }
+      }
+      {
+        std::lock_guard lock(h2c_mu);
+        if (h2c_stop) return -1;
+        h2c_queue.emplace_back(data, size);
+      }
+      h2c_cv.notify_one();
+      return 0;
+    }
+
+    void Start(ShellRuntime *host_rt) {
+      c2h_thread = std::thread([this, host_rt]() {
+        while (true) {
+          std::string frame;
+          {
+            std::unique_lock lock(c2h_mu);
+            c2h_cv.wait(lock, [this]() { return c2h_stop || !c2h_queue.empty(); });
+            if (c2h_queue.empty()) break;
+            frame = std::move(c2h_queue.front());
+            c2h_queue.pop_front();
+          }
+          FrameView fv{};
+          if (DecodeFrame(frame.data(), frame.size(), &fv) &&
+              fv.header.type == FrameType::WindowUpdate) {
+            c2h_window_updates.fetch_add(1, std::memory_order_relaxed);
+          }
+          host_rt->OnHostFrame("cli-987654321", frame.data(), frame.size());
+          c2h_delivered.fetch_add(1, std::memory_order_release);
+        }
+      });
+      h2c_thread = std::thread([this]() {
+        while (true) {
+          std::string frame;
+          {
+            std::unique_lock lock(h2c_mu);
+            h2c_cv.wait(lock, [this]() { return h2c_stop || !h2c_queue.empty(); });
+            if (h2c_queue.empty()) break;
+            frame = std::move(h2c_queue.front());
+            h2c_queue.pop_front();
+          }
+          if (g_rtc.params.on_receive_data_buffer) {
+            g_rtc.params.on_receive_data_buffer(
+                frame.data(), frame.size(), "987654321", 9, kShellStream,
+                std::strlen(kShellStream), g_rtc.params.user_data);
+          }
+          h2c_delivered.fetch_add(1, std::memory_order_release);
+        }
+      });
+    }
+
+    void WaitClientToHostDrained(int timeout_ms = 3000) {
+      const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+      while (Clock::now() < deadline) {
+        {
+          std::lock_guard lock(c2h_mu);
+          if (c2h_queue.empty()) return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+
+    void StopClientToHost() {
+      {
+        std::lock_guard lock(c2h_mu);
+        c2h_stop = true;
+      }
+      c2h_cv.notify_all();
+      if (c2h_thread.joinable()) c2h_thread.join();
+    }
+
+    void StopHostToClient() {
+      {
+        std::lock_guard lock(h2c_mu);
+        h2c_stop = true;
+      }
+      h2c_cv.notify_all();
+      if (h2c_thread.joinable()) h2c_thread.join();
+    }
+  } wire;
+
+  ShellRuntime host_runtime(
+      [&wire](const std::string &, const char *data, size_t size) -> int {
+        return wire.SendHostToClient(data, size);
+      });
+  host_runtime.SetHostPolicy(RemoteShellMode::Enabled);
+  const auto host_caps = host_runtime.QueryHostCapabilities();
+  CHECK(host_caps.supported);
+  CHECK(host_caps.allowed);
+  CHECK(!host_caps.default_shell.empty());
+
+  g_rtc.on_shell_send = [&wire](const char *data, size_t size) -> int {
+    return wire.SendClientToHost(data, size);
+  };
+  wire.Start(&host_runtime);
+
+  SessionOptions opts{};
+  opts.log_directory = "/tmp";
+  opts.shell_only = true;
+  opts.fps = 0;
+
+  ControllerSession session;
+  session.Connect(opts, "987654321", "pw-e2e");
+  CHECK(g_rtc.params.on_receive_video_frame == nullptr);
+
+  const char cid[] = "cli-987654321";
+  g_rtc.params.on_signal_status(MiniRtcSignalConnected, cid, std::strlen(cid),
+                                g_rtc.params.user_data);
+  session.Tick();
+  g_rtc.params.on_connection_status(MiniRtcConnectionConnected, "987654321", 9,
+                                    g_rtc.params.user_data);
+  session.Tick();
+  CHECK(session.Connected());
+
+  // Deliver HostInfo built from real ShellRuntime capabilities.
+  auto host_info_act = MakeHostInformation("LinuxE2EHost", {}, false, "1.8.5-1",
+                                           HostPlatform::Linux);
+  host_info_act.i.supports_remote_shell = host_caps.supported;
+  host_info_act.i.remote_shell_allowed = host_caps.allowed;
+  std::snprintf(host_info_act.i.remote_shell_default,
+                sizeof(host_info_act.i.remote_shell_default), "%s",
+                host_caps.default_shell.c_str());
+  const std::string hi_json = host_info_act.to_json();
+  FreeRemoteAction(host_info_act);
+  g_rtc.params.on_receive_data_buffer(
+      hi_json.data(), hi_json.size(), "987654321", 9, kControlStream,
+      std::strlen(kControlStream), g_rtc.params.user_data);
+  session.Tick();
+  CHECK(session.SupportsRemoteShell());
+  CHECK(session.RemoteShellAllowed());
+
+  auto wait_until = [](auto &&pred, int timeout_ms) -> bool {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (Clock::now() < deadline) {
+      if (pred()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
+  };
+
+  // --- Phase 1: Interactive PTY session (Open -> Opened -> bash stdout ->
+  //              Resize -> Ctrl+C -> background grandchild -> Close reap) ---
+  {
+    ShellClientEngine client(
+        1, [&session](const uint8_t *data, std::size_t size) -> int {
+          return session.SendShellFrame(data, size);
+        });
+    session.SetShellFrameCallback(
+        [&client](const uint8_t *data, std::size_t size) {
+          client.OnReceiveFrame(data, size);
+        });
+
+    wire.c2h_would_block_budget.store(2, std::memory_order_relaxed);
+    OpenRequest open_req{};
+    open_req.shell = "bash";
+    open_req.term = "xterm-256color";
+    open_req.cols = 80;
+    open_req.rows = 24;
+    open_req.login = false;
+    CHECK(client.SendOpen(open_req));
+    CHECK(client.WaitForOpened(std::chrono::milliseconds(5000)));
+    CHECK(client.WouldBlockCount() == 2);
+    const auto opened = client.OpenedInfo();
+    CHECK(opened.pid > 0);
+    CHECK(opened.pty);
+    CHECK(opened.platform == "linux");
+    CHECK(host_runtime.ActiveSessionCount() == 1);
+    const pid_t shell_pid = static_cast<pid_t>(opened.pid);
+
+    EscapeFilter escape_filter(true, '~');
+    auto send_typed = [&](std::string_view text) {
+      const auto filtered = escape_filter.Process(text);
+      CHECK(!filtered.disconnect);
+      CHECK(!filtered.forward.empty());
+      CHECK(client.SendStdin(filtered.forward.data(), filtered.forward.size(),
+                             false));
+      while (client.HasPendingTx()) {
+        client.FlushTx();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    };
+
+    // Real bash command execution & stdout receipt
+    send_typed("echo CLI_HOST_E2E_OK_2026\n");
+    CHECK(wait_until(
+        [&]() {
+          return client.CapturedStdout().find("CLI_HOST_E2E_OK_2026") !=
+                 std::string::npos;
+        },
+        4000));
+
+    // Dynamic PTY resize -> verified via `stty size`
+    const uint64_t before_resize = wire.c2h_delivered.load(std::memory_order_acquire);
+    CHECK(client.SendResize(132, 43));
+    while (client.HasPendingTx()) {
+      client.FlushTx();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(wait_until(
+        [&]() {
+          return wire.c2h_delivered.load(std::memory_order_acquire) > before_resize;
+        },
+        2000));
+    wire.WaitClientToHostDrained();
+    send_typed("stty size\n");
+    CHECK(wait_until(
+        [&]() {
+          return client.CapturedStdout().find("43 132") != std::string::npos;
+        },
+        4000));
+
+    // Ctrl+C (0x03) interrupts foreground `sleep 30` immediately
+    send_typed("sleep 30\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    send_typed(std::string_view("\x03", 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    send_typed("echo AFTER_CTRLC_E2E_OK\n");
+    CHECK(wait_until(
+        [&]() {
+          return client.CapturedStdout().find("AFTER_CTRLC_E2E_OK") !=
+                 std::string::npos;
+        },
+        4000));
+
+    // Spawn background grandchild process inside PTY, then trigger `~.` escape
+    // and send Close -> verify entire session process tree is reaped cleanly.
+    send_typed("sleep 60 & echo E2E_BG_PID=$!\n");
+    pid_t bg_pid = 0;
+    CHECK(wait_until(
+        [&]() {
+          const std::string out = client.CapturedStdout();
+          const std::string marker = "E2E_BG_PID=";
+          std::size_t pos = 0;
+          while ((pos = out.find(marker, pos)) != std::string::npos) {
+            pos += marker.size();
+            if (pos < out.size() &&
+                std::isdigit(static_cast<unsigned char>(out[pos]))) {
+              std::size_t end = pos;
+              while (end < out.size() &&
+                     std::isdigit(static_cast<unsigned char>(out[end]))) {
+                ++end;
+              }
+              bg_pid = static_cast<pid_t>(std::stol(out.substr(pos, end - pos)));
+              return bg_pid > 0;
+            }
+          }
+          return false;
+        },
+        4000));
+
+    const auto esc = escape_filter.Process("\r~.");
+    CHECK(esc.disconnect);
+    CHECK(client.SendClose("client_escape_disconnect"));
+    while (client.HasPendingTx()) {
+      client.FlushTx();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    CHECK(wait_until([&]() { return host_runtime.ActiveSessionCount() == 0; },
+                     4000));
+    auto is_dead = [](pid_t pid) {
+      for (int i = 0; i < 60; ++i) {
+        if (::kill(pid, 0) != 0 && errno == ESRCH) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+      return false;
+    };
+    CHECK(is_dead(shell_pid));
+    CHECK(is_dead(bg_pid));
+    session.SetShellFrameCallback(nullptr);
+  }
+
+  // --- Phase 2: Exec separated stdout/stderr + exact exit_code=37 +
+  //              bidirectional -3 backpressure ---
+  {
+    ShellClientEngine exec_client(
+        2, [&session](const uint8_t *data, std::size_t size) -> int {
+          return session.SendShellFrame(data, size);
+        });
+    session.SetShellFrameCallback(
+        [&exec_client](const uint8_t *data, std::size_t size) {
+          exec_client.OnReceiveFrame(data, size);
+        });
+
+    wire.c2h_would_block_budget.store(1, std::memory_order_relaxed);
+    wire.h2c_would_block_budget.store(2, std::memory_order_relaxed);
+    ExecRequest req{};
+    req.shell = "sh";
+    req.command = "echo E2E_STDOUT_LINE; echo E2E_STDERR_LINE >&2; exit 37";
+    req.timeout_sec = 10;
+    CHECK(exec_client.SendExec(req));
+
+    CHECK(wait_until(
+        [&]() {
+          exec_client.FlushTx();
+          return exec_client.HasExited();
+        },
+        5000));
+    CHECK(exec_client.ExitInfo().exit_code == 37);
+    CHECK(!exec_client.ExitInfo().timed_out);
+    CHECK(exec_client.CapturedStdout() == "E2E_STDOUT_LINE\n");
+    CHECK(exec_client.CapturedStderr() == "E2E_STDERR_LINE\n");
+    CHECK(exec_client.WouldBlockCount() == 1);
+    session.SetShellFrameCallback(nullptr);
+  }
+
+  // --- Phase 3: High-volume Exec (>80 KiB) under Host->Client -3 backpressure
+  //              verifying 0 byte loss + WindowUpdate flow-control feedback ---
+  {
+    ShellClientEngine bulk_client(
+        3, [&session](const uint8_t *data, std::size_t size) -> int {
+          return session.SendShellFrame(data, size);
+        });
+    session.SetShellFrameCallback(
+        [&bulk_client](const uint8_t *data, std::size_t size) {
+          bulk_client.OnReceiveFrame(data, size);
+        });
+
+    wire.c2h_window_updates.store(0, std::memory_order_relaxed);
+    wire.h2c_would_block_budget.store(5, std::memory_order_relaxed);
+    ExecRequest req{};
+    req.shell = "sh";
+    req.command =
+        "i=1; while [ $i -le 2200 ]; do "
+        "echo BULK_LINE_0123456789ABCDEF_$i; i=$((i+1)); done";
+    req.timeout_sec = 15;
+    CHECK(bulk_client.SendExec(req));
+
+    CHECK(wait_until(
+        [&]() {
+          bulk_client.FlushTx();
+          return bulk_client.HasExited();
+        },
+        10000));
+    while (bulk_client.HasPendingTx()) {
+      bulk_client.FlushTx();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    wire.WaitClientToHostDrained();
+
+    std::string expected;
+    expected.reserve(80000);
+    for (int i = 1; i <= 2200; ++i) {
+      expected += "BULK_LINE_0123456789ABCDEF_" + std::to_string(i) + "\n";
+    }
+    CHECK(bulk_client.ExitInfo().exit_code == 0);
+    CHECK(bulk_client.CapturedStdout() == expected);
+    CHECK(bulk_client.CapturedStderr().empty());
+    CHECK(wire.h2c_would_block_budget.load(std::memory_order_relaxed) == 0);
+    CHECK(wire.c2h_window_updates.load(std::memory_order_relaxed) >= 1);
+    session.SetShellFrameCallback(nullptr);
+  }
+
+  // Clean ordered shutdown (no dangling callbacks or worker threads).
+  wire.StopClientToHost();
+  host_runtime.Shutdown();
+  wire.StopHostToClient();
+  session.Disconnect();
+  g_rtc.on_shell_send = nullptr;
+}
+#endif // defined(__linux__) && !defined(__ANDROID__)
+
 } // namespace
 
 int main() {
   TestProbeSessionFullTelemetryAndControlMessages();
   TestShellOnlySessionAndShellStreamFastPath();
+#if defined(__linux__) && !defined(__ANDROID__)
+  TestRealEndToEndCliClientControllerSessionAndHostPty();
+#endif
   std::cout << "ALL CONTROLLER SESSION TELEMETRY & SHELL STREAM TESTS PASSED\n";
   return 0;
 }

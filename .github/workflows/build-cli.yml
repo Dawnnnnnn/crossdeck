@@ -143,6 +143,31 @@ jobs:
         run: codesign --force --sign - build/macosx/${{ matrix.arch }}/release/crossdesk-cli
       - name: Report native environment
         run: xmake run crossdesk-cli doctor --json
+      - name: Verify CLI subcommands and stage crossdeck-cli alias
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          bin="build/${{ matrix.plat }}/${{ matrix.arch }}/release/crossdesk-cli${ext}"
+          "$bin" --version
+          "$bin" probe --help >/dev/null
+          "$bin" connect --help >/dev/null
+          "$bin" shell --help >/dev/null
+          "$bin" exec --help >/dev/null
+          mkdir -p build/cli-bin
+          cp "$bin" "build/cli-bin/crossdesk-cli${ext}"
+          cp "$bin" "build/cli-bin/crossdeck-cli${ext}"
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            chmod +x "build/cli-bin/crossdesk-cli" "build/cli-bin/crossdeck-cli"
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crossdeck-cli-${{ matrix.target }}
+          path: build/cli-bin/*
+          if-no-files-found: error
       - name: Package native program and npm entry
         id: cli-pack
         run: npm --prefix apps/cli run pack:npm

@@ -34,6 +34,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MINIRTC_DIR = REPO_ROOT / "deps" / "submodules" / "minirtc"
 DESKTOP_DIR = REPO_ROOT / "apps" / "desktop"
+CLI_DIR = REPO_ROOT / "apps" / "cli"
 ANDROID_DIR = REPO_ROOT / "apps" / "android"
 WIRE_DIR = REPO_ROOT / "libs" / "wire"
 CONTROLLER_DIR = REPO_ROOT / "libs" / "controller"
@@ -1274,6 +1275,123 @@ def run_windows_service_mouse_ipc_test(ctx: BuildContext) -> CaseResult:
     )
 
 
+def run_remote_shell_test(ctx: BuildContext) -> CaseResult:
+    t0 = time.monotonic()
+    ok, wire_lib, err = ctx.ensure_wire_lib()
+    if not ok:
+        return CaseResult("remote_shell_test", "security", "FAIL", time.monotonic() - t0, "wire lib failed", err)
+    return ctx.build_and_run_cpp(
+        name="remote_shell_test",
+        suite="security",
+        sources=[
+            DESKTOP_DIR / "tests/remote_shell_test.cpp",
+            DESKTOP_DIR / "src/config_center/config_center.cpp",
+            DESKTOP_DIR / "src/common/private_file.cpp",
+            DESKTOP_DIR / "src/log/rd_log.cpp",
+        ],
+        cflags=[
+            "-std=c++20",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-DCROSSDESK_PUBLIC_PROXY_WSS_PORT=9099",
+            "-DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO",
+            "-DSPDLOG_FMT_EXTERNAL",
+            f"-I{DESKTOP_DIR / 'src'}",
+            f"-I{DESKTOP_DIR / 'src/common'}",
+            f"-I{DESKTOP_DIR / 'src/config_center'}",
+            f"-I{DESKTOP_DIR / 'src/autostart'}",
+            f"-I{DESKTOP_DIR / 'src/log'}",
+            f"-I{DESKTOP_DIR / 'src/gui'}",
+            f"-I{DESKTOP_DIR / 'src/gui/runtime'}",
+            f"-I{WIRE_DIR / 'include'}",
+            f"-I{CONTROLLER_DIR / 'include'}",
+            f"-I{MINIRTC_DIR / 'src/api'}",
+        ],
+        ldflags=[str(wire_lib), "-lcrypto", "-lspdlog", "-lfmt", "-ldl", "-lpthread"],
+        timeout=90,
+    )
+
+
+def run_cli_connect_ipc_test(ctx: BuildContext) -> CaseResult:
+    return ctx.build_and_run_cpp(
+        name="cli_connect_ipc_test",
+        suite="security",
+        sources=[
+            DESKTOP_DIR / "tests/cli_connect_ipc_test.cpp",
+            DESKTOP_DIR / "src/platform/common/posix_instance_activation.cpp",
+        ],
+        cflags=[
+            "-std=c++20",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{DESKTOP_DIR / 'src'}",
+        ],
+        ldflags=["-lpthread"],
+        timeout=60,
+    )
+
+
+def run_cli_probe_connect_shell_test(ctx: BuildContext) -> CaseResult:
+    t0 = time.monotonic()
+    ok, wire_lib, err = ctx.ensure_wire_lib()
+    if not ok:
+        return CaseResult("cli_probe_connect_shell_test", "security", "FAIL", time.monotonic() - t0, "wire lib failed", err)
+    return ctx.build_and_run_cpp(
+        name="cli_probe_connect_shell_test",
+        suite="security",
+        sources=[
+            CLI_DIR / "tests/cli_probe_connect_shell_test.cpp",
+            CONTROLLER_DIR / "src/latest_frame.cpp",
+            CLI_DIR / "terminal_io_posix.cpp",
+        ],
+        cflags=[
+            "-std=c++17",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            f"-I{CLI_DIR}",
+            f"-I{CONTROLLER_DIR / 'include'}",
+            f"-I{WIRE_DIR / 'include'}",
+            f"-I{MINIRTC_DIR / 'src/api'}",
+        ],
+        ldflags=[str(wire_lib), "-lpthread"],
+        timeout=60,
+    )
+
+
+def run_controller_session_telemetry_test(ctx: BuildContext) -> CaseResult:
+    t0 = time.monotonic()
+    ok, wire_lib, err = ctx.ensure_wire_lib()
+    if not ok:
+        return CaseResult("controller_session_telemetry_test", "security", "FAIL", time.monotonic() - t0, "wire lib failed", err)
+    return ctx.build_and_run_cpp(
+        name="controller_session_telemetry_test",
+        suite="security",
+        sources=[
+            CLI_DIR / "tests/controller_session_telemetry_test.cpp",
+            CONTROLLER_DIR / "src/controller_session.cpp",
+            CONTROLLER_DIR / "src/latest_frame.cpp",
+        ],
+        cflags=[
+            "-std=c++17",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            f"-I{CLI_DIR}",
+            f"-I{DESKTOP_DIR / 'src'}",
+            f"-I{CONTROLLER_DIR / 'include'}",
+            f"-I{WIRE_DIR / 'include'}",
+            f"-I{MINIRTC_DIR / 'src/api'}",
+        ],
+        ldflags=[str(wire_lib), "-lpthread"],
+        timeout=90,
+    )
+
+
 def _find_main_worktree_root() -> Optional[Path]:
     proc = subprocess.run(
         ["git", "rev-parse", "--git-common-dir"],
@@ -2103,6 +2221,10 @@ def build_registry() -> List[TestCase]:
             TestCase("windows_unattended_policy_test", "security", "Windows unattended policy", run_windows_unattended_policy_test),
             TestCase("windows_mouse_controller_safety_test", "security", "Windows mouse controller safety", run_windows_mouse_controller_safety_test),
             TestCase("windows_service_mouse_ipc_test", "security", "Windows service mouse IPC", run_windows_service_mouse_ipc_test),
+            TestCase("remote_shell_test", "security", "Remote shell protocol, host PTY/exec runtime & policy", run_remote_shell_test),
+            TestCase("cli_connect_ipc_test", "security", "Desktop CLI --connect single-instance IPC handoff (C++20)", run_cli_connect_ipc_test),
+            TestCase("cli_probe_connect_shell_test", "security", "CLI probe, GUI connect handoff & shell/exec framing/TTY", run_cli_probe_connect_shell_test),
+            TestCase("controller_session_telemetry_test", "security", "ControllerSession telemetry + real CLI<->Host PTY E2E", run_controller_session_telemetry_test),
             TestCase("mcp_security_tests", "security", "apps/mcp security test suite (node --test)", run_mcp_security_tests),
         ]
     )
@@ -2176,6 +2298,9 @@ def prebuild_shared_libs(ctx: BuildContext, selected_cases: Sequence[TestCase]) 
             "update_checker_test",
             "wire_test",
             "keyboard_state_wire_test",
+            "remote_shell_test",
+            "cli_probe_connect_shell_test",
+            "controller_session_telemetry_test",
             "android_controller_protocol_test",
             "android_port_forward_bridge_test",
         }

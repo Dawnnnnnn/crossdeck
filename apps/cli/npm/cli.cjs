@@ -26,8 +26,10 @@ function extractPasswordFd(args, fallback) {
 
 function buildStdioForArgs(args) {
   const stdio = ['inherit', 'inherit', 'inherit'];
-  if (args[0] === 'bridge' || args[0] === 'agent' || args[0] === 'tunnel') {
-    const fallback = args[0] === 'tunnel' ? undefined : 3;
+  if (args[0] === 'bridge' || args[0] === 'agent' || args[0] === 'tunnel' ||
+      args[0] === 'probe' || args[0] === 'connect' || args[0] === 'shell' ||
+      args[0] === 'exec') {
+    const fallback = (args[0] === 'bridge' || args[0] === 'agent') ? 3 : undefined;
     const fd = extractPasswordFd(args, fallback);
     if (Number.isInteger(fd) && fd >= 3 && fd <= 1024) {
       try {

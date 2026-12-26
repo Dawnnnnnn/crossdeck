@@ -178,7 +178,7 @@ try {
   fs.chmodSync(path.join(launcher, 'npm', 'cli.cjs'), 0o755);
   json(path.join(launcher, 'package.json'), {
     ...metadata, name: project.name, version, description: project.description, engines: project.engines,
-    bin: { 'crossdesk-cli': 'npm/cli.cjs' },
+    bin: { 'crossdesk-cli': 'npm/cli.cjs', 'crossdeck-cli': 'npm/cli.cjs' },
     os: ['darwin', 'linux', 'win32'], cpu: ['arm64', 'x64'],
     files: ['npm', 'docs', 'README.md', 'LICENSE'],
     optionalDependencies: Object.fromEntries(packageNames.map((name) => [name, version])),
