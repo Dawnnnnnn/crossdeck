@@ -458,6 +458,16 @@ void GuiRuntime::HandleServerControllerDisconnected(
   extended_display_.OnControllerDisconnected(remote_id);
   gamepad_host_.OnControllerDisconnected(remote_id);
   port_forward_.RemoveHostSession(remote_id, /*async_stop=*/true);
+  if (auto shell_cleanup =
+          shell_runtime_.DetachPeerForCleanup(remote_id, "peer_disconnected")) {
+    auto task =
+        std::make_shared<std::function<void()>>(std::move(shell_cleanup));
+    try {
+      session_cleanup_queue_.PostTask([task]() { (*task)(); });
+    } catch (...) {
+      (*task)();
+    }
+  }
   if (auto events = ControllerEvents(remote_id)) {
     events->ClipboardText().Forget(remote_id);
     transfers_.Cancel(events.get(), remote_id);
@@ -1142,6 +1152,7 @@ void GuiRuntime::CloseAllRemoteSessions() {
 
 void GuiRuntime::HandleSessionCleanup() {
   TickGamepadHost();
+  TickRemoteShell();
   TickHostHdrState();
   transfers_.Poll();
   PollIdPeerCloses();
@@ -1471,6 +1482,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         MiniRtcAddDataStream(props->peer_, props->clipboard_label_.c_str(), true);
         MiniRtcAddDataStream(props->peer_, kClipboardFilesStream, true);
         MiniRtcAddDataStream(props->peer_, kTunnelStream, true);
+        MiniRtcAddDataStream(props->peer_, kShellStream, true);
 
         props->connection_status_.store(MiniRtcConnectionConnecting);
 

@@ -88,6 +88,21 @@ GuiRuntime::GuiRuntime()
       [this](const GamepadHostStatus& status) {
         BroadcastGamepadHostStatus(status);
       });
+  shell_runtime_.SetSendCallback(
+      [this](const std::string& remote_id, const char* data, std::size_t size) {
+        return SendControllerData(remote_id, data, size, kShellStream);
+      });
+  shell_runtime_.SetAuditCallback([](bool warn, const std::string& message) {
+    if (warn) {
+      LOG_WARN("{}", message);
+    } else {
+      LOG_INFO("{}", message);
+    }
+  });
+  shell_runtime_.SetPromptAuthorizer(
+      [this](const std::string& remote_id, uint32_t, bool) {
+        return VerifiedController(remote_id).has_value();
+      });
 }
 
 GuiRuntime::~GuiRuntime() {
@@ -112,6 +127,7 @@ GuiRuntime::~GuiRuntime() {
   transfers_.Shutdown();
   WaitForSessionCleanup();
   port_forward_.Shutdown();
+  shell_runtime_.Shutdown();
   if (host_microphone_audio_acquired_.exchange(false)) {
     devices_.ReleaseAudioSubsystem();
   }
@@ -159,10 +175,46 @@ void GuiRuntime::SyncHostPortForwardPolicy(bool announce_capabilities) {
   const bool mode_changed = port_forward_.HostMode() != mode;
   port_forward_.SetHostPolicy(mode, CollectReservedLoopbackPorts(),
                               /*close_incompatible_streams=*/true);
+  SyncHostRemoteShellPolicy(/*announce_capabilities=*/false);
   if (announce_capabilities && mode_changed) {
     RefreshHostCapabilities();
   }
 }
+
+std::size_t GuiRuntime::ActiveRemoteShellSessionCount() const {
+  return shell_runtime_.ActiveSessionCount();
+}
+
+std::vector<GuiRuntime::RemoteShellSessionSummary>
+GuiRuntime::GetActiveRemoteShellSessions() const {
+  return shell_runtime_.GetActiveSessions();
+}
+
+uint64_t GuiRuntime::RemoteShellStatusRevision() const {
+  return shell_runtime_.StatusRevision();
+}
+
+void GuiRuntime::DisconnectAllRemoteShellSessions(const std::string& reason) {
+  shell_runtime_.DisconnectAll(reason);
+}
+
+void GuiRuntime::DisconnectRemoteShellSessionsForPeer(
+    const std::string& remote_id, const std::string& reason) {
+  shell_runtime_.RemovePeer(remote_id, reason);
+}
+
+void GuiRuntime::SyncHostRemoteShellPolicy(bool announce_capabilities) {
+  const int raw_mode = config_center_ ? config_center_->GetRemoteShellMode()
+                                      : ConfigCenter::kDefaultRemoteShellMode;
+  const auto mode = ShellRuntime::ModeFromInt(raw_mode);
+  const bool mode_changed = shell_runtime_.HostMode() != mode;
+  shell_runtime_.SetHostPolicy(mode, /*close_active_when_disabled=*/true);
+  if (announce_capabilities && mode_changed) {
+    RefreshHostCapabilities();
+  }
+}
+
+void GuiRuntime::TickRemoteShell() { shell_runtime_.Tick(); }
 
 bool GuiRuntime::SupportsRemoteApp() const {
   if (!RemoteAppRuntime::HostPlatformSupportsRemoteApp(unattended_host_)) {

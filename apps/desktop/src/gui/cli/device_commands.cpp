@@ -37,7 +37,8 @@ std::optional<SignalServer> Target(const std::string& value) {
 }
 
 Result DeviceStatus(const std::string& id, const SignalServer& server, int turn, bool ip_only,
-                    bool online, bool pending, const char* mode, bool machine) {
+                    bool online, bool pending, const char* mode, bool machine,
+                    int remote_shell = ConfigCenter::kDefaultRemoteShellMode) {
   if (!MiniRtcIsValidTurnMode(turn)) return {Code::Storage};
   return {Code::Ok,
           {{"device_id", id},
@@ -48,7 +49,8 @@ Result DeviceStatus(const std::string& id, const SignalServer& server, int turn,
            {"password_pending", pending},
            {"server", ServerLabel(server)},
            {"self_hosted", !server.Public()},
-           {"turn", ConfigCenter::kTurnModeNames.at(turn)}}};
+           {"turn", ConfigCenter::kTurnModeNames.at(turn)},
+           {"remote_shell", ConfigCenter::RemoteShellModeName(remote_shell)}}};
 }
 
 #ifdef _WIN32
@@ -71,11 +73,17 @@ Result StoredMachineStatus() {
   }
   const auto presence = nlohmann::json::parse(ReadUnattendedHostPresence(), nullptr, false);
   const bool live = presence.is_object() && presence.value("ok", false);
+  int remote_shell = ConfigCenter::kDefaultRemoteShellMode;
+  if (const char* raw_shell = config.GetValue("Settings", "remote_shell_mode", nullptr);
+      raw_shell != nullptr) {
+    remote_shell = ConfigCenter::ParseRemoteShellMode(raw_shell)
+                       .value_or(ConfigCenter::kDefaultRemoteShellMode);
+  }
   return DeviceStatus(stored.device_ids[server.Key()], server,
                       config.GetLongValue("Settings", "turn_mode", MiniRtcTurnAutoUdpTcp),
                       config.GetBoolValue("Settings", "ip_direct_only", false),
                       live && presence.value("online", false), stored.password_pending,
-                      live ? "service" : "stopped", true);
+                      live ? "service" : "stopped", true, remote_shell);
 }
 #endif
 }  // namespace
@@ -105,6 +113,10 @@ bool device_cli::ValidArgument(const Command& command) {
   if (command.operation == Operation::Server) return Target(command.value).has_value();
   if (command.operation == Operation::Turn)
     return ConfigCenter::ParseTurnMode(command.value).has_value();
+  if (command.operation == Operation::RemoteShell) {
+    return command.value == "disabled" || command.value == "prompt" ||
+           command.value == "enabled";
+  }
   return true;
 }
 
@@ -118,6 +130,8 @@ void GuiApplication::FinishDeviceCommand(Code code) {
     if (*device_operation_ == Operation::Turn)
       result.data = {{"turn", ConfigCenter::kTurnModeNames.at(
                                   static_cast<size_t>(config_center_->GetTurnMode()))}};
+    if (*device_operation_ == Operation::RemoteShell)
+      result.data = {{"remote_shell", config_center_->GetRemoteShellStatusSummary()}};
   }
   device_result_ = std::move(result);
   device_operation_.reset();
@@ -153,7 +167,8 @@ void GuiApplication::StartDeviceCommand(const Command& command) {
     device_result_ = DeviceStatus(id, config_center_->ActiveServer(),
                                   static_cast<int>(config_center_->GetTurnMode()),
                                   !IdConnectionsAllowed(), signal_connected_.load(),
-                                  settings_.HasPendingPasswordChange(), mode, SharedDevice());
+                                  settings_.HasPendingPasswordChange(), mode, SharedDevice(),
+                                  config_center_->GetRemoteShellMode());
     return;
   }
 
@@ -161,8 +176,29 @@ void GuiApplication::StartDeviceCommand(const Command& command) {
   device_deadline_ = std::chrono::steady_clock::now() + device_cli::kOperationTimeout;
   if (UpdateMaintenanceActive() || server_switching_ || SessionWorkPending())
     return FinishDeviceCommand(Code::Busy);
-  if (!IdConnectionsAllowed()) return FinishDeviceCommand(Code::IpOnly);
-  if (settings_.HasPendingPasswordChange()) return FinishDeviceCommand(Code::Recovery);
+  if (command.operation != Operation::RemoteShell && !IdConnectionsAllowed())
+    return FinishDeviceCommand(Code::IpOnly);
+  if (command.operation != Operation::RemoteShell && settings_.HasPendingPasswordChange())
+    return FinishDeviceCommand(Code::Recovery);
+
+  if (command.operation == Operation::RemoteShell) {
+    const int previous = config_center_->GetRemoteShellMode();
+    const auto parsed = ConfigCenter::ParseRemoteShellMode(command.value);
+    if (!parsed) return FinishDeviceCommand(Code::Invalid);
+    const int mode = *parsed;
+    if (mode != previous) {
+      if (config_center_->SetRemoteShellMode(mode) != 0)
+        return FinishDeviceCommand(Code::Storage);
+      if (!PublishSharedIdentity(true)) {
+        config_center_->SetRemoteShellMode(previous);
+        return FinishDeviceCommand(Code::Storage);
+      }
+      if (!device_cli_only_) {
+        SyncHostRemoteShellPolicy(/*announce_capabilities=*/true);
+      }
+    }
+    return FinishDeviceCommand(Code::Ok);
+  }
 
   if (command.operation == Operation::Server) {
     SwitchServer(*Target(command.value));
@@ -260,7 +296,8 @@ Result GuiApplication::RunDeviceCommand(const Command& command, bool machine) {
       query ? ConfigCenter::LoadMode::ReadOnly : ConfigCenter::LoadMode::RepairFile);
   // Offline TURN changes need to respect pending credential recovery, but
   // should not initialize a device identity, trusted devices or history.
-  if (query || (!machine && command.operation == Operation::Turn)) {
+  if (query || (!machine && (command.operation == Operation::Turn ||
+                             command.operation == Operation::RemoteShell))) {
     if (!settings_.LoadDeviceStatus()) return {Code::Storage};
     StartDeviceCommand(command);
     return *device_result_;
@@ -276,7 +313,8 @@ Result GuiApplication::RunDeviceCommand(const Command& command, bool machine) {
       return {Code::Storage};
   }
 #endif
-  if (!IdConnectionsAllowed()) return {Code::IpOnly};
+  if (command.operation != Operation::RemoteShell && !IdConnectionsAllowed())
+    return {Code::IpOnly};
   InitializeTrustedDevices(trusted);
   if (!trusted_devices_) return {Code::Storage};
   settings_.Load();

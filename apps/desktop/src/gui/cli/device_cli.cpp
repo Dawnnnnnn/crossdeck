@@ -17,13 +17,13 @@
 namespace crossdesk::device_cli {
 namespace {
 constexpr std::array kCommands{"--device-status", "--device-set-password", "--device-set-server",
-                               "--device-set-turn"};
+                               "--device-set-turn", "--device-set-remote-shell"};
 constexpr std::array kErrors{
     "",        "internal_error", "invalid_argument",  "access_denied",   "busy",
     "offline", "rejected",       "timeout",           "storage_error",   "confirmation_required",
     "ip_only", "tls_error",      "recovery_required", "host_unavailable"};
 
-static_assert(kCommands.size() == static_cast<size_t>(Operation::Turn) + 1);
+static_assert(kCommands.size() == static_cast<size_t>(Operation::RemoteShell) + 1);
 static_assert(kErrors.size() == static_cast<size_t>(Code::Unavailable) + 1);
 
 std::optional<Command> Parse(std::string_view name, std::string_view value) {
@@ -89,7 +89,8 @@ Result Dispatch(int argc, char* argv[]) {
             {{"commands",
               {"--device-status", "--device-set-password < stdin",
                "--device-set-server public|host:port[/path]",
-               "--device-set-turn off|auto|udp|tcp|relay"}},
+               "--device-set-turn off|auto|udp|tcp|relay",
+               "--device-set-remote-shell disabled|prompt|enabled"}},
              {"errors", kErrors}}};
   std::string value;
   if (name == "--device-set-password") {

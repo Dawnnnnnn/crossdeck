@@ -94,7 +94,8 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
   // Keep bounded reliable metadata until the manager commits Connected. Mouse,
   // keyboard, clipboard, files and tunnel frames never enter this pre-auth queue.
   const std::string_view channel(label, label_size);
-  if (channel == kTunnelStream || channel != owner_.control_data_label_)
+  if (channel == kTunnelStream || channel == kShellStream ||
+      channel != owner_.control_data_label_)
     return true;
   // A display mode list can exceed the per-frame limit. Keep the total queue
   // bounded and only allow that exception for HostInfo.
@@ -162,6 +163,19 @@ void PeerEventHandler::OnReceiveDataBuffer(
     } else if (!runtime->UsesHostMirror(remote_id) &&
                runtime->IsAuthorizedController(remote_id)) {
       runtime->port_forward_.OnHostFrame(remote_id, data, size);
+    }
+    return;
+  }
+  if (source_id == kShellStream) {
+    if (!viewer && !runtime->UsesHostMirror(remote_id) &&
+        runtime->IsAuthorizedController(remote_id)) {
+      if (runtime->config_center_) {
+        runtime->shell_runtime_.SetHostPolicy(
+            ShellRuntime::ModeFromInt(
+                runtime->config_center_->GetRemoteShellMode()),
+            /*close_active_when_disabled=*/true);
+      }
+      runtime->shell_runtime_.OnHostFrame(remote_id, data, size);
     }
     return;
   }
@@ -1424,7 +1438,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         const bool remote_update_only = remote_action.i.remote_update_only;
         const bool no_screen_only =
             remote_action.i.file_transfer_only || remote_action.i.tunnel_only ||
-            remote_update_only;
+            remote_update_only || remote_action.i.shell_only;
         const bool remote_app_only =
             !no_screen_only && remote_action.i.remote_app_only;
         const bool extended_display_only =

@@ -334,6 +334,12 @@ struct HostInfo {
   // Optional capability indicating the host accepts extended 5-tier video
   // quality presets (0..4). Absent on legacy hosts that only accept 0..2.
   bool supports_extended_video_quality;
+  // Optional; controller connected solely for remote CLI shell without screen/audio/input.
+  bool shell_only;
+  // Optional host capabilities for native remote CLI shell (PTY / ConPTY).
+  bool supports_remote_shell;
+  bool remote_shell_allowed;
+  char remote_shell_default[32];
 };
 
 struct ServiceStatus {

@@ -46,6 +46,7 @@ namespace crossdesk::unlock { struct HostExchange; }
 #include "runtime/peer_transport.h"
 #include "runtime/port_forward_runtime.h"
 #include "runtime/remote_app_runtime.h"
+#include "runtime/shell_runtime.h"
 #include "runtime/roughtime.h"
 #include "runtime/privacy_session_policy.h"
 #include "runtime/trusted_devices.h"
@@ -257,6 +258,19 @@ class GuiRuntime : protected gui_detail::GuiState {
                                      int* out_remote_app_slot = nullptr) const;
   void TickRemoteApp();
   void TickGamepadHost();
+
+  // Thread-safe host-side Remote Shell (CLI Shell) status and policy APIs.
+  using RemoteShellSessionSummary = crossdesk::RemoteShellSessionSummary;
+  std::size_t ActiveRemoteShellSessionCount() const;
+  std::vector<RemoteShellSessionSummary> GetActiveRemoteShellSessions() const;
+  uint64_t RemoteShellStatusRevision() const;
+  void DisconnectAllRemoteShellSessions(
+      const std::string& reason = "host_disconnected");
+  void DisconnectRemoteShellSessionsForPeer(
+      const std::string& remote_id,
+      const std::string& reason = "host_disconnected");
+  void SyncHostRemoteShellPolicy(bool announce_capabilities = true);
+  void TickRemoteShell();
 
  protected:
   using FileTransferState = gui_detail::FileTransferState;
@@ -888,6 +902,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   SessionDeviceManager devices_;
   FileTransferManager transfers_;
   PortForwardRuntime port_forward_;
+  ShellRuntime shell_runtime_;
   RemoteAppRuntime remote_app_;
   ExtendedDisplayRuntime extended_display_;
   SettingsManager settings_;

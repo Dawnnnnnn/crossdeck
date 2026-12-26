@@ -34,6 +34,7 @@ void GuiRuntime::RegisterStreams(MiniRtcPeerPtr* peer, size_t displays) {
     MiniRtcAddDataStream(peer, label.c_str(), true);
   MiniRtcAddDataStream(peer, kClipboardFilesStream, true);
   MiniRtcAddDataStream(peer, kTunnelStream, true);
+  MiniRtcAddDataStream(peer, kShellStream, true);
 }
 std::filesystem::path GuiRuntime::LanDirectory() const {
 #ifdef _WIN32
@@ -357,6 +358,7 @@ void GuiRuntime::BeginShutdown() {
   if (lan_) lan_->Stop();
   CloseAllRemoteSessions();
   port_forward_.Shutdown();
+  shell_runtime_.Shutdown();
   RestoreHostDisplayResolutions(true);
 }
 bool GuiRuntime::ShutdownDrained() {

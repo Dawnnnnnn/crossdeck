@@ -186,6 +186,10 @@ void ResetHostInfo(HostInfo& info) {
   info.extended_display_max_count = 0;
   info.extended_display_only = false;
   info.supports_extended_video_quality = false;
+  info.shell_only = false;
+  info.supports_remote_shell = false;
+  info.remote_shell_allowed = false;
+  info.remote_shell_default[0] = '\0';
 }
 
 void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
@@ -1137,6 +1141,31 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         object["host_info"]["extended_display_only"] = true;
       if (action.i.supports_extended_video_quality)
         object["host_info"]["supports_extended_video_quality"] = true;
+      if (action.i.shell_only) object["host_info"]["shell_only"] = true;
+      if (action.i.supports_remote_shell)
+        object["host_info"]["supports_remote_shell"] = true;
+      if (action.i.remote_shell_allowed)
+        object["host_info"]["remote_shell_allowed"] = true;
+      if (action.i.remote_shell_default[0] != '\0') {
+        std::size_t sh_len = 0;
+        while (sh_len < sizeof(action.i.remote_shell_default) &&
+               action.i.remote_shell_default[sh_len] != '\0') {
+          ++sh_len;
+        }
+        bool valid_shell = sh_len > 0 && sh_len < sizeof(action.i.remote_shell_default);
+        for (std::size_t idx = 0; valid_shell && idx < sh_len; ++idx) {
+          const unsigned char ch =
+              static_cast<unsigned char>(action.i.remote_shell_default[idx]);
+          if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) {
+            valid_shell = false;
+          }
+        }
+        if (valid_shell) {
+          object["host_info"]["remote_shell_default"] =
+              std::string(action.i.remote_shell_default, sh_len);
+        }
+      }
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -2451,6 +2480,29 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.supports_extended_video_quality =
             host_info_object.value("supports_extended_video_quality",
                                    json{}) == true;
+        output.i.shell_only =
+            host_info_object.value("shell_only", json{}) == true;
+        output.i.supports_remote_shell =
+            host_info_object.value("supports_remote_shell", json{}) == true;
+        output.i.remote_shell_allowed =
+            host_info_object.value("remote_shell_allowed", json{}) == true;
+        if (const auto sh_def = host_info_object.find("remote_shell_default");
+            sh_def != host_info_object.end() && sh_def->is_string()) {
+          const auto& shell_name = sh_def->get_ref<const std::string&>();
+          bool valid_shell = !shell_name.empty() &&
+                             shell_name.size() < sizeof(output.i.remote_shell_default);
+          for (unsigned char ch : shell_name) {
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) {
+              valid_shell = false;
+              break;
+            }
+          }
+          if (valid_shell) {
+            std::memcpy(output.i.remote_shell_default, shell_name.c_str(),
+                        shell_name.size() + 1);
+          }
+        }
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

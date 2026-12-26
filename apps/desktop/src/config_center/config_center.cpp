@@ -2,9 +2,11 @@
 #include "config_center.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -205,6 +207,7 @@ int ConfigCenter::Load(LoadMode mode) {
       ip_direct_only_.store(true);
       clipboard_sync_enabled_.store(false);
       port_forward_mode_.store(kPortForwardModeDisabled);
+      remote_shell_mode_.store(kRemoteShellModeDisabled);
       LOG_ERROR("Cannot read existing configuration; disabling ID connections, clipboard sync, and port forwarding and restricting LAN access");
       return -1;
     }
@@ -417,6 +420,21 @@ int ConfigCenter::Load(LoadMode mode) {
       raw_port_forward_mode != clamped_port_forward_mode) {
     ini_->SetLongValue(section_, "port_forward_mode", clamped_port_forward_mode);
     persist_config_migration = true;
+  }
+  if (const char* raw_remote_shell =
+          ini_->GetValue(section_, "remote_shell_mode", nullptr);
+      raw_remote_shell != nullptr) {
+    const auto parsed = ParseRemoteShellMode(raw_remote_shell);
+    const int normalized =
+        parsed.value_or(kDefaultRemoteShellMode);
+    remote_shell_mode_.store(normalized);
+    if (!parsed.has_value() ||
+        std::string_view(raw_remote_shell) != std::to_string(normalized)) {
+      ini_->SetLongValue(section_, "remote_shell_mode", normalized);
+      persist_config_migration = true;
+    }
+  } else {
+    remote_shell_mode_.store(kDefaultRemoteShellMode);
   }
   keep_awake_ = ParseKeepAwakeMode(
                     ini_->GetValue(section_, "keep_awake",
@@ -785,6 +803,8 @@ int ConfigCenter::Save() {
 #endif
   ini_->SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
   ini_->SetLongValue(section_, "port_forward_mode", GetPortForwardMode());
+  ini_->SetLongValue(section_, "remote_shell_mode",
+                     NormalizeRemoteShellMode(remote_shell_mode_.load()));
   ini_->SetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode()));
   ini_->SetBoolValue(section_, "enable_roughtime", IsRoughtimeEnabled());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
@@ -882,6 +902,8 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
   host.SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
   host.SetBoolValue(section_, "allow_remote_update", allow_remote_update_.load());
   host.SetLongValue(section_, "port_forward_mode", GetPortForwardMode());
+  host.SetLongValue(section_, "remote_shell_mode",
+                    NormalizeRemoteShellMode(remote_shell_mode_.load()));
   host.SetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode()));
   host.SetBoolValue(section_, "enable_privacy_screen", false);
   host.SetBoolValue(section_, "save_remote_previews", false);
@@ -936,6 +958,15 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
   const int port_forward_mode = static_cast<int>(std::clamp<long>(
       host.GetLongValue(section_, "port_forward_mode", GetPortForwardMode()),
       kPortForwardModeDisabled, kPortForwardModeLan));
+  const int persisted_remote_shell_mode =
+      NormalizeRemoteShellMode(remote_shell_mode_.load());
+  int remote_shell_mode = persisted_remote_shell_mode;
+  if (const char* raw_shared_shell =
+          host.GetValue(section_, "remote_shell_mode", nullptr);
+      raw_shared_shell != nullptr) {
+    remote_shell_mode =
+        ParseRemoteShellMode(raw_shared_shell).value_or(kDefaultRemoteShellMode);
+  }
   const auto keep_awake = ParseKeepAwakeMode(
       host.GetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode())));
   MiniRtcSignalServerAddress address{};
@@ -966,7 +997,8 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
                    {"keep_awake", KeepAwakeName(*keep_awake)},
                    {"lock_on_disconnect", lock ? "true" : "false"},
                    {"allow_remote_update", allow_remote_update ? "true" : "false"},
-                   {"port_forward_mode", std::to_string(port_forward_mode)}}) != 0) {
+                   {"port_forward_mode", std::to_string(port_forward_mode)},
+                   {"remote_shell_mode", std::to_string(remote_shell_mode)}}) != 0) {
 #ifdef _WIN32
     if (old_proxy.credential != proxy.credential) RemoveProxyPassword(proxy, directory);
 #endif
@@ -993,6 +1025,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
   lock_on_disconnect_.store(lock);
   allow_remote_update_.store(allow_remote_update);
   port_forward_mode_.store(port_forward_mode);
+  remote_shell_mode_.store(remote_shell_mode);
   keep_awake_ = *keep_awake;
   return 0;
 }
@@ -1526,6 +1559,57 @@ int ConfigCenter::SetPortForwardMode(int mode) {
 int ConfigCenter::GetPortForwardMode() const {
   return std::clamp(port_forward_mode_.load(), kPortForwardModeDisabled,
                     kPortForwardModeLan);
+}
+
+std::optional<int> ConfigCenter::ParseRemoteShellMode(std::string_view name) {
+  std::string lower;
+  lower.reserve(name.size());
+  for (unsigned char ch : name) {
+    if (std::isspace(ch)) continue;
+    lower.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (lower == "disabled" || lower == "off" || lower == "0" ||
+      lower == "false") {
+    return kRemoteShellModeDisabled;
+  }
+  if (lower == "prompt" || lower == "ask" || lower == "1") {
+    return kRemoteShellModePrompt;
+  }
+  if (lower == "enabled" || lower == "on" || lower == "2" || lower == "true") {
+    return kRemoteShellModeEnabled;
+  }
+  return std::nullopt;
+}
+
+int ConfigCenter::SetRemoteShellMode(int mode) {
+  const int normalized = NormalizeRemoteShellMode(mode);
+  if (normalized == NormalizeRemoteShellMode(remote_shell_mode_.load())) {
+    return 0;
+  }
+  if (StoreValues({{"remote_shell_mode", std::to_string(normalized)}}) != 0) {
+    return -1;
+  }
+  remote_shell_mode_.store(normalized);
+  return 0;
+}
+
+int ConfigCenter::GetRemoteShellMode() const {
+  if (const char* env_value = std::getenv("CROSSDECK_REMOTE_SHELL_MODE");
+      env_value != nullptr && *env_value != '\0') {
+    if (const auto parsed = ParseRemoteShellMode(env_value);
+        parsed.has_value()) {
+      return *parsed;
+    }
+  }
+  return NormalizeRemoteShellMode(remote_shell_mode_.load());
+}
+
+bool ConfigCenter::IsRemoteShellEnabled() const {
+  return GetRemoteShellMode() != kRemoteShellModeDisabled;
+}
+
+std::string ConfigCenter::GetRemoteShellStatusSummary() const {
+  return RemoteShellModeName(GetRemoteShellMode());
 }
 
 int ConfigCenter::SetKeepAwakeMode(KeepAwakeMode mode) {

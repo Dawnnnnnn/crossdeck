@@ -51,7 +51,7 @@ struct Result {
   static Result Decode(std::string_view message);
 };
 
-enum class Operation { Status, Password, Server, Turn };
+enum class Operation { Status, Password, Server, Turn, RemoteShell };
 struct Command {
   Operation operation;
   std::string value;

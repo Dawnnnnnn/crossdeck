@@ -20,6 +20,7 @@
 #include <optional>
 #include <utility>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "function_shortcuts.h"
@@ -166,6 +167,24 @@ class ConfigCenter {
   static constexpr int kPortForwardModeLan = 2;
   static constexpr int kDefaultPortForwardMode = kPortForwardModeDisabled;
   int SetPortForwardMode(int mode);
+  static constexpr int kRemoteShellModeDisabled = 0;
+  static constexpr int kRemoteShellModePrompt = 1;
+  static constexpr int kRemoteShellModeEnabled = 2;
+  static constexpr int kDefaultRemoteShellMode = kRemoteShellModeDisabled;
+  static constexpr int NormalizeRemoteShellMode(int mode) noexcept {
+    return (mode >= kRemoteShellModeDisabled &&
+            mode <= kRemoteShellModeEnabled)
+               ? mode
+               : kDefaultRemoteShellMode;
+  }
+  static constexpr std::array kRemoteShellModeNames{"disabled", "prompt",
+                                                    "enabled"};
+  static std::optional<int> ParseRemoteShellMode(std::string_view name);
+  static const char* RemoteShellModeName(int mode) noexcept {
+    return kRemoteShellModeNames[static_cast<std::size_t>(
+        NormalizeRemoteShellMode(mode))];
+  }
+  int SetRemoteShellMode(int mode);
   int SetKeepAwakeMode(KeepAwakeMode mode);
   int SetTrustedDevicesOnly(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
@@ -291,6 +310,9 @@ class ConfigCenter {
 #endif
   bool IsLockOnDisconnect() const;
   int GetPortForwardMode() const;
+  int GetRemoteShellMode() const;
+  bool IsRemoteShellEnabled() const;
+  std::string GetRemoteShellStatusSummary() const;
   KeepAwakeMode GetKeepAwakeMode() const { return keep_awake_.load(); }
   bool IsTrustedDevicesOnly() const;
   bool IsSaveRemotePreviews() const;
@@ -404,6 +426,7 @@ class ConfigCenter {
 #endif
   std::atomic<bool> lock_on_disconnect_{false};
   std::atomic<int> port_forward_mode_{kDefaultPortForwardMode};
+  std::atomic<int> remote_shell_mode_{kDefaultRemoteShellMode};
   std::atomic<KeepAwakeMode> keep_awake_{KeepAwakeMode::ac};
   std::atomic<bool> roughtime_enabled_{false};
   std::atomic<bool> trusted_devices_only_{false};

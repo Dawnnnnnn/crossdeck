@@ -12,6 +12,7 @@
 #include <preview_subscription.h>
 #include <remote_action.h>
 #include <remote_app_protocol.h>
+#include <shell_protocol.h>
 #include <stream_names.h>
 
 namespace {
@@ -3501,6 +3502,208 @@ int main() {
             !bad.from_json(R"({"type":37,"screen_lock_status":{"locked":true,"reason":")" +
                            huge_str + R"("}})"),
         "malformed ScreenLockStatusAction payloads must be rejected");
+  }
+
+  {
+    // Remote CLI shell stream name, HostInfo extensions, and binary frame codec.
+    ok &= Expect(std::string(crossdesk::kShellStream) == "shell",
+                 "kShellStream must be \"shell\"");
+
+    // HostInfo remote shell capability & shell_only roundtrip.
+    crossdesk::RemoteAction hi = crossdesk::MakeHostInformation(
+        "shell-host", {}, false, "1.8.5", crossdesk::HostPlatform::Linux);
+    hi.i.shell_only = true;
+    hi.i.supports_remote_shell = true;
+    hi.i.remote_shell_allowed = true;
+    std::strcpy(hi.i.remote_shell_default, "bash");
+    const std::string hi_json = hi.to_json();
+    crossdesk::FreeRemoteAction(hi);
+
+    crossdesk::RemoteAction hi_decoded{};
+    ok &= Expect(hi_decoded.from_json(hi_json) &&
+                     hi_decoded.type == crossdesk::ControlType::host_infomation &&
+                     hi_decoded.i.shell_only &&
+                     hi_decoded.i.supports_remote_shell &&
+                     hi_decoded.i.remote_shell_allowed &&
+                     std::string(hi_decoded.i.remote_shell_default) == "bash",
+                 "HostInfo remote shell fields roundtrip failed");
+    crossdesk::FreeRemoteAction(hi_decoded);
+
+    // Backward compatibility: legacy HostInfo omitting remote shell keys.
+    crossdesk::RemoteAction legacy_hi = crossdesk::MakeHostInformation(
+        "legacy-host", {}, false, "1.8.0", crossdesk::HostPlatform::Windows);
+    const std::string legacy_json = legacy_hi.to_json();
+    crossdesk::FreeRemoteAction(legacy_hi);
+    ok &= Expect(legacy_json.find("shell_only") == std::string::npos &&
+                     legacy_json.find("supports_remote_shell") == std::string::npos &&
+                     legacy_json.find("remote_shell_allowed") == std::string::npos &&
+                     legacy_json.find("remote_shell_default") == std::string::npos,
+                 "default false/empty remote shell fields should be omitted on wire");
+
+    // Shell protocol mode parsing & string conversion.
+    using namespace crossdesk::shell_protocol;
+    ok &= Expect(ParseRemoteShellMode("disabled") == RemoteShellMode::Disabled &&
+                     ParseRemoteShellMode("OFF") == RemoteShellMode::Disabled &&
+                     ParseRemoteShellMode("0") == RemoteShellMode::Disabled &&
+                     ParseRemoteShellMode("prompt") == RemoteShellMode::Prompt &&
+                     ParseRemoteShellMode("1") == RemoteShellMode::Prompt &&
+                     ParseRemoteShellMode("enabled") == RemoteShellMode::Enabled &&
+                     ParseRemoteShellMode("2") == RemoteShellMode::Enabled &&
+                     !ParseRemoteShellMode("invalid").has_value() &&
+                     std::string(RemoteShellModeName(RemoteShellMode::Disabled)) == "disabled" &&
+                     std::string(RemoteShellModeName(RemoteShellMode::Prompt)) == "prompt" &&
+                     std::string(RemoteShellModeName(RemoteShellMode::Enabled)) == "enabled",
+                 "RemoteShellMode parse/format mismatch");
+
+    // Open roundtrip.
+    OpenRequest open_req{};
+    open_req.shell = "zsh";
+    open_req.cwd = "/tmp";
+    open_req.term = "xterm-256color";
+    open_req.cols = 120;
+    open_req.rows = 40;
+    open_req.login = true;
+    const auto open_wire = EncodeOpen(7, open_req);
+    FrameView fv{};
+    OpenRequest open_out{};
+    ok &= Expect(DecodeFrame(open_wire.data(), open_wire.size(), &fv) &&
+                     fv.header.type == FrameType::Open &&
+                     fv.header.session_id == 7 &&
+                     DecodeOpen(fv, &open_out) &&
+                     open_out.shell == "zsh" && open_out.cwd == "/tmp" &&
+                     open_out.term == "xterm-256color" &&
+                     open_out.cols == 120 && open_out.rows == 40 &&
+                     open_out.login,
+                 "shell_protocol Open roundtrip failed");
+
+    // Opened roundtrip.
+    OpenedResponse opened_resp{};
+    opened_resp.shell = "bash";
+    opened_resp.shell_path = "/bin/bash";
+    opened_resp.pid = 4321;
+    opened_resp.platform = "linux";
+    opened_resp.pty = true;
+    opened_resp.cols = 120;
+    opened_resp.rows = 40;
+    const auto opened_wire = EncodeOpened(7, opened_resp);
+    OpenedResponse opened_out{};
+    ok &= Expect(DecodeFrame(opened_wire.data(), opened_wire.size(), &fv) &&
+                     DecodeOpened(fv, &opened_out) &&
+                     opened_out.shell == "bash" &&
+                     opened_out.shell_path == "/bin/bash" &&
+                     opened_out.pid == 4321 &&
+                     opened_out.platform == "linux" &&
+                     opened_out.pty &&
+                     opened_out.cols == 120 && opened_out.rows == 40,
+                 "shell_protocol Opened roundtrip failed");
+
+    // Exec roundtrip.
+    ExecRequest exec_req{};
+    exec_req.command = "uname -a";
+    exec_req.args = {"-s", "-r"};
+    exec_req.shell = "sh";
+    exec_req.cwd = "/var/tmp";
+    exec_req.timeout_sec = 30;
+    const auto exec_wire = EncodeExec(9, exec_req);
+    ExecRequest exec_out{};
+    ok &= Expect(DecodeFrame(exec_wire.data(), exec_wire.size(), &fv) &&
+                     DecodeExec(fv, &exec_out) &&
+                     exec_out.command == "uname -a" &&
+                     exec_out.args.size() == 2 && exec_out.args[0] == "-s" &&
+                     exec_out.shell == "sh" && exec_out.cwd == "/var/tmp" &&
+                     exec_out.timeout_sec == 30,
+                 "shell_protocol Exec roundtrip failed");
+
+    // Raw binary Stdin/Stdout/Stderr frames with NUL & high bytes + EOF flag.
+    const char raw_bytes[] = {'A', '\0', '\x03', '\x7f', '\x1b', '[', '3', '1', 'm'};
+    const auto stdin_wire = EncodeStdin(7, raw_bytes, sizeof(raw_bytes), true);
+    ok &= Expect(DecodeFrame(stdin_wire.data(), stdin_wire.size(), &fv) &&
+                     fv.header.type == FrameType::Stdin &&
+                     fv.header.session_id == 7 &&
+                     (fv.header.flags & kFlagEof) != 0 &&
+                     fv.payload_size == sizeof(raw_bytes) &&
+                     std::memcmp(fv.payload, raw_bytes, sizeof(raw_bytes)) == 0,
+                 "shell_protocol Stdin raw binary roundtrip failed");
+    const auto stdout_wire = EncodeStdout(7, raw_bytes, sizeof(raw_bytes), false);
+    ok &= Expect(DecodeFrame(stdout_wire.data(), stdout_wire.size(), &fv) &&
+                     fv.header.type == FrameType::Stdout &&
+                     fv.header.flags == kFlagNone &&
+                     fv.payload_size == sizeof(raw_bytes),
+                 "shell_protocol Stdout roundtrip failed");
+    const auto stderr_wire = EncodeStderr(7, "err", 3, true);
+    ok &= Expect(DecodeFrame(stderr_wire.data(), stderr_wire.size(), &fv) &&
+                     fv.header.type == FrameType::Stderr &&
+                     (fv.header.flags & kFlagEof) != 0 &&
+                     fv.payload_size == 3 &&
+                     std::string_view(fv.payload, fv.payload_size) == "err",
+                 "shell_protocol Stderr roundtrip failed");
+
+    // Resize, Signal, Exit, Close, Error, WindowUpdate roundtrips.
+    const auto resize_wire = EncodeResize(7, 132, 43);
+    ResizeRequest resize_out{};
+    ok &= Expect(DecodeFrame(resize_wire.data(), resize_wire.size(), &fv) &&
+                     DecodeResize(fv, &resize_out) &&
+                     resize_out.cols == 132 && resize_out.rows == 43,
+                 "shell_protocol Resize roundtrip failed");
+
+    const auto sig_wire = EncodeSignal(7, "SIGINT");
+    SignalRequest sig_out{};
+    ok &= Expect(DecodeFrame(sig_wire.data(), sig_wire.size(), &fv) &&
+                     DecodeSignal(fv, &sig_out) && sig_out.signal == "SIGINT",
+                 "shell_protocol Signal roundtrip failed");
+
+    const auto exit_wire = EncodeExit(7, ExitEvent{124, "SIGKILL", true});
+    ExitEvent exit_out{};
+    ok &= Expect(DecodeFrame(exit_wire.data(), exit_wire.size(), &fv) &&
+                     DecodeExit(fv, &exit_out) &&
+                     exit_out.exit_code == 124 &&
+                     exit_out.signal == "SIGKILL" && exit_out.timed_out,
+                 "shell_protocol Exit roundtrip failed");
+
+    const auto close_wire = EncodeClose(7, "peer_disconnected");
+    CloseRequest close_out{};
+    ok &= Expect(DecodeFrame(close_wire.data(), close_wire.size(), &fv) &&
+                     DecodeClose(fv, &close_out) &&
+                     close_out.reason == "peer_disconnected",
+                 "shell_protocol Close roundtrip failed");
+
+    const auto err_wire =
+        EncodeError(7, kErrorLocalSystemForbidden, "No SYSTEM shell");
+    ErrorEvent err_out{};
+    ok &= Expect(DecodeFrame(err_wire.data(), err_wire.size(), &fv) &&
+                     DecodeError(fv, &err_out) &&
+                     err_out.code == kErrorLocalSystemForbidden &&
+                     err_out.message == "No SYSTEM shell",
+                 "shell_protocol Error roundtrip failed");
+
+    const auto wu_wire = EncodeWindowUpdate(7, 65536);
+    WindowUpdateEvent wu_out{};
+    ok &= Expect(DecodeFrame(wu_wire.data(), wu_wire.size(), &fv) &&
+                     DecodeWindowUpdate(fv, &wu_out) && wu_out.bytes == 65536,
+                 "shell_protocol WindowUpdate roundtrip failed");
+
+    // Malformed & out-of-bounds frame rejection.
+    auto bad_magic = resize_wire;
+    bad_magic[0] = 'X';
+    auto bad_ver = resize_wire;
+    bad_ver[2] = 99;
+    auto bad_type = resize_wire;
+    bad_type[3] = 0xFF;
+    auto bad_flags = resize_wire;
+    bad_flags[8] = 0x01;
+    auto truncated = resize_wire;
+    truncated.pop_back();
+    ok &= Expect(!DecodeFrame(bad_magic.data(), bad_magic.size(), &fv) &&
+                     !DecodeFrame(bad_ver.data(), bad_ver.size(), &fv) &&
+                     !DecodeFrame(bad_type.data(), bad_type.size(), &fv) &&
+                     !DecodeFrame(bad_flags.data(), bad_flags.size(), &fv) &&
+                     !DecodeFrame(truncated.data(), truncated.size(), &fv) &&
+                     EncodeFrame(FrameType::Stdin, 1, 0, "x",
+                                 kMaxPayloadBytes + 1)
+                         .empty() &&
+                     EncodeSignal(1, "SIGBOGUS").empty() &&
+                     EncodeOpen(0, open_req).empty(),
+                 "malformed shell_protocol frames must be rejected");
   }
   return ok ? 0 : 1;
 }

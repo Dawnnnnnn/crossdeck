@@ -1053,6 +1053,19 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.port_forward_lan_allowed =
       pf_mode >= ConfigCenter::kPortForwardModeLan;
   action.i.port_forward_version = static_cast<int>(port_forward::kProtocolVersion);
+  const auto shell_caps = shell_runtime_.QueryHostCapabilities();
+  const int shell_mode = config_center_
+                             ? config_center_->GetRemoteShellMode()
+                             : ConfigCenter::kDefaultRemoteShellMode;
+  action.i.supports_remote_shell = shell_caps.supported;
+  action.i.remote_shell_allowed =
+      shell_caps.supported && !shell_runtime_.IsLocalSystemBlocked() &&
+      shell_mode != ConfigCenter::kRemoteShellModeDisabled;
+  if (!shell_caps.default_shell.empty() &&
+      shell_caps.default_shell.size() < sizeof(action.i.remote_shell_default)) {
+    std::memcpy(action.i.remote_shell_default, shell_caps.default_shell.c_str(),
+                shell_caps.default_shell.size() + 1);
+  }
   action.i.supports_remote_app = SupportsRemoteApp();
   action.i.remote_app_only = false;
   action.i.remote_app_version =
@@ -1200,6 +1213,26 @@ void GuiRuntime::SendHostInformation(const std::string& id, nlohmann::json infor
         pf_mode >= ConfigCenter::kPortForwardModeLan;
     host["port_forward_version"] =
         static_cast<int>(port_forward::kProtocolVersion);
+    const auto shell_caps = shell_runtime_.QueryHostCapabilities();
+    const int shell_mode = config_center_
+                               ? config_center_->GetRemoteShellMode()
+                               : ConfigCenter::kDefaultRemoteShellMode;
+    if (shell_caps.supported) {
+      host["supports_remote_shell"] = true;
+      if (!shell_runtime_.IsLocalSystemBlocked() &&
+          shell_mode != ConfigCenter::kRemoteShellModeDisabled) {
+        host["remote_shell_allowed"] = true;
+      } else {
+        host.erase("remote_shell_allowed");
+      }
+      if (!shell_caps.default_shell.empty()) {
+        host["remote_shell_default"] = shell_caps.default_shell;
+      }
+    } else {
+      host.erase("supports_remote_shell");
+      host.erase("remote_shell_allowed");
+      host.erase("remote_shell_default");
+    }
     const bool remote_app_supported = SupportsRemoteApp();
     host["supports_remote_app"] = remote_app_supported;
     if (remote_app_supported) {
