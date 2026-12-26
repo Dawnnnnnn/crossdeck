@@ -246,9 +246,20 @@ bool TestConfigCenterRemoteShellPolicy() {
     ok &= Expect(cfg.GetRemoteShellMode() == ConfigCenter::kRemoteShellModePrompt &&
                      cfg.GetRemoteShellStatusSummary() == "prompt",
                  "CROSSDECK_REMOTE_SHELL_MODE=prompt env override failed");
+    // Explicit non-empty invalid env must fail-closed to Disabled even when
+    // persisted mode is Enabled.
+    ok &= Expect(cfg.SetRemoteShellMode(ConfigCenter::kRemoteShellModeEnabled) == 0,
+                 "SetRemoteShellMode(Enabled) must succeed");
+    SetEnvVar("CROSSDECK_REMOTE_SHELL_MODE", "bogus_env_mode");
+    ok &= Expect(cfg.GetRemoteShellMode() == ConfigCenter::kRemoteShellModeDisabled &&
+                     !cfg.IsRemoteShellEnabled() &&
+                     cfg.GetRemoteShellStatusSummary() == "disabled",
+                 "invalid non-empty CROSSDECK_REMOTE_SHELL_MODE must fail-closed to disabled");
     SetEnvVar("CROSSDECK_REMOTE_SHELL_MODE", nullptr);
-    ok &= Expect(cfg.GetRemoteShellMode() == ConfigCenter::kRemoteShellModeDisabled,
+    ok &= Expect(cfg.GetRemoteShellMode() == ConfigCenter::kRemoteShellModeEnabled,
                  "clearing CROSSDECK_REMOTE_SHELL_MODE must restore persisted mode");
+    ok &= Expect(cfg.SetRemoteShellMode(ConfigCenter::kRemoteShellModeDisabled) == 0,
+                 "reset remote_shell_mode back to Disabled");
   }
 
   std::filesystem::remove_all(root, ec);
@@ -855,6 +866,130 @@ bool TestBackpressureNoByteLossAndIdleTimeout() {
   rt.Shutdown();
   return ok;
 }
+
+bool TestConcurrencyDeadlockFreeAndDetachedDestructionSafety() {
+  bool ok = true;
+
+  // 1. P0 #2 regression: DetachPeerForCleanup closure executed off-thread AFTER
+  //    ShellRuntime has already been destroyed must never UAF.
+  {
+    FrameCollector collector;
+    std::function<void()> detached_cleanup;
+    pid_t shell_pid = 0;
+    {
+      auto rt = std::make_unique<ShellRuntime>(
+          [&](const std::string& id, const char* data, std::size_t size) {
+            collector.Push(id, data, size);
+            return 0;
+          });
+      rt->SetHostPolicy(RemoteShellMode::Enabled);
+
+      OpenRequest open_req{};
+      open_req.shell = "bash";
+      open_req.login = false;
+      const auto w = EncodeOpen(500, open_req);
+      rt->OnHostFrame("peer-detached-uaf", w.data(), w.size());
+      ok &= Expect(collector.WaitUntil(
+                       [](const auto& fs) {
+                         for (const auto& f : fs) {
+                           if (f.header.session_id == 500 &&
+                               f.header.type == FrameType::Opened) {
+                             return true;
+                           }
+                         }
+                         return false;
+                       },
+                       3000),
+                   "detached UAF test PTY must open");
+      for (const auto& f : collector.Snapshot()) {
+        if (f.header.session_id == 500 && f.header.type == FrameType::Opened) {
+          FrameView fv{f.header, f.payload.data(), f.payload.size()};
+          OpenedResponse resp{};
+          if (DecodeOpened(fv, &resp)) shell_pid = static_cast<pid_t>(resp.pid);
+        }
+      }
+      ok &= Expect(shell_pid > 0, "detached UAF test shell_pid must be positive");
+
+      detached_cleanup =
+          rt->DetachPeerForCleanup("peer-detached-uaf", "peer_disconnected");
+      ok &= Expect(static_cast<bool>(detached_cleanup),
+                   "DetachPeerForCleanup must return cleanup closure");
+      // Destroy ShellRuntime BEFORE invoking detached_cleanup!
+      rt.reset();
+    }
+
+    std::thread cleanup_thread([fn = std::move(detached_cleanup)]() { fn(); });
+    cleanup_thread.join();
+
+    bool dead = false;
+    for (int i = 0; i < 60; ++i) {
+      if (::kill(shell_pid, 0) != 0 && errno == ESRCH) {
+        dead = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ok &= Expect(dead, "detached PTY process must be reaped after runtime destruction");
+  }
+
+  // 2. P0 #1 & P0 #3 regression: concurrent Open/Exec slot contention and
+  //    duplicate session IDs racing with DisconnectAll/DetachPeerForCleanup must
+  //    never self-deadlock on mutex_, race on NativeShellProcess, or leak sessions.
+  {
+    FrameCollector collector;
+    ShellRuntime rt([&](const std::string& id, const char* data, std::size_t size) {
+      collector.Push(id, data, size);
+      return 0;
+    });
+    rt.SetHostPolicy(RemoteShellMode::Enabled);
+    rt.SetMaxSessionsPerPeer(2);
+
+    std::atomic<bool> stop{false};
+    std::thread opener_a([&]() {
+      for (uint32_t i = 0; i < 6; ++i) {
+        OpenRequest req{};
+        req.shell = "sh";
+        req.login = false;
+        const auto w = EncodeOpen(1 + (i % 3), req);
+        rt.OnHostFrame("peer-race", w.data(), w.size());
+      }
+    });
+    std::thread opener_b([&]() {
+      for (uint32_t i = 0; i < 6; ++i) {
+        ExecRequest req{};
+        req.shell = "sh";
+        req.command = "echo RACE_OK";
+        req.timeout_sec = 5;
+        const auto w = EncodeExec(1 + (i % 3), req);
+        rt.OnHostFrame("peer-race", w.data(), w.size());
+      }
+    });
+    std::thread closer([&]() {
+      std::vector<std::thread> bg;
+      while (!stop.load(std::memory_order_acquire)) {
+        if (auto fn = rt.DetachPeerForCleanup("peer-race", "peer_disconnected")) {
+          bg.emplace_back([f = std::move(fn)]() { f(); });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      for (auto& t : bg) {
+        if (t.joinable()) t.join();
+      }
+    });
+
+    opener_a.join();
+    opener_b.join();
+    stop.store(true, std::memory_order_release);
+    closer.join();
+
+    rt.DisconnectAll("race_done");
+    ok &= Expect(rt.ActiveSessionCount() == 0,
+                 "ActiveSessionCount must be 0 after concurrent open/close race");
+    rt.Shutdown();
+  }
+
+  return ok;
+}
 #endif  // defined(__linux__) && !defined(__ANDROID__)
 
 }  // namespace
@@ -868,6 +1003,7 @@ int main() {
   ok &= TestLinuxExecSeparatedStreamsAndTimeout();
   ok &= TestLinuxDisconnectProcessGroupReaping();
   ok &= TestBackpressureNoByteLossAndIdleTimeout();
+  ok &= TestConcurrencyDeadlockFreeAndDetachedDestructionSafety();
 #endif
   if (!ok) {
     std::cerr << "remote_shell_test FAILED\n";

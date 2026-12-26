@@ -20,6 +20,10 @@
 #include <termios.h>
 #include <unistd.h>
 
+extern "C" {
+extern char** environ;
+}
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -376,6 +380,43 @@ class NativeShellProcess {
     const std::string argv0 =
         options.login ? ("-" + resolved->name) : resolved->name;
 
+    // Pre-build argv and merged envp BEFORE fork() so the child stays strictly
+    // async-signal-safe (zero heap allocation / setenv after fork() in a
+    // multithreaded GUI process).
+    std::vector<char> arg0_buf(argv0.begin(), argv0.end());
+    arg0_buf.push_back('\0');
+    char* const exec_argv[] = {arg0_buf.data(), nullptr};
+
+    std::vector<std::string> env_storage;
+    bool has_home = false;
+    if (::environ != nullptr) {
+      for (char** ep = ::environ; *ep != nullptr; ++ep) {
+        const std::string_view kv(*ep);
+        const std::size_t eq = kv.find('=');
+        const std::string_view key =
+            (eq == std::string_view::npos) ? kv : kv.substr(0, eq);
+        if (key == "TERM" || key == "COLORTERM" || key == "SHELL") {
+          continue;
+        }
+        if (key == "HOME") {
+          has_home = true;
+        }
+        env_storage.emplace_back(*ep);
+      }
+    }
+    env_storage.push_back("TERM=" + term_val);
+    env_storage.push_back("COLORTERM=truecolor");
+    env_storage.push_back("SHELL=" + resolved->path);
+    if (!has_home && !home_dir.empty()) {
+      env_storage.push_back("HOME=" + home_dir);
+    }
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& kv : env_storage) {
+      envp.push_back(kv.data());
+    }
+    envp.push_back(nullptr);
+
     const pid_t child = ::fork();
     if (child < 0) {
       ::close(master_fd);
@@ -434,17 +475,7 @@ class NativeShellProcess {
         }
       }
 
-      ::setenv("TERM", term_val.c_str(), 1);
-      ::setenv("COLORTERM", "truecolor", 1);
-      ::setenv("SHELL", resolved->path.c_str(), 1);
-      if (!home_dir.empty()) {
-        ::setenv("HOME", home_dir.c_str(), 0);
-      }
-
-      std::vector<char> arg0_buf(argv0.begin(), argv0.end());
-      arg0_buf.push_back('\0');
-      char* const exec_argv[] = {arg0_buf.data(), nullptr};
-      ::execv(resolved->path.c_str(), exec_argv);
+      ::execve(resolved->path.c_str(), exec_argv, envp.data());
       const int e = errno;
       (void)::write(err_pipe[1], &e, sizeof(e));
       ::_exit(127);
@@ -757,6 +788,7 @@ class NativeShellProcess {
         worker_.join();
       }
     }
+    running_.store(false, std::memory_order_release);
     CloseAllFds();
   }
 
@@ -792,6 +824,8 @@ class NativeShellProcess {
   }
 
   void CloseAllFds() {
+    running_.store(false, std::memory_order_release);
+    std::lock_guard write_lock(write_mutex_);
     std::lock_guard lock(fd_mutex_);
     auto close_fd = [](int& fd) {
       if (fd >= 0) {

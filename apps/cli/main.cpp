@@ -1,10 +1,10 @@
 #ifndef ASIO_STANDALONE
 #define ASIO_STANDALONE
 #endif
+#include "tunnel_command.h"
 #include "connect_command.h"
 #include "probe_command.h"
 #include "shell_command.h"
-#include "tunnel_command.h"
 #include "secure_wipe.h"
 #include "terminal_io.h"
 #include "agent.h"

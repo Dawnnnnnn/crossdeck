@@ -743,8 +743,13 @@ inline std::string ReadPasswordFromFd(int fd) {
       return secret;
     }
     if (n < 0) {
-      if (errno == EINTR)
+#ifdef EWOULDBLOCK
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
         continue;
+#else
+      if (errno == EINTR || errno == EAGAIN)
+        continue;
+#endif
       throw std::runtime_error("credential read failed");
     }
     if (c == '\n') {
@@ -844,6 +849,22 @@ inline int RunProbeCommand(const std::vector<std::string> &args,
         !*normalized) {
       throw std::invalid_argument("invalid network proxy address");
     }
+    if (!options.proxy_username.empty() || !options.proxy_password.empty()) {
+      if (options.network_proxy.empty()) {
+        throw std::invalid_argument(
+            "proxy credentials are scoped to CROSSDECK_NETWORK_PROXY / "
+            "CROSSDESK_NETWORK_PROXY");
+      }
+      char original[MiniRtcSignalingProxyCapacity]{};
+      if (MiniRtcNormalizeNetworkProxy(
+              options.network_proxy.data(), options.network_proxy.size(),
+              original, sizeof(original)) != 0 ||
+          std::string_view(original) != normalized) {
+        throw std::invalid_argument(
+            "proxy credentials are scoped to CROSSDECK_NETWORK_PROXY / "
+            "CROSSDESK_NETWORK_PROXY");
+      }
+    }
     options.network_proxy = normalized;
   }
   if (options.log_directory.empty())
@@ -856,6 +877,9 @@ inline int RunProbeCommand(const std::vector<std::string> &args,
   options.target_fps = opts.target_fps;
   options.fps = opts.target_fps;
   options.display = opts.display;
+  options.preview_width = 3840;
+  options.preview_height = 2160;
+  options.max_bitrate_bps = 12000000;
 
   std::string password = ResolveProbePassword(opts);
   ScopedStringWipe password_wipe(password);

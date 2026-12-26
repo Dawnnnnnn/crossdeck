@@ -101,7 +101,10 @@ GuiRuntime::GuiRuntime()
   });
   shell_runtime_.SetPromptAuthorizer(
       [this](const std::string& remote_id, uint32_t, bool) {
-        return VerifiedController(remote_id).has_value();
+        std::lock_guard lock(controller_trust_mutex_);
+        const auto it = controller_trust_.find(remote_id);
+        return it != controller_trust_.end() &&
+               it->second.IsTrusted(trusted_devices_.get());
       });
 }
 

@@ -486,8 +486,27 @@ inline bool IsExecutableFile(const std::string &path) {
 inline std::string LocateDesktopBinary(const ConnectCliOptions &opts,
                                        const char *argv0) {
   auto env_str = [](const char *k) -> std::string {
+#ifdef _WIN32
+    int wkey_len = MultiByteToWideChar(CP_UTF8, 0, k, -1, nullptr, 0);
+    if (wkey_len <= 0)
+      return {};
+    std::wstring wkey(static_cast<std::size_t>(wkey_len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, k, -1, wkey.data(), wkey_len);
+    const wchar_t *wv = _wgetenv(wkey.c_str());
+    if (!wv || !*wv)
+      return {};
+    int u8len = WideCharToMultiByte(CP_UTF8, 0, wv, -1, nullptr, 0, nullptr,
+                                    nullptr);
+    if (u8len <= 1)
+      return {};
+    std::string out(static_cast<std::size_t>(u8len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wv, -1, out.data(), u8len, nullptr,
+                        nullptr);
+    return out;
+#else
     const char *v = std::getenv(k);
     return v ? v : "";
+#endif
   };
   std::string override_bin =
       opts.desktop_bin.has_value() ? *opts.desktop_bin : env_str("CROSSDECK_DESKTOP_BIN");
@@ -522,8 +541,13 @@ inline std::optional<std::string> ReadOptionalGuiPassword(
         return secret;
       }
       if (n < 0) {
-        if (errno == EINTR)
+#ifdef EWOULDBLOCK
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
           continue;
+#else
+        if (errno == EINTR || errno == EAGAIN)
+          continue;
+#endif
         throw std::runtime_error("credential read failed");
       }
       if (c == '\n') {
@@ -602,7 +626,10 @@ inline int LaunchDesktopGuiConnect(const ConnectCliOptions &opts,
       std::cerr << "crossdeck-cli: failed to create password pipe\n";
       return 1;
     }
-    SetHandleInformation(write_pipe, HANDLE_FLAG_INHERIT, 0);
+    if (!SetHandleInformation(write_pipe, HANDLE_FLAG_INHERIT, 0)) {
+      std::cerr << "crossdeck-cli: failed to configure password pipe handle\n";
+      return 1;
+    }
     fd_arg = std::to_string(reinterpret_cast<uintptr_t>(read_pipe));
     inherit_handles = TRUE;
   }
@@ -611,15 +638,66 @@ inline int LaunchDesktopGuiConnect(const ConnectCliOptions &opts,
   const std::string cmd_utf8 = BuildWindowsCommandLine(argv_vec);
   int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd_utf8.data(),
                                  static_cast<int>(cmd_utf8.size()), nullptr, 0);
+  if (wlen <= 0) {
+    std::cerr << "crossdeck-cli: failed to encode desktop command line\n";
+    return 1;
+  }
   std::wstring cmd_wide(static_cast<std::size_t>(wlen) + 1, L'\0');
   MultiByteToWideChar(CP_UTF8, 0, cmd_utf8.data(),
                       static_cast<int>(cmd_utf8.size()), cmd_wide.data(), wlen);
 
+  struct ScopedWindowsPasswordEnvScrub {
+    struct SavedVar {
+      const wchar_t *name = nullptr;
+      bool had_value = false;
+      std::wstring value;
+    };
+    SavedVar vars[2] = {{L"CROSSDECK_PASSWORD", false, {}},
+                        {L"CROSSDESK_PASSWORD", false, {}}};
+    bool active = false;
+
+    explicit ScopedWindowsPasswordEnvScrub(bool enable) : active(enable) {
+      if (!active) return;
+      for (auto &v : vars) {
+        const DWORD needed = GetEnvironmentVariableW(v.name, nullptr, 0);
+        if (needed > 0) {
+          v.value.resize(needed, L'\0');
+          const DWORD got =
+              GetEnvironmentVariableW(v.name, v.value.data(), needed);
+          if (got > 0 && got < needed) {
+            v.value.resize(got);
+            v.had_value = true;
+          } else {
+            v.value.clear();
+          }
+        }
+        SetEnvironmentVariableW(v.name, nullptr);
+      }
+    }
+    ~ScopedWindowsPasswordEnvScrub() {
+      if (!active) return;
+      for (auto &v : vars) {
+        if (v.had_value) {
+          SetEnvironmentVariableW(v.name, v.value.c_str());
+        }
+        if (!v.value.empty()) {
+          SecureZeroMemory(v.value.data(), v.value.size() * sizeof(wchar_t));
+          v.value.clear();
+        }
+      }
+    }
+  };
+
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
-  if (!CreateProcessW(nullptr, cmd_wide.data(), nullptr, nullptr,
-                      inherit_handles, 0, nullptr, nullptr, &si, &pi)) {
+  BOOL launched = FALSE;
+  {
+    ScopedWindowsPasswordEnvScrub scrub(fd_arg.has_value());
+    launched = CreateProcessW(nullptr, cmd_wide.data(), nullptr, nullptr,
+                              inherit_handles, 0, nullptr, nullptr, &si, &pi);
+  }
+  if (!launched) {
     std::cerr << "crossdeck-cli: failed to launch CrossDeck desktop ("
               << GetLastError() << ")\n";
     return 1;

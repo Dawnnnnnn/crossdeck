@@ -41,6 +41,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -600,6 +601,17 @@ public:
     return !tx_queue_.empty();
   }
 
+  bool CanAcceptTx(std::size_t payload_bytes) const {
+    using namespace crossdesk::shell_protocol;
+    const std::size_t frames =
+        payload_bytes == 0
+            ? 1
+            : ((payload_bytes + kMaxPayloadBytes - 1) / kMaxPayloadBytes);
+    const std::size_t wire_bytes = payload_bytes + frames * kFrameHeaderSize;
+    std::lock_guard lock(tx_mutex_);
+    return tx_queued_bytes_ + wire_bytes <= kMaxTxQueueBytes;
+  }
+
   uint64_t WouldBlockCount() const {
     std::lock_guard lock(tx_mutex_);
     return would_block_count_;
@@ -773,6 +785,10 @@ public:
   bool IsClosed() const {
     std::lock_guard lock(state_mutex_);
     return closed_;
+  }
+  std::string CloseReason() const {
+    std::lock_guard lock(state_mutex_);
+    return close_reason_;
   }
   bool IsDone() const {
     std::lock_guard lock(state_mutex_);
@@ -1050,11 +1066,19 @@ public:
 #else
     pollfd p{input_fd_, POLLIN, 0};
     const int pr = ::poll(&p, 1, timeout_ms);
-    if (pr <= 0) return -1;
+    if (pr < 0) {
+      if (errno == EINTR) return -1;
+      return 0;
+    }
+    if (pr == 0) return -1;
+    if (p.revents & POLLNVAL) return 0;
     if (p.revents & (POLLIN | POLLHUP | POLLERR)) {
       const auto n = ::read(input_fd_, buf, cap);
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-        return -1;
+      if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+          return -1;
+        return 0;
+      }
       return n;
     }
     return -1;
@@ -1139,7 +1163,11 @@ inline std::string ReadShellPasswordFd(int fd) {
       return secret;
     }
     if (n < 0) {
-      if (errno == EINTR) continue;
+#ifdef EWOULDBLOCK
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+#else
+      if (errno == EINTR || errno == EAGAIN) continue;
+#endif
       throw std::runtime_error("credential read failed");
     }
     if (c == '\n') {
@@ -1241,6 +1269,22 @@ inline void ApplyCommonShellSessionOptions(
                                      sizeof(normalized)) != 0 ||
         !*normalized) {
       throw std::invalid_argument("invalid network proxy address");
+    }
+    if (!options.proxy_username.empty() || !options.proxy_password.empty()) {
+      if (options.network_proxy.empty()) {
+        throw std::invalid_argument(
+            "proxy credentials are scoped to CROSSDECK_NETWORK_PROXY / "
+            "CROSSDESK_NETWORK_PROXY");
+      }
+      char original[MiniRtcSignalingProxyCapacity]{};
+      if (MiniRtcNormalizeNetworkProxy(
+              options.network_proxy.data(), options.network_proxy.size(),
+              original, sizeof(original)) != 0 ||
+          std::string_view(original) != normalized) {
+        throw std::invalid_argument(
+            "proxy credentials are scoped to CROSSDECK_NETWORK_PROXY / "
+            "CROSSDESK_NETWORK_PROXY");
+      }
     }
     options.network_proxy = normalized;
   }
@@ -1393,6 +1437,10 @@ inline int RunShellCommand(const std::vector<std::string> &args,
     }
 
     if (!local_eof) {
+      if (!engine.CanAcceptTx(read_buf.size())) {
+        session.WaitForEvents(std::chrono::milliseconds(5));
+        continue;
+      }
       const auto n = tty.ReadInput(read_buf.data(), read_buf.size(), 10);
       if (n > 0) {
         const auto filtered = escape_filter.Process(
@@ -1442,9 +1490,14 @@ inline int RunShellCommand(const std::vector<std::string> &args,
     const auto ev = engine.ExitInfo();
     return ev.exit_code;
   }
-  if (session.Finished() && !session.Error().empty()) {
+  if ((session.Finished() || engine.IsClosed()) && !engine.HasExited()) {
+    const std::string reason =
+        !session.Error().empty()
+            ? session.Error()
+            : (!engine.CloseReason().empty() ? engine.CloseReason()
+                                             : "closed_by_remote");
     stdio.WriteErrLine("crossdeck-cli: remote shell disconnected: " +
-                       SafeText(session.Error()));
+                       SafeText(reason));
     return 255;
   }
   return 0;
@@ -1602,8 +1655,15 @@ inline int RunExecCommand(const std::vector<std::string> &args,
 
   const auto ev = engine.ExitInfo();
   const bool timed_out = ev.timed_out || local_timed_out;
+  const bool disconnected = !engine.HasExited() && !timed_out;
   const int exit_code =
-      timed_out && ev.exit_code == 0 ? 124 : ev.exit_code;
+      disconnected ? 255
+                   : (timed_out && ev.exit_code == 0 ? 124 : ev.exit_code);
+  const std::string disconnect_reason =
+      !session.Error().empty()
+          ? session.Error()
+          : (!engine.CloseReason().empty() ? engine.CloseReason()
+                                           : "disconnected");
 
   if (opts.json_output) {
     json out = {
@@ -1614,13 +1674,13 @@ inline int RunExecCommand(const std::vector<std::string> &args,
         {"elapsed_ms", elapsed_ms},
     };
     if (!ev.signal.empty()) out["signal"] = ev.signal;
+    if (disconnected) out["error"] = SafeText(disconnect_reason);
     const std::string line =
         out.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
     WriteAllShellFd(stdio.out_fd, line.data(), line.size());
-  } else if (session.Finished() && !engine.HasExited()) {
+  } else if (disconnected) {
     stdio.WriteErrLine("crossdeck-cli: remote exec disconnected: " +
-                       SafeText(session.Error()));
-    return 255;
+                       SafeText(disconnect_reason));
   }
   return exit_code;
 }

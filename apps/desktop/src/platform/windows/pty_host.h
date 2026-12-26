@@ -701,6 +701,7 @@ class NativeShellProcess {
         stderr_thread_.join();
       }
     }
+    running_.store(false, std::memory_order_release);
     CloseAllHandles();
   }
 
@@ -728,7 +729,6 @@ class NativeShellProcess {
     if (process_handle_) {
       ::TerminateProcess(process_handle_, exit_code);
     }
-    detail::SafeCloseHandle(stdin_write_);
   }
 
   void ClosePseudoConsoleIfOpen() {
@@ -745,7 +745,9 @@ class NativeShellProcess {
   }
 
   void CloseAllHandles() {
+    running_.store(false, std::memory_order_release);
     ClosePseudoConsoleIfOpen();
+    std::lock_guard write_lock(write_mutex_);
     std::lock_guard lock(handle_mutex_);
     detail::SafeCloseHandle(stdin_write_);
     detail::SafeCloseHandle(stdout_read_);
@@ -764,7 +766,8 @@ class NativeShellProcess {
     char buf[16 * 1024];
     while (pipe) {
       DWORD read_bytes = 0;
-      const BOOL ok = ::ReadFile(pipe, buf, sizeof(buf), &read_bytes, nullptr);
+      const BOOL ok = ::ReadFile(pipe, buf, static_cast<DWORD>(sizeof(buf)),
+                                 &read_bytes, nullptr);
       if (!ok || read_bytes == 0) break;
       if (is_err) {
         if (callbacks_.on_stderr) {

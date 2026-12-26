@@ -1594,12 +1594,22 @@ int ConfigCenter::SetRemoteShellMode(int mode) {
 }
 
 int ConfigCenter::GetRemoteShellMode() const {
-  if (const char* env_value = std::getenv("CROSSDECK_REMOTE_SHELL_MODE");
-      env_value != nullptr && *env_value != '\0') {
-    if (const auto parsed = ParseRemoteShellMode(env_value);
-        parsed.has_value()) {
-      return *parsed;
-    }
+  std::string env_value;
+#if defined(_WIN32)
+  char* raw_env = nullptr;
+  if (_dupenv_s(&raw_env, nullptr, "CROSSDECK_REMOTE_SHELL_MODE") == 0 &&
+      raw_env != nullptr) {
+    env_value.assign(raw_env);
+    std::free(raw_env);
+  }
+#else
+  if (const char* raw_env = std::getenv("CROSSDECK_REMOTE_SHELL_MODE");
+      raw_env != nullptr) {
+    env_value.assign(raw_env);
+  }
+#endif
+  if (!env_value.empty()) {
+    return ParseRemoteShellMode(env_value).value_or(kDefaultRemoteShellMode);
   }
   return NormalizeRemoteShellMode(remote_shell_mode_.load());
 }

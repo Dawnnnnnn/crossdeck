@@ -463,7 +463,13 @@ void GuiRuntime::HandleServerControllerDisconnected(
     auto task =
         std::make_shared<std::function<void()>>(std::move(shell_cleanup));
     try {
-      session_cleanup_queue_.PostTask([task]() { (*task)(); });
+      auto future = session_cleanup_queue_.PostTask([task]() { (*task)(); });
+      std::lock_guard lock(shell_cleanup_tasks_mutex_);
+      std::erase_if(shell_cleanup_tasks_, [](std::future<void>& f) {
+        return !f.valid() ||
+               f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+      });
+      shell_cleanup_tasks_.push_back(std::move(future));
     } catch (...) {
       (*task)();
     }
@@ -1232,6 +1238,14 @@ void GuiRuntime::WaitForSessionCleanup() {
   PollIdPeerCloses();
   for (auto& [id, task] : controller_cleanup_tasks_) drain(task);
   controller_cleanup_tasks_.clear();
+  {
+    std::vector<std::future<void>> shell_tasks;
+    {
+      std::lock_guard lock(shell_cleanup_tasks_mutex_);
+      shell_tasks.swap(shell_cleanup_tasks_);
+    }
+    for (auto& task : shell_tasks) drain(task);
+  }
   for (auto& [id, task] : session_cleanup_tasks_) {
     try {
       task.get();

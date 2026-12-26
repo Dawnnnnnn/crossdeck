@@ -361,6 +361,7 @@ class ShellRuntime {
         for (auto& [_, entry] : it->second) {
           if (entry) {
             entry->closed.store(true, std::memory_order_release);
+            entry->detached.store(true, std::memory_order_release);
             to_stop.push_back(std::move(entry));
           }
         }
@@ -418,12 +419,19 @@ class ShellRuntime {
   }
 
   void Shutdown() {
+    alive_->store(false, std::memory_order_release);
     {
       std::lock_guard lock(mutex_);
       shutting_down_ = true;
     }
     DisconnectAll("host_shutdown");
     ReapRetiredSessions();
+    {
+      std::lock_guard lock(mutex_);
+      send_fn_ = {};
+      audit_fn_ = {};
+      prompt_authorizer_ = {};
+    }
   }
 
  private:
@@ -437,14 +445,25 @@ class ShellRuntime {
     std::atomic<uint64_t> bytes_in{0};
     std::atomic<uint64_t> bytes_out{0};
     std::atomic<bool> closed{false};
+    std::atomic<bool> detached{false};
     std::atomic<bool> exited{false};
     std::mutex opened_mutex;
     std::condition_variable opened_cv;
     bool opened_ready = false;
 #if CROSSDESK_HAS_NATIVE_PTY_HOST
-    std::unique_ptr<pty_host::NativeShellProcess> process;
+    mutable std::mutex process_mutex;
+    std::shared_ptr<pty_host::NativeShellProcess> process;
 #endif
   };
+
+#if CROSSDESK_HAS_NATIVE_PTY_HOST
+  static std::shared_ptr<pty_host::NativeShellProcess> GetEntryProcess(
+      const std::shared_ptr<SessionEntry>& entry) {
+    if (!entry) return nullptr;
+    std::lock_guard lock(entry->process_mutex);
+    return entry->process;
+  }
+#endif
 
   static void MarkOpenedReady(const std::shared_ptr<SessionEntry>& entry) {
     if (!entry) return;
@@ -637,7 +656,6 @@ class ShellRuntime {
     entry->is_exec = false;
     entry->started_at_ms = WallNowMs();
     entry->last_activity_ms.store(SteadyNowMs(), std::memory_order_release);
-    entry->process = std::make_unique<pty_host::NativeShellProcess>();
 
     pty_host::PtyOpenOptions opts{};
     opts.shell = req.shell;
@@ -647,29 +665,38 @@ class ShellRuntime {
     opts.rows = req.rows;
     opts.login = req.login;
 
-    // Reserve session slot before spawning so callbacks can find it cleanly.
+    // Reserve session slot (with process == nullptr) before spawning so
+    // concurrent teardown cannot race with StartPty() or self-deadlock on mutex_.
+    bool slot_failed = false;
     {
       std::lock_guard lock(mutex_);
       if (shutting_down_ ||
           host_mode_ == shell_protocol::RemoteShellMode::Disabled ||
           sessions_[remote_id].size() >= max_sessions_per_peer_ ||
           sessions_[remote_id].count(entry->session_id) > 0) {
-        SendRawFrame(remote_id,
-                     shell_protocol::EncodeError(
-                         entry->session_id,
-                         shell_protocol::kErrorLimitExceeded,
-                         "Unable to allocate shell session slot"));
-        return;
+        slot_failed = true;
+      } else {
+        sessions_[remote_id][entry->session_id] = entry;
       }
-      sessions_[remote_id][entry->session_id] = entry;
+    }
+    if (slot_failed) {
+      SendRawFrame(remote_id,
+                   shell_protocol::EncodeError(
+                       entry->session_id,
+                       shell_protocol::kErrorLimitExceeded,
+                       "Unable to allocate shell session slot"));
+      return;
     }
 
+    auto proc = std::make_shared<pty_host::NativeShellProcess>();
     pty_host::Callbacks cbs = BuildCallbacks(entry);
     pty_host::ResolvedShell resolved{};
     uint32_t pid = 0;
-    if (!entry->process->StartPty(opts, std::move(cbs), &resolved, &pid,
-                                  &err_code, &err_msg)) {
+    if (!proc->StartPty(opts, std::move(cbs), &resolved, &pid, &err_code,
+                        &err_msg)) {
+      entry->closed.store(true, std::memory_order_release);
       RemoveEntryLocked(remote_id, entry->session_id, entry);
+      MarkOpenedReady(entry);
       Audit(true, "RemoteShell audit: event=spawn_failed remote=" +
                       SanitizeLogField(remote_id) + " session=" +
                       std::to_string(entry->session_id) +
@@ -680,9 +707,35 @@ class ShellRuntime {
       return;
     }
 
+    bool cancelled_during_open = false;
     {
       std::lock_guard lock(mutex_);
-      entry->shell_name = resolved.name;
+      bool still_registered = false;
+      if (const auto pit = sessions_.find(remote_id); pit != sessions_.end()) {
+        const auto sit = pit->second.find(entry->session_id);
+        still_registered = (sit != pit->second.end() && sit->second == entry);
+      }
+      if (!still_registered || shutting_down_ ||
+          host_mode_ == shell_protocol::RemoteShellMode::Disabled ||
+          entry->closed.load(std::memory_order_acquire) ||
+          entry->detached.load(std::memory_order_acquire)) {
+        entry->closed.store(true, std::memory_order_release);
+        entry->detached.store(true, std::memory_order_release);
+        if (still_registered) {
+          sessions_[remote_id].erase(entry->session_id);
+          if (sessions_[remote_id].empty()) sessions_.erase(remote_id);
+        }
+        cancelled_during_open = true;
+      } else {
+        entry->shell_name = resolved.name;
+        std::lock_guard proc_lock(entry->process_mutex);
+        entry->process = std::move(proc);
+      }
+    }
+    if (cancelled_during_open) {
+      MarkOpenedReady(entry);
+      proc->Terminate("cancelled_during_open");
+      return;
     }
     BumpRevision();
     Audit(false, "RemoteShell audit: event=opened remote=" +
@@ -745,7 +798,6 @@ class ShellRuntime {
     entry->is_exec = true;
     entry->started_at_ms = WallNowMs();
     entry->last_activity_ms.store(SteadyNowMs(), std::memory_order_release);
-    entry->process = std::make_unique<pty_host::NativeShellProcess>();
 
     pty_host::ExecOptions opts{};
     opts.command = req.command;
@@ -754,28 +806,36 @@ class ShellRuntime {
     opts.cwd = req.cwd;
     opts.timeout_sec = req.timeout_sec;
 
+    bool slot_failed = false;
     {
       std::lock_guard lock(mutex_);
       if (shutting_down_ ||
           host_mode_ == shell_protocol::RemoteShellMode::Disabled ||
           sessions_[remote_id].size() >= max_sessions_per_peer_ ||
           sessions_[remote_id].count(entry->session_id) > 0) {
-        SendRawFrame(remote_id,
-                     shell_protocol::EncodeError(
-                         entry->session_id,
-                         shell_protocol::kErrorLimitExceeded,
-                         "Unable to allocate shell exec slot"));
-        return;
+        slot_failed = true;
+      } else {
+        sessions_[remote_id][entry->session_id] = entry;
       }
-      sessions_[remote_id][entry->session_id] = entry;
+    }
+    if (slot_failed) {
+      SendRawFrame(remote_id,
+                   shell_protocol::EncodeError(
+                       entry->session_id,
+                       shell_protocol::kErrorLimitExceeded,
+                       "Unable to allocate shell exec slot"));
+      return;
     }
 
+    auto proc = std::make_shared<pty_host::NativeShellProcess>();
     pty_host::Callbacks cbs = BuildCallbacks(entry);
     pty_host::ResolvedShell resolved{};
     uint32_t pid = 0;
-    if (!entry->process->StartExec(opts, std::move(cbs), &resolved, &pid,
-                                   &err_code, &err_msg)) {
+    if (!proc->StartExec(opts, std::move(cbs), &resolved, &pid, &err_code,
+                         &err_msg)) {
+      entry->closed.store(true, std::memory_order_release);
       RemoveEntryLocked(remote_id, entry->session_id, entry);
+      MarkOpenedReady(entry);
       Audit(true, "RemoteShell audit: event=spawn_failed remote=" +
                       SanitizeLogField(remote_id) + " session=" +
                       std::to_string(entry->session_id) +
@@ -786,9 +846,35 @@ class ShellRuntime {
       return;
     }
 
+    bool cancelled_during_open = false;
     {
       std::lock_guard lock(mutex_);
-      entry->shell_name = resolved.name;
+      bool still_registered = false;
+      if (const auto pit = sessions_.find(remote_id); pit != sessions_.end()) {
+        const auto sit = pit->second.find(entry->session_id);
+        still_registered = (sit != pit->second.end() && sit->second == entry);
+      }
+      if (!still_registered || shutting_down_ ||
+          host_mode_ == shell_protocol::RemoteShellMode::Disabled ||
+          entry->closed.load(std::memory_order_acquire) ||
+          entry->detached.load(std::memory_order_acquire)) {
+        entry->closed.store(true, std::memory_order_release);
+        entry->detached.store(true, std::memory_order_release);
+        if (still_registered) {
+          sessions_[remote_id].erase(entry->session_id);
+          if (sessions_[remote_id].empty()) sessions_.erase(remote_id);
+        }
+        cancelled_during_open = true;
+      } else {
+        entry->shell_name = resolved.name;
+        std::lock_guard proc_lock(entry->process_mutex);
+        entry->process = std::move(proc);
+      }
+    }
+    if (cancelled_during_open) {
+      MarkOpenedReady(entry);
+      proc->Terminate("cancelled_during_open");
+      return;
     }
     BumpRevision();
     // Never log command arguments or stdin plaintext to avoid secret leakage.
@@ -822,9 +908,9 @@ class ShellRuntime {
     entry->last_activity_ms.store(SteadyNowMs(), std::memory_order_release);
     entry->bytes_in.fetch_add(frame.payload_size, std::memory_order_relaxed);
 #if CROSSDESK_HAS_NATIVE_PTY_HOST
-    if (entry->process) {
+    if (auto proc = GetEntryProcess(entry)) {
       const bool eof = (frame.header.flags & shell_protocol::kFlagEof) != 0;
-      (void)entry->process->WriteStdin(frame.payload, frame.payload_size, eof);
+      (void)proc->WriteStdin(frame.payload, frame.payload_size, eof);
     }
 #endif
   }
@@ -837,8 +923,8 @@ class ShellRuntime {
     if (!entry) return;
     entry->last_activity_ms.store(SteadyNowMs(), std::memory_order_release);
 #if CROSSDESK_HAS_NATIVE_PTY_HOST
-    if (entry->process) {
-      (void)entry->process->Resize(req.cols, req.rows);
+    if (auto proc = GetEntryProcess(entry)) {
+      (void)proc->Resize(req.cols, req.rows);
     }
 #endif
   }
@@ -855,8 +941,8 @@ class ShellRuntime {
                      std::to_string(entry->session_id) + " signal=" +
                      req.signal);
 #if CROSSDESK_HAS_NATIVE_PTY_HOST
-    if (entry->process) {
-      (void)entry->process->SendSignal(req.signal);
+    if (auto proc = GetEntryProcess(entry)) {
+      (void)proc->SendSignal(req.signal);
     }
 #endif
   }
@@ -878,13 +964,15 @@ class ShellRuntime {
         if (const auto sit = pit->second.find(frame.header.session_id);
             sit != pit->second.end()) {
           entry = std::move(sit->second);
+          if (entry) {
+            entry->closed.store(true, std::memory_order_release);
+          }
           pit->second.erase(sit);
           if (pit->second.empty()) sessions_.erase(pit);
         }
       }
     }
     if (entry) {
-      entry->closed.store(true, std::memory_order_release);
       Audit(false, "RemoteShell audit: event=closed remote=" +
                        SanitizeLogField(remote_id) + " session=" +
                        std::to_string(entry->session_id) + " reason=" +
@@ -908,10 +996,20 @@ class ShellRuntime {
   pty_host::Callbacks BuildCallbacks(
       const std::shared_ptr<SessionEntry>& entry) {
     pty_host::Callbacks cbs{};
-    auto send_chunks = [this, entry](bool is_err, const char* data,
-                                     std::size_t size, bool eof) {
+    auto alive = alive_;
+    auto send_chunks = [this, alive, entry](bool is_err, const char* data,
+                                            std::size_t size, bool eof) {
+      if (!alive->load(std::memory_order_acquire) ||
+          entry->detached.load(std::memory_order_acquire) ||
+          entry->closed.load(std::memory_order_acquire)) {
+        return;
+      }
       WaitOpenedReady(entry);
-      if (entry->closed.load(std::memory_order_acquire)) return;
+      if (!alive->load(std::memory_order_acquire) ||
+          entry->detached.load(std::memory_order_acquire) ||
+          entry->closed.load(std::memory_order_acquire)) {
+        return;
+      }
       entry->last_activity_ms.store(SteadyNowMs(), std::memory_order_release);
       if (size == 0) {
         if (eof) {
@@ -925,7 +1023,9 @@ class ShellRuntime {
         return;
       }
       std::size_t offset = 0;
-      while (offset < size && !entry->closed.load(std::memory_order_acquire)) {
+      while (offset < size && alive->load(std::memory_order_acquire) &&
+             !entry->detached.load(std::memory_order_acquire) &&
+             !entry->closed.load(std::memory_order_acquire)) {
         const std::size_t chunk = (std::min)(
             size - offset, shell_protocol::kMaxPayloadBytes);
         const bool chunk_eof = eof && (offset + chunk == size);
@@ -950,9 +1050,13 @@ class ShellRuntime {
                                   bool eof) {
       send_chunks(true, data, size, eof);
     };
-    cbs.on_exit = [this, entry](const pty_host::ExitResult& res) {
+    cbs.on_exit = [this, alive, entry](const pty_host::ExitResult& res) {
       WaitOpenedReady(entry);
       entry->exited.store(true, std::memory_order_release);
+      if (!alive->load(std::memory_order_acquire) ||
+          entry->detached.load(std::memory_order_acquire)) {
+        return;
+      }
       if (!entry->closed.exchange(true, std::memory_order_acq_rel)) {
         shell_protocol::ExitEvent evt{};
         evt.exit_code = res.exit_code;
@@ -968,6 +1072,10 @@ class ShellRuntime {
                          std::to_string(entry->bytes_in.load()) +
                          " bytes_out=" +
                          std::to_string(entry->bytes_out.load()));
+      }
+      if (!alive->load(std::memory_order_acquire) ||
+          entry->detached.load(std::memory_order_acquire)) {
+        return;
       }
       {
         std::lock_guard lock(mutex_);
@@ -1019,8 +1127,8 @@ class ShellRuntime {
     if (!entry) return;
     MarkOpenedReady(entry);
 #if CROSSDESK_HAS_NATIVE_PTY_HOST
-    if (entry->process) {
-      entry->process->Terminate(reason);
+    if (auto proc = GetEntryProcess(entry)) {
+      proc->Terminate(reason);
     }
 #else
     (void)reason;
@@ -1044,6 +1152,8 @@ class ShellRuntime {
     }
   }
 
+  std::shared_ptr<std::atomic<bool>> alive_ =
+      std::make_shared<std::atomic<bool>>(true);
   mutable std::mutex mutex_;
   SendFrameFn send_fn_;
   AuditLogFn audit_fn_;

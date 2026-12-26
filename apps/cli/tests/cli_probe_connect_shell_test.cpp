@@ -631,6 +631,30 @@ void TestShellAndExecArgsProtocolFramingAndFlowControl() {
       }
     }
     CHECK(saw_window_update);
+
+    // Close without Exit records CloseReason for disconnect exit-code 255 handling
+    ShellClientEngine close_engine(9, [](const uint8_t *, std::size_t) { return 0; });
+    auto close_f = EncodeClose(9, "peer_reset");
+    close_engine.OnReceiveFrame(
+        reinterpret_cast<const uint8_t *>(close_f.data()), close_f.size());
+    CHECK(close_engine.IsClosed() && !close_engine.HasExited());
+    CHECK(close_engine.CloseReason() == "peer_reset");
+
+    // CanAcceptTx backpressure gate prevents stdin byte loss when tx_queue_ is full
+    bool allow_send = false;
+    ShellClientEngine bp_engine(
+        11, [&](const uint8_t *, std::size_t) -> int {
+          return allow_send ? 0 : kSendWouldBlock;
+        });
+    std::string chunk16(kMaxPayloadBytes, 'Z');
+    CHECK(bp_engine.CanAcceptTx(8192));
+    while (bp_engine.CanAcceptTx(chunk16.size())) {
+      CHECK(bp_engine.SendStdin(chunk16.data(), chunk16.size(), false));
+    }
+    CHECK(!bp_engine.CanAcceptTx(chunk16.size()));
+    allow_send = true;
+    CHECK(bp_engine.FlushTx());
+    CHECK(bp_engine.CanAcceptTx(chunk16.size()));
   }
 
   // EscapeFilter tests (Ctrl+C passthrough, ~. disconnect, ~~ literal)
@@ -723,6 +747,19 @@ void TestPosixTermiosRawModeRestoreAndSigwinch() {
   CHECK(after.c_iflag == orig.c_iflag);
   CHECK(after.c_oflag == orig.c_oflag);
   CHECK(::fcntl(slave, F_GETFL) == orig_flags);
+
+  // Closed/invalid fd (POLLNVAL) must return 0 (EOF) immediately instead of -1 spinning.
+  {
+    int pfd[2] = {-1, -1};
+    CHECK(::pipe(pfd) == 0);
+    const int closed_fd = pfd[0];
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    ShellTtyGuard closed_tty(closed_fd, slave);
+    CHECK(!closed_tty.Active());
+    char tmp[16]{};
+    CHECK(closed_tty.ReadInput(tmp, sizeof(tmp), 10) == 0);
+  }
 
   ++g_tests_run;
 }
