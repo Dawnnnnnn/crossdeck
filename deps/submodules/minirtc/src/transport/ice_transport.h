@@ -344,8 +344,10 @@ class IceTransport {
  private:
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
   RouteQualityMonitor route_quality_monitor_;
+  std::atomic<uint64_t> verified_control_rx_packets_{0};
   uint32_t prev_route_packets_rx_ = 0;
   uint32_t prev_route_packets_tx_ = 0;
+  uint64_t prev_route_control_rx_ = 0;
 
  private:
   rtp::PAYLOAD_TYPE prefered_video_payload_type_;

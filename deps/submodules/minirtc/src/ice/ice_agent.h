@@ -25,6 +25,7 @@
 #include <queue>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -124,6 +125,8 @@ typedef struct {
 } UserPtrSt;
 
 class IceAgent {
+  friend struct IceAgentTestPeer;
+
  public:
   void SetDirectErrorCallback(
       std::function<void(MiniRtcDirectError)> callback) {
@@ -410,10 +413,24 @@ class IceAgent {
   std::function<void(const std::string&)> punch_signaling_sender_;
   std::vector<punch::Bytes> pending_signaling_controls_;
   std::vector<punch::Bytes> pending_inband_controls_;
-  std::unordered_set<std::string> consumed_inband_hello_digests_;
-  std::deque<std::string> consumed_inband_hello_order_;
-  std::unordered_set<std::string> consumed_standalone_hello_digests_;
-  std::deque<std::string> consumed_standalone_hello_order_;
+  struct ConsumedHelloEntry {
+    std::string digest;
+    int64_t consumed_ms = 0;
+  };
+  struct HelloReplayState {
+    uint32_t highest_seq = 0;
+    std::unordered_map<std::string, int64_t> digests;
+    std::deque<ConsumedHelloEntry> order;
+
+    void Clear() {
+      highest_seq = 0;
+      digests.clear();
+      order.clear();
+    }
+  };
+  uint32_t next_punch_control_seq_ = 1;
+  HelloReplayState inband_hello_replay_;
+  HelloReplayState standalone_hello_replay_;
   int64_t last_punch_stop_ms_ = 0;
   mutable std::mutex p2p_diag_mutex_;
   IceP2pDiagnostics cached_p2p_diag_;
@@ -534,10 +551,11 @@ class IceAgent {
   bool HandleInBandPmtuPacket(const uint8_t* data, size_t len);
   void HandlePunchPacket(const uint8_t* raw, size_t size,
                          bool standalone_transport, int64_t now_ms);
-  void RememberConsumedHelloDigest(const std::string& digest,
-                                   bool standalone_transport);
-  bool IsConsumedHelloDigest(const std::string& digest,
-                             bool standalone_transport) const;
+  static void PruneExpiredHelloDigests(HelloReplayState& state, int64_t now_ms);
+  void RememberConsumedHello(uint32_t seq, const std::string& digest,
+                             bool standalone_transport, int64_t now_ms);
+  bool IsHelloReplayRejected(uint32_t seq, const std::string& digest,
+                             bool standalone_transport, int64_t now_ms);
   void ArmUdpBlockedTcpFallback(int64_t now_ms, bool immediate);
   void MaybeTickUdpBlockedTcpFallback(int64_t now_ms);
   void MaybeStartTcpPunchFallback();

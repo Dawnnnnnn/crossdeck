@@ -46,7 +46,7 @@ class PunchNegotiation {
     std::function<void(const char*)> stage_changed;
   };
   PunchNegotiation(bool offer, punch::Id generation, const punch::Keys& keys,
-                   Hooks hooks);
+                   Hooks hooks, uint32_t initial_sequence = 1);
   ~PunchNegotiation();
   PunchNegotiation(const PunchNegotiation&) = delete;
   PunchNegotiation& operator=(const PunchNegotiation&) = delete;
@@ -64,6 +64,8 @@ class PunchNegotiation {
   }
   State state() const { return state_; }
   bool entered_probing() const { return entered_probing_; }
+  uint32_t remote_hello_sequence() const { return remote_hello_sequence_; }
+  const std::string& remote_hello_digest() const { return remote_hello_digest_; }
  private:
   void SetState(State next);
   bool Emit(const punch::Bytes& bytes);
@@ -94,6 +96,8 @@ class PunchNegotiation {
   int64_t ready_sent_ms_ = -1;
   int64_t start_sent_ms_ = -1;
   std::atomic<uint32_t> control_rtt_ms_{0};
+  uint32_t remote_hello_sequence_ = 0;
+  std::string remote_hello_digest_;
 };
 }  // namespace minirtc
 

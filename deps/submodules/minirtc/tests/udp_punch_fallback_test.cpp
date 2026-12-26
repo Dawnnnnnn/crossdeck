@@ -1,8 +1,15 @@
 #include <iostream>
+#include <memory>
 #include <queue>
 #include <string>
 #include <vector>
 
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include "ice_agent.h"
 #include "ice_utils.h"
 #include "punch_config.h"
 #include "punch_coordinator.h"
@@ -546,6 +553,589 @@ void TestHelloNegotiationTimeoutBreaksSilentDeadlock() {
 
 }  // namespace
 
+namespace minirtc {
+
+// White-box test harness driving real IceAgent::HandlePunchPacket(),
+// PunchTickStatic(), PunchNegotiation, real DTLS-exported keys, and libnice.
+struct IceAgentTestPeer {
+  struct DtlsPair {
+    SSL_CTX* client_ctx = nullptr;
+    SSL_CTX* server_ctx = nullptr;
+    SSL* client_ssl = nullptr;
+    SSL* server_ssl = nullptr;
+
+    DtlsPair() = default;
+    DtlsPair(const DtlsPair&) = delete;
+    DtlsPair& operator=(const DtlsPair&) = delete;
+    DtlsPair(DtlsPair&& other) noexcept
+        : client_ctx(other.client_ctx),
+          server_ctx(other.server_ctx),
+          client_ssl(other.client_ssl),
+          server_ssl(other.server_ssl) {
+      other.client_ctx = nullptr;
+      other.server_ctx = nullptr;
+      other.client_ssl = nullptr;
+      other.server_ssl = nullptr;
+    }
+    DtlsPair& operator=(DtlsPair&& other) noexcept {
+      if (this != &other) {
+        Reset();
+        client_ctx = other.client_ctx;
+        server_ctx = other.server_ctx;
+        client_ssl = other.client_ssl;
+        server_ssl = other.server_ssl;
+        other.client_ctx = nullptr;
+        other.server_ctx = nullptr;
+        other.client_ssl = nullptr;
+        other.server_ssl = nullptr;
+      }
+      return *this;
+    }
+
+    void Reset() {
+      if (client_ssl) SSL_free(client_ssl);
+      if (server_ssl) SSL_free(server_ssl);
+      if (client_ctx) SSL_CTX_free(client_ctx);
+      if (server_ctx) SSL_CTX_free(server_ctx);
+      client_ssl = nullptr;
+      server_ssl = nullptr;
+      client_ctx = nullptr;
+      server_ctx = nullptr;
+    }
+
+    ~DtlsPair() { Reset(); }
+  };
+
+  static void MakeSelfSignedCert(EVP_PKEY*& out_pkey, X509*& out_cert) {
+    EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+    assert(pctx != nullptr);
+    assert(EVP_PKEY_keygen_init(pctx) == 1);
+    assert(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_X9_62_prime256v1) ==
+           1);
+    out_pkey = nullptr;
+    assert(EVP_PKEY_keygen(pctx, &out_pkey) == 1);
+    EVP_PKEY_CTX_free(pctx);
+
+    out_cert = X509_new();
+    assert(out_cert != nullptr);
+    assert(X509_set_version(out_cert, 2) == 1);
+    ASN1_INTEGER_set(X509_get_serialNumber(out_cert), 1);
+    X509_gmtime_adj(X509_get_notBefore(out_cert), -60);
+    X509_gmtime_adj(X509_get_notAfter(out_cert), 3600);
+    assert(X509_set_pubkey(out_cert, out_pkey) == 1);
+    X509_NAME* name = X509_get_subject_name(out_cert);
+    X509_NAME_add_entry_by_txt(
+        name, "CN", MBSTRING_ASC,
+        reinterpret_cast<const unsigned char*>("minirtc-test"), -1, -1, 0);
+    X509_set_issuer_name(out_cert, name);
+    assert(X509_sign(out_cert, out_pkey, EVP_sha256()) > 0);
+  }
+
+  static void PumpDtls(SSL* src, BIO* src_net, SSL* dst, BIO* dst_net) {
+    uint8_t buf[4096];
+    int n = 0;
+    while ((n = BIO_read(src_net, buf, sizeof(buf))) > 0) {
+      assert(BIO_write(dst_net, buf, n) == n);
+    }
+    (void)src;
+    (void)dst;
+  }
+
+  static DtlsPair PerformInMemoryDtlsHandshake() {
+    DtlsPair pair;
+    pair.client_ctx = SSL_CTX_new(DTLS_client_method());
+    pair.server_ctx = SSL_CTX_new(DTLS_server_method());
+    assert(pair.client_ctx && pair.server_ctx);
+    EVP_PKEY* pkey = nullptr;
+    X509* cert = nullptr;
+    MakeSelfSignedCert(pkey, cert);
+    assert(SSL_CTX_use_certificate(pair.server_ctx, cert) == 1);
+    assert(SSL_CTX_use_PrivateKey(pair.server_ctx, pkey) == 1);
+    assert(SSL_CTX_use_certificate(pair.client_ctx, cert) == 1);
+    assert(SSL_CTX_use_PrivateKey(pair.client_ctx, pkey) == 1);
+    X509_free(cert);
+    EVP_PKEY_free(pkey);
+
+    pair.client_ssl = SSL_new(pair.client_ctx);
+    pair.server_ssl = SSL_new(pair.server_ctx);
+    assert(pair.client_ssl && pair.server_ssl);
+
+    BIO* c_int = nullptr;
+    BIO* c_net = nullptr;
+    BIO* s_int = nullptr;
+    BIO* s_net = nullptr;
+    assert(BIO_new_bio_pair(&c_int, 0, &c_net, 0) == 1);
+    assert(BIO_new_bio_pair(&s_int, 0, &s_net, 0) == 1);
+    SSL_set_bio(pair.client_ssl, c_int, c_int);
+    SSL_set_bio(pair.server_ssl, s_int, s_int);
+    SSL_set_connect_state(pair.client_ssl);
+    SSL_set_accept_state(pair.server_ssl);
+
+    for (int step = 0; step < 64 && (!SSL_is_init_finished(pair.client_ssl) ||
+                                     !SSL_is_init_finished(pair.server_ssl));
+         ++step) {
+      if (!SSL_is_init_finished(pair.client_ssl)) {
+        SSL_do_handshake(pair.client_ssl);
+      }
+      PumpDtls(pair.client_ssl, c_net, pair.server_ssl, s_net);
+      if (!SSL_is_init_finished(pair.server_ssl)) {
+        SSL_do_handshake(pair.server_ssl);
+      }
+      PumpDtls(pair.server_ssl, s_net, pair.client_ssl, c_net);
+    }
+    assert(SSL_is_init_finished(pair.client_ssl));
+    assert(SSL_is_init_finished(pair.server_ssl));
+    BIO_free(c_net);
+    BIO_free(s_net);
+    return pair;
+  }
+
+  struct Harness {
+    std::unique_ptr<IceAgent> receiver;
+    DtlsPair dtls;
+    GMainContext* ctx = nullptr;
+    NiceAgent* nice = nullptr;
+    guint stream_id = 0;
+    std::string local_ufrag;
+    std::string local_pwd;
+    std::string remote_ufrag = "remUfrag01";
+    std::string remote_pwd = "remPassword0123456789abcd";
+    punch::Keys inband_keys{};
+    punch::Id inband_gen{};
+    punch::Keys standalone_keys{};
+    punch::Id standalone_gen{};
+
+    Harness() {
+      IceServerConfiguration cfg;
+      receiver = std::make_unique<IceAgent>(
+          /*offer_peer=*/false, /*use_trickle_ice=*/true,
+          /*use_reliable_ice=*/false, MiniRtcTurnAutoUdpTcp,
+          /*enable_srtp=*/true, cfg);
+
+      ctx = g_main_context_new();
+      assert(ctx != nullptr);
+      assert(g_main_context_acquire(ctx) == TRUE);
+      nice = nice_agent_new(ctx, NICE_COMPATIBILITY_RFC5245);
+      assert(nice != nullptr);
+      g_object_set(nice, "upnp", FALSE, "controlling-mode", FALSE, nullptr);
+
+      NiceAddress loopback{};
+      nice_address_init(&loopback);
+      assert(nice_address_set_from_string(&loopback, "127.0.0.1") == TRUE);
+      nice_agent_add_local_address(nice, &loopback);
+
+      stream_id = nice_agent_add_stream(nice, 1);
+      assert(stream_id != 0);
+      assert(nice_agent_gather_candidates(nice, stream_id) == TRUE);
+
+      gchar* lu = nullptr;
+      gchar* lp = nullptr;
+      assert(nice_agent_get_local_credentials(nice, stream_id, &lu, &lp) ==
+             TRUE);
+      local_ufrag = lu;
+      local_pwd = lp;
+      g_free(lu);
+      g_free(lp);
+
+      assert(nice_agent_set_remote_credentials(nice, stream_id,
+                                               remote_ufrag.c_str(),
+                                               remote_pwd.c_str()) == TRUE);
+
+      GSList* locals = nice_agent_get_local_candidates(nice, stream_id, 1);
+      assert(locals != nullptr);
+      const auto* local_cand = static_cast<NiceCandidate*>(locals->data);
+      const std::string local_foundation = local_cand->foundation;
+      const uint16_t local_port = nice_address_get_port(&local_cand->addr);
+      g_slist_free_full(locals,
+                        reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+
+      NiceCandidate* remote_relay =
+          nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+      remote_relay->component_id = 1;
+      remote_relay->stream_id = stream_id;
+      remote_relay->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+      remote_relay->priority = 16777215;
+      std::snprintf(remote_relay->foundation, sizeof(remote_relay->foundation),
+                    "rrelay1");
+      nice_address_init(&remote_relay->addr);
+      assert(nice_address_set_from_string(&remote_relay->addr,
+                                          "198.51.100.10") == TRUE);
+      nice_address_set_port(&remote_relay->addr, 3478);
+      GSList* rlist = g_slist_append(nullptr, remote_relay);
+      assert(nice_agent_set_remote_candidates(nice, stream_id, 1, rlist) == 1);
+      g_slist_free_full(rlist,
+                        reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+
+      assert(nice_agent_set_selected_pair(nice, stream_id, 1,
+                                          local_foundation.c_str(),
+                                          "rrelay1") == TRUE);
+      NiceCandidate* sel_l = nullptr;
+      NiceCandidate* sel_r = nullptr;
+      assert(nice_agent_get_selected_pair(nice, stream_id, 1, &sel_l, &sel_r) ==
+                 TRUE &&
+             sel_l && sel_r && sel_r->type == NICE_CANDIDATE_TYPE_RELAYED);
+
+      dtls = PerformInMemoryDtlsHandshake();
+
+      receiver->gcontext_.store(ctx);
+      receiver->agent_.store(nice);
+      receiver->stream_id_ = stream_id;
+      receiver->n_components_ = 1;
+      receiver->nice_inited_.store(true);
+      receiver->ssl_ = dtls.server_ssl;
+      dtls.server_ssl = nullptr;
+      receiver->ssl_ctx_ = dtls.server_ctx;
+      dtls.server_ctx = nullptr;
+      receiver->dtls_peer_verified_.store(true);
+      receiver->dtls_handshake_done_.store(true);
+      receiver->punch_remote_ufrag_ = remote_ufrag;
+      receiver->punch_remote_pwd_ = remote_pwd;
+      receiver->punch_remote_supported_.store(true);
+      receiver->punch_retry_supported_.store(true);
+      receiver->punch_stable_pair_supported_.store(true);
+      receiver->punch_v2_supported_.store(true);
+      receiver->punch_standalone_supported_.store(true);
+      receiver->has_udp_relay_.store(true);
+      receiver->punch_relay_ready_ms_.store(1000);
+      receiver->punch_attempted_ = true;
+      receiver->punch_mapping_updated_ = true;
+
+      const int64_t snap_now = g_get_monotonic_time() / 1000;
+      PunchMappingSnapshot snap;
+      snap.socket = 1;
+      snap.generation = 1;
+      snap.local_ip = "127.0.0.1";
+      snap.local_port = local_port;
+      snap.foundation = local_foundation;
+      snap.component = 1;
+      snap.samples.push_back(
+          {1, 1, "192.0.2.1", "203.0.113.50", 3478, 52000, snap_now, 1});
+      snap.samples.push_back(
+          {1, 1, "192.0.2.2", "203.0.113.50", 3478, 52000, snap_now, 2});
+      receiver->punch_snapshots_["127.0.0.1:" + std::to_string(local_port)] =
+          snap;
+
+      assert(receiver->ExportPunchKeys(inband_keys, inband_gen));
+      assert(receiver->ExportStandalonePunchKeys(standalone_keys,
+                                                 standalone_gen));
+    }
+
+    ~Harness() {
+      if (receiver) {
+        receiver->StopPunch();
+        receiver->CleanupDtls();
+        receiver->destroyed_.store(true);
+        receiver->agent_.store(nullptr);
+        receiver->gcontext_.store(nullptr);
+        receiver.reset();
+      }
+      if (nice) {
+        g_object_unref(nice);
+        nice = nullptr;
+      }
+      if (ctx) {
+        g_main_context_release(ctx);
+        g_main_context_unref(ctx);
+        ctx = nullptr;
+      }
+    }
+
+    // Generate a real wire Hello packet through PunchNegotiation with the
+    // exact requested starting sequence number and remaining_ms.
+    static punch::Bytes BuildPeerHello(const punch::Keys& keys,
+                                       const punch::Id& gen,
+                                       uint32_t initial_seq,
+                                       int64_t remaining_ms) {
+      PunchConfig cfg;
+      cfg.mode = PunchMode::EnhancedV2;
+      const int64_t now = 100000;
+      PunchMappingSnapshot peer_snap;
+      peer_snap.socket = 7;
+      peer_snap.generation = 1;
+      peer_snap.local_ip = "192.168.1.34";
+      peer_snap.local_port = 41588;
+      peer_snap.foundation = "fpeer";
+      peer_snap.component = 1;
+      peer_snap.samples.push_back(
+          {7, 1, "192.0.2.1", "120.4.29.1", 3478, 41588, now - 100, 1});
+      peer_snap.samples.push_back(
+          {7, 1, "192.0.2.2", "120.4.29.1", 3478, 41588, now - 100, 2});
+
+      const auto hello_json = PunchHelloV2({peer_snap}, cfg, 1, now,
+                                           remaining_ms, peer_snap.local_ip);
+      assert(hello_json.has_value());
+
+      punch::Bytes emitted;
+      PunchNegotiation::Hooks hooks;
+      hooks.send = [&](const punch::Bytes& pkt) {
+        if (emitted.empty()) emitted = pkt;
+      };
+      hooks.plan = [](const punch::Json& l, const punch::Json& r) {
+        return MakePunchPlanV2(l, r, 0, 0);
+      };
+      hooks.prepare = [](const punch::Json&) { return true; };
+      hooks.random_round = [](punch::Id& r) {
+        r.fill(0x11);
+        return true;
+      };
+      PunchNegotiation offer_neg(/*offer=*/true, gen, keys, std::move(hooks),
+                                 initial_seq);
+      assert(offer_neg.Begin(*hello_json, now, now + remaining_ms));
+      assert(!emitted.empty());
+      const auto dec = punch::Decode(emitted.data(), emitted.size(),
+                                     keys.offer_control, punch::Domain::Control,
+                                     gen);
+      assert(dec.has_value() && dec->kind == punch::Kind::Hello &&
+             dec->sequence == initial_seq);
+      return emitted;
+    }
+
+    void EndActiveRound(int64_t stop_ms) {
+      receiver->StopPunch();
+      receiver->last_punch_stop_ms_ = stop_ms;
+      receiver->punch_attempted_ = true;
+    }
+  };
+
+  static void RunMultiRoundAndReplayRegression() {
+    // 1. 5 consecutive re-punch rounds in one session through real
+    //    IceAgent::HandlePunchPacket() + PunchNegotiation:
+    //    - in-band rounds 1..3 with IDENTICAL remaining_ms=179990
+    //    - standalone rounds 4..5 with IDENTICAL remaining_ms=180000
+    //    Interleaved with old-round replay (seq=1 after seq=1001) and forged
+    //    HMAC Hellos -> 5/5 legitimate rounds accepted, 100% attacks rejected.
+    {
+      Harness h;
+      int64_t t = g_get_monotonic_time() / 1000 + 10000;
+      uint64_t expected_epoch = h.receiver->punch_epoch_;
+      assert(expected_epoch == 1);
+
+      const auto h1_inband =
+          Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 1, 179990);
+      const auto h2_inband =
+          Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 1001, 179990);
+      const auto h3_inband =
+          Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 2001, 179990);
+      const auto h4_standalone = Harness::BuildPeerHello(
+          h.standalone_keys, h.standalone_gen, 3001, 180000);
+      const auto h5_standalone = Harness::BuildPeerHello(
+          h.standalone_keys, h.standalone_gen, 4001, 180000);
+
+      // Round 1 (in-band, seq=1, remaining_ms=179990)
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(h1_inband.data(), h1_inband.size(),
+                                    /*standalone_transport=*/false, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->inband_hello_replay_.highest_seq == 1);
+      assert(h.receiver->punch_source_ != nullptr);
+      h.EndActiveRound(t);
+
+      // Round 2 (in-band, seq=1001, IDENTICAL remaining_ms=179990)
+      t += 3000;
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(h2_inband.data(), h2_inband.size(),
+                                    /*standalone_transport=*/false, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->inband_hello_replay_.highest_seq == 1001);
+      assert(h.receiver->punch_source_ != nullptr);
+      h.EndActiveRound(t);
+
+      // Interleaved attack A: replay of superseded legitimate Round 1 Hello
+      // (seq=1 < highest_seq=1001), even AFTER 20s (> 15s TTL), MUST be
+      // permanently rejected without touching relay_fallback_mode_ or epoch!
+      t += 20000;
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(h1_inband.data(), h1_inband.size(),
+                                    /*standalone_transport=*/false, t);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->punch_source_ == nullptr);
+
+      // Interleaved attack B: forged HMAC on Round 3 Hello (seq=2001) and
+      // forged HMAC with high seq=999999 MUST be rejected without mutating
+      // relay_fallback_mode_, punch_epoch_, or highest_seq.
+      punch::Bytes forged_h3 = h3_inband;
+      forged_h3.back() ^= 0x55;
+      t += 3000;
+      h.receiver->HandlePunchPacket(forged_h3.data(), forged_h3.size(),
+                                    /*standalone_transport=*/false, t);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->inband_hello_replay_.highest_seq == 1001);
+      assert(h.receiver->punch_source_ == nullptr);
+
+      punch::Bytes forged_high =
+          Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 999999, 179990);
+      forged_high[forged_high.size() - 2] ^= 0xFF;
+      h.receiver->HandlePunchPacket(forged_high.data(), forged_high.size(),
+                                    /*standalone_transport=*/false, t);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->inband_hello_replay_.highest_seq == 1001);
+      assert(h.receiver->punch_source_ == nullptr);
+
+      // Round 3 (in-band, seq=2001, IDENTICAL remaining_ms=179990)
+      t += 3000;
+      h.receiver->HandlePunchPacket(h3_inband.data(), h3_inband.size(),
+                                    /*standalone_transport=*/false, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->inband_hello_replay_.highest_seq == 2001);
+      assert(h.receiver->punch_source_ != nullptr);
+      h.EndActiveRound(t);
+
+      // Round 4 (standalone, seq=3001, remaining_ms=180000)
+      t += 3000;
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(h4_standalone.data(), h4_standalone.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 3001);
+      assert(h.receiver->punch_source_ != nullptr);
+      h.EndActiveRound(t);
+
+      // Cross-transport / forged standalone attack rejected.
+      t += 3000;
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      punch::Bytes forged_h5 = h5_standalone;
+      forged_h5.back() ^= 0xAA;
+      h.receiver->HandlePunchPacket(forged_h5.data(), forged_h5.size(),
+                                    /*standalone_transport=*/true, t);
+      h.receiver->HandlePunchPacket(h3_inband.data(), h3_inband.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 3001);
+      assert(h.receiver->punch_source_ == nullptr);
+
+      // Round 5 (standalone, seq=4001, IDENTICAL remaining_ms=180000)
+      t += 3000;
+      h.receiver->HandlePunchPacket(h5_standalone.data(), h5_standalone.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 4001);
+      assert(h.receiver->punch_source_ != nullptr);
+      h.EndActiveRound(t);
+
+      // Superseded standalone Round 4 Hello (seq=3001 < 4001) permanently
+      // rejected even past 15s TTL.
+      t += 20000;
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(h4_standalone.data(), h4_standalone.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->punch_source_ == nullptr);
+
+      // All 5/5 legitimate re-punch rounds succeeded (epoch 1 -> 6).
+      assert(expected_epoch == 6);
+    }
+
+    // 2. Sender-side monotonic +1000 starting sequence across rounds in
+    //    IceAgent::PunchTickStatic() and reset on CleanupDtls().
+    {
+      Harness h;
+      std::vector<uint32_t> sent_hello_seqs;
+      h.receiver->SetPunchSignalingSender([&](const std::string& wire) {
+        const auto raw = punch::DecodeSignalingControlCandidate(wire);
+        assert(raw.has_value());
+        const auto dec = punch::Decode(raw->data(), raw->size(),
+                                       h.standalone_keys.answer_control,
+                                       punch::Domain::Control,
+                                       h.standalone_gen);
+        assert(dec.has_value());
+        if (dec->kind == punch::Kind::Hello) {
+          sent_hello_seqs.push_back(dec->sequence);
+        }
+      });
+
+      for (int round = 0; round < 3; ++round) {
+        h.receiver->LaunchRepunchWithCurrentSnapshots(
+            "test-seq-stride", /*force_standalone=*/true);
+        // Satisfy kStandalonePunchDelayMs so PunchTickStatic constructs
+        // PunchRuntime and emits the round's initial Hello immediately.
+        h.receiver->punch_standalone_armed_ms_ =
+            g_get_monotonic_time() / 1000 - 5000;
+        IceAgent::PunchTickStatic(h.receiver.get());
+        assert(h.receiver->punch_runtime_ != nullptr);
+        h.EndActiveRound(g_get_monotonic_time() / 1000);
+      }
+
+      assert(sent_hello_seqs.size() == 3);
+      assert(sent_hello_seqs[0] == 1);
+      assert(sent_hello_seqs[1] == 1001);
+      assert(sent_hello_seqs[2] == 2001);
+      assert(h.receiver->next_punch_control_seq_ == 3001);
+
+      h.receiver->CleanupDtls();
+      assert(h.receiver->next_punch_control_seq_ == 1);
+      assert(h.receiver->inband_hello_replay_.highest_seq == 0);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 0);
+    }
+
+    // 3. Legacy peer compatibility (always sending fixed seq=1 with identical
+    //    wire bytes): exact-byte replay rejected within 15s TTL, legitimate
+    //    new re-punch permitted once >= 15s TTL has elapsed (both in-band and
+    //    standalone transports).
+    for (const bool standalone : {false, true}) {
+      Harness h;
+      int64_t t = g_get_monotonic_time() / 1000 + 20000;
+      uint64_t expected_epoch = h.receiver->punch_epoch_;
+
+      const auto legacy_hello =
+          standalone
+              ? Harness::BuildPeerHello(h.standalone_keys, h.standalone_gen, 1,
+                                        180000)
+              : Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 1, 179990);
+
+      // Initial round at t: accepted.
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(legacy_hello.data(), legacy_hello.size(),
+                                    standalone, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      h.EndActiveRound(t);
+
+      // Same-byte replay at +5s (< 15s TTL, > 2s rate limit): rejected.
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(legacy_hello.data(), legacy_hello.size(),
+                                    standalone, t + 5000);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->punch_source_ == nullptr);
+
+      // Same-byte replay at +14999ms (1ms before TTL expiry): still rejected.
+      h.receiver->HandlePunchPacket(legacy_hello.data(), legacy_hello.size(),
+                                    standalone, t + 14999);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->punch_source_ == nullptr);
+
+      // Legitimate new re-punch at exact +15000ms TTL expiry: accepted!
+      h.receiver->HandlePunchPacket(legacy_hello.data(), legacy_hello.size(),
+                                    standalone, t + 15000);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->punch_source_ != nullptr);
+      h.EndActiveRound(t + 15000);
+
+      // Immediate replay at +18000ms (only +3s after refreshed entry): rejected!
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->HandlePunchPacket(legacy_hello.data(), legacy_hello.size(),
+                                    standalone, t + 18000);
+      assert(h.receiver->punch_epoch_ == expected_epoch);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->punch_source_ == nullptr);
+    }
+  }
+};
+
+}  // namespace minirtc
+
 int main() {
   TestSdpCapabilities();
   TestClassificationAndSelection();
@@ -554,6 +1144,7 @@ int main() {
   TestMultiNicPromotionAndRebindSnapshotRefresh();
   TestNegotiationFastRetransmitAndNegotiationTimeout();
   TestHelloNegotiationTimeoutBreaksSilentDeadlock();
+  minirtc::IceAgentTestPeer::RunMultiRoundAndReplayRegression();
   std::cout << "udp_punch_fallback_test: ALL PASSED\n";
   return 0;
 }

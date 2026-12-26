@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -64,6 +65,8 @@ constexpr uint8_t kPmtuTypeKeepaliveAck = 4;
 constexpr uint8_t kPmtuFlagAuth = 0x01;
 constexpr size_t kPmtuAuthTagLen = 16;
 constexpr size_t kMaxConsumedHelloDigests = 64;
+constexpr int64_t kConsumedHelloDigestTtlMs = 15000;
+constexpr uint32_t kPunchControlSeqStride = 1000;
 
 int LastSocketErrorCode() {
 #ifdef _WIN32
@@ -2189,10 +2192,9 @@ void IceAgent::CleanupDtls() {
   pmtu_keys_ready_ = false;
   OPENSSL_cleanse(pmtu_tx_key_.data(), pmtu_tx_key_.size());
   OPENSSL_cleanse(pmtu_rx_key_.data(), pmtu_rx_key_.size());
-  consumed_inband_hello_digests_.clear();
-  consumed_inband_hello_order_.clear();
-  consumed_standalone_hello_digests_.clear();
-  consumed_standalone_hello_order_.clear();
+  next_punch_control_seq_ = 1;
+  inband_hello_replay_.Clear();
+  standalone_hello_replay_.Clear();
   punch_remote_ufrag_.clear();
   remote_fingerprint_.clear();
 
@@ -3242,26 +3244,70 @@ void IceAgent::SetPunchSignalingSender(
   punch_signaling_sender_ = std::move(sender);
 }
 
-void IceAgent::RememberConsumedHelloDigest(const std::string& digest,
-                                           bool standalone_transport) {
-  auto& set = standalone_transport ? consumed_standalone_hello_digests_
-                                   : consumed_inband_hello_digests_;
-  auto& order = standalone_transport ? consumed_standalone_hello_order_
-                                     : consumed_inband_hello_order_;
-  if (set.insert(digest).second) {
-    order.push_back(digest);
-    while (order.size() > kMaxConsumedHelloDigests) {
-      set.erase(order.front());
-      order.pop_front();
+void IceAgent::PruneExpiredHelloDigests(HelloReplayState& state,
+                                        int64_t now_ms) {
+  while (!state.order.empty() && now_ms >= state.order.front().consumed_ms &&
+         now_ms - state.order.front().consumed_ms >=
+             kConsumedHelloDigestTtlMs) {
+    const auto& front = state.order.front();
+    const auto it = state.digests.find(front.digest);
+    if (it != state.digests.end() && it->second == front.consumed_ms) {
+      state.digests.erase(it);
     }
+    state.order.pop_front();
   }
 }
 
-bool IceAgent::IsConsumedHelloDigest(const std::string& digest,
-                                     bool standalone_transport) const {
-  const auto& set = standalone_transport ? consumed_standalone_hello_digests_
-                                         : consumed_inband_hello_digests_;
-  return set.count(digest) != 0;
+void IceAgent::RememberConsumedHello(uint32_t seq, const std::string& digest,
+                                     bool standalone_transport,
+                                     int64_t now_ms) {
+  auto& state = standalone_transport ? standalone_hello_replay_
+                                     : inband_hello_replay_;
+  PruneExpiredHelloDigests(state, now_ms);
+  if (seq > state.highest_seq) {
+    state.highest_seq = seq;
+  }
+  state.digests[digest] = now_ms;
+  state.order.push_back(ConsumedHelloEntry{digest, now_ms});
+  while (state.order.size() > kMaxConsumedHelloDigests) {
+    const auto& front = state.order.front();
+    const auto it = state.digests.find(front.digest);
+    if (it != state.digests.end() && it->second == front.consumed_ms) {
+      state.digests.erase(it);
+    }
+    state.order.pop_front();
+  }
+}
+
+bool IceAgent::IsHelloReplayRejected(uint32_t seq, const std::string& digest,
+                                     bool standalone_transport,
+                                     int64_t now_ms) {
+  auto& state = standalone_transport ? standalone_hello_replay_
+                                     : inband_hello_replay_;
+  if (seq > state.highest_seq) {
+    // Strictly newer punch round: allow (subject to HMAC and 2s rate limit);
+    // highest_seq advances only once this round is actually accepted.
+    return false;
+  }
+  if (seq < state.highest_seq) {
+    // Replay of an older superseded round: permanently reject.
+    return true;
+  }
+  // seq == state.highest_seq: either a late retransmit of the current round
+  // or a legacy peer (e.g. v1.8.4) always starting at seq=1. Evict digests
+  // older than the 15s TTL (covering the 10s Hello retransmit ladder), reject
+  // duplicates within TTL, and permit legitimate new re-punch rounds after TTL.
+  PruneExpiredHelloDigests(state, now_ms);
+  const auto it = state.digests.find(digest);
+  if (it == state.digests.end()) {
+    return false;
+  }
+  if (now_ms >= it->second &&
+      now_ms - it->second >= kConsumedHelloDigestTtlMs) {
+    state.digests.erase(it);
+    return false;
+  }
+  return true;
 }
 
 void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
@@ -3273,7 +3319,14 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
   // HMAC-SHA256 verification and per-round replay protection inside
   // PunchNegotiation::Receive().
   if (punch_runtime_ && punch_standalone_active_ == standalone_transport) {
+    const uint32_t prev_hello_seq = punch_runtime_->remote_hello_sequence();
     punch_runtime_->Control(raw, size, now_ms);
+    if (punch_runtime_ && prev_hello_seq == 0 &&
+        punch_runtime_->remote_hello_sequence() != 0) {
+      RememberConsumedHello(punch_runtime_->remote_hello_sequence(),
+                            punch_runtime_->remote_hello_digest(),
+                            standalone_transport, now_ms);
+    }
     return;
   }
 
@@ -3302,7 +3355,8 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
   std::string hello_digest;
   if (is_hello) {
     hello_digest = punch::Digest(punch::Bytes(raw, raw + size));
-    if (IsConsumedHelloDigest(hello_digest, standalone_transport)) {
+    if (IsHelloReplayRejected(decoded->sequence, hello_digest,
+                              standalone_transport, now_ms)) {
       return;
     }
   }
@@ -3323,7 +3377,8 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
           (local->type == NICE_CANDIDATE_TYPE_RELAYED ||
            remote->type == NICE_CANDIDATE_TYPE_RELAYED);
       if (!is_relay_pair) return;
-      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/false);
+      RememberConsumedHello(decoded->sequence, hello_digest,
+                            /*standalone_transport=*/false, now_ms);
       pending_inband_controls_.clear();
       pending_inband_controls_.emplace_back(raw, raw + size);
       last_rebind_recovery_ms_ = now_ms;
@@ -3337,7 +3392,8 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
       LaunchRepunchWithCurrentSnapshots("peer-inband-switch",
                                         /*force_standalone=*/false);
     } else {
-      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/true);
+      RememberConsumedHello(decoded->sequence, hello_digest,
+                            /*standalone_transport=*/true, now_ms);
       pending_signaling_controls_.clear();
       pending_signaling_controls_.emplace_back(raw, raw + size);
       last_rebind_recovery_ms_ = now_ms;
@@ -3368,7 +3424,8 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
         (on_direct_p2p_ || punch_attempted_ ||
          relay_fallback_mode_.load(std::memory_order_acquire) != 0) &&
         now_ms - last_rebind_recovery_ms_ >= 2000) {
-      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/true);
+      RememberConsumedHello(decoded->sequence, hello_digest,
+                            /*standalone_transport=*/true, now_ms);
       last_rebind_recovery_ms_ = now_ms;
       relay_fallback_mode_.store(0, std::memory_order_release);
       recovery_protection_until_ms_.store(now_ms + 15000,
@@ -3423,7 +3480,8 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
       // sleep/wake, CGNAT rebind, roam, or periodic upgrade). Wake responder
       // even if silent-blackhole relay fallback was active or initial connect
       // went direct P2P without ever running PunchRuntime.
-      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/false);
+      RememberConsumedHello(decoded->sequence, hello_digest,
+                            /*standalone_transport=*/false, now_ms);
       last_rebind_recovery_ms_ = now_ms;
       relay_fallback_mode_.store(0, std::memory_order_release);
       recovery_protection_until_ms_.store(now_ms + 8000,
@@ -7589,6 +7647,13 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         PunchRuntimeOptions opts;
         opts.offer = self->punch_offer_peer_;
         opts.epoch = self->punch_epoch_;
+        opts.initial_control_sequence = self->next_punch_control_seq_;
+        if (self->next_punch_control_seq_ <=
+            (std::numeric_limits<uint32_t>::max)() - kPunchControlSeqStride) {
+          self->next_punch_control_seq_ += kPunchControlSeqStride;
+        } else {
+          self->next_punch_control_seq_ = 1;
+        }
         opts.deadline_ms = deadline;
         opts.log_id = self->punch_log_id_.load();
         opts.retry_enabled = self->punch_retry_supported_.load();
@@ -7811,8 +7876,13 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             for (const auto& pkt : queued) {
               if (pkt.size() >= punch::kHeaderSize + punch::kTagSize &&
                   pkt[5] == static_cast<uint8_t>(punch::Kind::Hello)) {
-                self->RememberConsumedHelloDigest(punch::Digest(pkt),
-                                                  standalone);
+                const uint32_t seq =
+                    (static_cast<uint32_t>(pkt[40]) << 24) |
+                    (static_cast<uint32_t>(pkt[41]) << 16) |
+                    (static_cast<uint32_t>(pkt[42]) << 8) |
+                    static_cast<uint32_t>(pkt[43]);
+                self->RememberConsumedHello(seq, punch::Digest(pkt), standalone,
+                                            now);
               }
               self->punch_runtime_->Control(pkt.data(), pkt.size(), now);
             }

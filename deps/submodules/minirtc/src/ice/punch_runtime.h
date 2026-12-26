@@ -95,6 +95,10 @@ struct PunchRuntimeOptions {
   // Optional cached preferred local IPv4 NIC from NatProfileCache for 2-epoch
   // stickiness on multi-NIC hosts.
   std::string preferred_local_ip;
+  // Monotonically increasing per-session starting control sequence number
+  // (e.g., 1, 1001, 2001, ...) so each re-punch round produces a distinct
+  // authenticated Hello header/HMAC and defeats cross-round replay.
+  uint32_t initial_control_sequence = 1;
 };
 
 // Owned by IceAgent; constructed/used/stopped only on its Nice main context.
@@ -122,6 +126,13 @@ class PunchRuntime {
   PunchDiagnostics Diagnostics(int64_t now_ms) const;
   uint32_t control_rtt_ms() const {
     return negotiation_ ? negotiation_->control_rtt_ms() : 0u;
+  }
+  uint32_t remote_hello_sequence() const {
+    return negotiation_ ? negotiation_->remote_hello_sequence() : 0u;
+  }
+  const std::string& remote_hello_digest() const {
+    static const std::string kEmpty;
+    return negotiation_ ? negotiation_->remote_hello_digest() : kEmpty;
   }
   void SetLocalUdpBlocked(bool blocked);
   bool local_udp_blocked() const;
@@ -246,6 +257,7 @@ class PunchRuntime {
   uint32_t attempt_ = 0;
   uint64_t epoch_ = 1;
   const uint64_t log_id_ = 0;
+  const uint32_t initial_control_sequence_ = 1;
   uint32_t control_tx_ = 0, control_rx_ = 0, control_tx_errors_ = 0;
   uint32_t control_tx_bytes_ = 0;
   uint32_t probes_tx_ = 0, probes_rx_ = 0, acks_tx_ = 0, acks_matched_ = 0;

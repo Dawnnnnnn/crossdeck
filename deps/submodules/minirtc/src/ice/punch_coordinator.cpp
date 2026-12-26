@@ -17,12 +17,13 @@ constexpr int64_t kHelloSlowRetryIntervalMs = 2000;
 }
 
 PunchNegotiation::PunchNegotiation(bool offer, Id generation, const Keys& keys,
-                                   Hooks hooks)
+                                   Hooks hooks, uint32_t initial_sequence)
     : offer_(offer),
       generation_(generation),
       tx_(offer ? keys.offer_control : keys.answer_control),
       rx_(offer ? keys.answer_control : keys.offer_control),
-      hooks_(std::move(hooks)) {}
+      hooks_(std::move(hooks)),
+      next_sequence_(initial_sequence == 0 ? 1u : initial_sequence) {}
 PunchNegotiation::~PunchNegotiation() {
   OPENSSL_cleanse(tx_.data(), tx_.size());
   OPENSSL_cleanse(rx_.data(), rx_.size());
@@ -226,6 +227,8 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     }
     remote_hello_ = value;
     remote_hello_payload_ = packet->payload;
+    remote_hello_sequence_ = packet->sequence;
+    remote_hello_digest_ = Digest(Bytes(data, data + size));
     if (offer_ && control_rtt_ms_.load(std::memory_order_relaxed) == 0 &&
         hello_sent_ms_ >= 0 && now >= hello_sent_ms_) {
       const uint32_t rtt = static_cast<uint32_t>(

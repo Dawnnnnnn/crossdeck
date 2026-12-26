@@ -400,13 +400,20 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
   }
 
   // Track inbound activity for silent blackhole detection on P2P paths.
-  if (sample.packets_rx > 0) {
+  // Asymmetric remote-desktop hosts continuously push video/audio RTP while the
+  // idle controller only sends authenticated RTCP/SRTCP feedback and
+  // Receiver-RTT probes. Count verified control traffic or a valid RTT sample
+  // as inbound liveness without feeding it into RTP loss-rate thresholds.
+  const bool has_inbound_activity =
+      (sample.packets_rx > 0) || (sample.control_packets_rx > 0) ||
+      (rtt_ms >= 0.0);
+  if (has_inbound_activity) {
     seen_rx_on_current_route_ = true;
     last_rx_activity_ms_ = sample.now_ms;
   }
   if (!in_grace_period && current_tier_ == RouteTier::P2P &&
       config_.silent_blackhole_ms > 0 && seen_rx_on_current_route_ &&
-      sample.packets_rx == 0 && sample.packets_tx > 0 &&
+      !has_inbound_activity && sample.packets_tx > 0 &&
       sample.now_ms >= last_rx_activity_ms_ &&
       sample.now_ms - last_rx_activity_ms_ >= config_.silent_blackhole_ms) {
     RouteActionType action_type = RouteActionType::None;

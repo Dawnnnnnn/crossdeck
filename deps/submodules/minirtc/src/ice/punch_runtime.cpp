@@ -81,6 +81,9 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream,
       detected_nat_hops_(options.detected_nat_hops),
       epoch_(options.epoch),
       log_id_(options.log_id),
+      initial_control_sequence_(options.initial_control_sequence == 0
+                                    ? 1u
+                                    : options.initial_control_sequence),
       local_config_(config),
       agreed_(config),
       keys_(keys),
@@ -467,8 +470,8 @@ void PunchRuntime::InitNegotiation() {
   hooks.random_round = [](Id& r) {
     return RAND_bytes(r.data(), static_cast<int>(r.size())) == 1;
   };
-  negotiation_ = std::make_unique<PunchNegotiation>(offer_, generation_, keys_,
-                                                    std::move(hooks));
+  negotiation_ = std::make_unique<PunchNegotiation>(
+      offer_, generation_, keys_, std::move(hooks), initial_control_sequence_);
 }
 
 PunchRuntime::~PunchRuntime() { Stop("disconnect", false, true, false); }

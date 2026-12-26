@@ -412,6 +412,10 @@ int IceTransport::InitIceTransmission(
     const IceServerConfiguration& ice_config) {
   if (!direct_policy_.enabled() && !ice_config.Fresh()) return -1;
   using_network_proxy_ = static_cast<bool>(ice_config.proxy);
+  verified_control_rx_packets_.store(0, std::memory_order_relaxed);
+  prev_route_packets_rx_ = 0;
+  prev_route_packets_tx_ = 0;
+  prev_route_control_rx_ = 0;
   ice_agent_ = std::make_unique<IceAgent>(
       offer_peer_, use_trickle_ice_, use_reliable_ice_, turn_mode_,
       enable_srtp_, ice_config, direct_policy_,
@@ -428,23 +432,16 @@ int IceTransport::InitIceTransmission(
           const auto probe = receiver_rtt_.Probe(
               receiver_rtt_ssrc_, clock_->MonotonicTimeUsToNtp(now_us), now_us);
           SendRtcpPacket(probe.data(), probe.size());
-          RouteQualitySample sample;
-          sample.now_ms = now_us / 1000;
-          sample.rtt_ms = rtt_ms.value_or(-1.0);
-          sample.loss_rate = std::min<double>(
-              1.0, std::max<double>(
-                       0.0, static_cast<double>(
-                                net_traffic_stats.video_inbound_stats.loss_rate > 0
-                                    ? net_traffic_stats.video_inbound_stats.loss_rate
-                                    : net_traffic_stats.total_inbound_stats.loss_rate)));
-          const uint32_t cur_rx =
-              net_traffic_stats.total_inbound_stats.rtp_packet_count;
-          const uint32_t cur_tx =
-              net_traffic_stats.total_outbound_stats.rtp_packet_count;
-          sample.packets_rx = cur_rx - prev_route_packets_rx_;
-          sample.packets_tx = cur_tx - prev_route_packets_tx_;
-          prev_route_packets_rx_ = cur_rx;
-          prev_route_packets_tx_ = cur_tx;
+          const uint64_t cur_ctrl_rx =
+              verified_control_rx_packets_.load(std::memory_order_relaxed);
+          const RouteQualitySample sample = BuildRouteQualitySample(
+              now_us / 1000, rtt_ms.value_or(-1.0),
+              net_traffic_stats.video_inbound_stats.loss_rate,
+              net_traffic_stats.total_inbound_stats.loss_rate,
+              net_traffic_stats.total_inbound_stats.rtp_packet_count,
+              net_traffic_stats.total_outbound_stats.rtp_packet_count,
+              cur_ctrl_rx, prev_route_packets_rx_, prev_route_packets_tx_,
+              prev_route_control_rx_);
           const auto action = route_quality_monitor_.OnSample(sample);
           if (action.type != RouteActionType::None) {
             ApplyRouteAction(action);
@@ -957,6 +954,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
   // and enforce AES-128-GCM SRTCP; unupgraded legacy peers omit that attribute
   // and continue using post-DTLS RTCP for backward compatibility.
   if (CheckIsRtcpPacket(buffer, size)) {
+    const bool srtcp_decrypt_ok = true;
     if (enable_srtp_ && srtcp_enabled_) {
       const int result = ice_transport_controller_->DecryptIncomingRtcpPacket(
           reinterpret_cast<uint8_t*>(buffer), &len);
@@ -969,7 +967,12 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
       size = static_cast<guint>(len);
     }
     RtcpPacketInfo info;
-    ParseRtcpPacket(data, size, &info);
+    const bool rtcp_parsed = ParseRtcpPacket(data, size, &info);
+    if (ShouldCountVerifiedRtcpControlPacket(
+            enable_srtp_, ice_transport_controller_->IsSrtpActive(),
+            srtcp_enabled_, srtcp_decrypt_ok, rtcp_parsed)) {
+      verified_control_rx_packets_.fetch_add(1, std::memory_order_relaxed);
+    }
     return;
   }
 
@@ -980,6 +983,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
 
   // The negotiated mode is fixed for this transport. Legacy peers send
   // audio/data in plaintext even when their video uses SRTP.
+  bool srtp_decrypt_ok = false;
   const bool is_audio_or_data =
       CheckIsAudioPacket(buffer, size) || CheckIsDataPacket(buffer, size);
   if (enable_srtp_ && (audio_data_srtp_enabled_ || !is_audio_or_data)) {
@@ -993,6 +997,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
                 -result);
       return;
     }
+    srtp_decrypt_ok = true;
     size = static_cast<guint>(len);
   } else {
     if (!CheckIsRtpPacket(buffer, size)) {
@@ -1012,6 +1017,11 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
       if (kv.second == ssrc) {
         ice_transport_controller_->OnReceiveDataAckRtpPacket(buffer, size, ssrc,
                                                              kv.first);
+        if (ShouldCountVerifiedDataAckPacket(
+                enable_srtp_, ice_transport_controller_->IsSrtpActive(),
+                audio_data_srtp_enabled_, srtp_decrypt_ok)) {
+          verified_control_rx_packets_.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
       }
     }
@@ -1291,6 +1301,11 @@ int IceTransport::DestroyIceTransmission() {
   if (ice_transport_controller_) {
     ice_transport_controller_->Destroy();
   }
+
+  verified_control_rx_packets_.store(0, std::memory_order_relaxed);
+  prev_route_packets_rx_ = 0;
+  prev_route_packets_tx_ = 0;
+  prev_route_control_rx_ = 0;
 
   return agent_ret;
 }

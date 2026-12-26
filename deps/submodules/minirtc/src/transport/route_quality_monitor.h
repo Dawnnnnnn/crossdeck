@@ -1,6 +1,7 @@
 #ifndef _ROUTE_QUALITY_MONITOR_H_
 #define _ROUTE_QUALITY_MONITOR_H_
 
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -57,7 +58,75 @@ struct RouteQualitySample {
   double loss_rate = 0.0;
   uint64_t packets_rx = 0;
   uint64_t packets_tx = 0;
+  // Authenticated inbound control/feedback packets (e.g., verified RTCP/SRTCP
+  // and SRTP-authenticated DataAck RTP) received during this sampling interval.
+  // Strictly isolated from `packets_rx` so it never contaminates
+  // `min_packets_for_loss` RTP loss-degradation thresholds.
+  uint64_t control_packets_rx = 0;
 };
+
+// Pure SEC-P1-01 gate determining whether an inbound RTCP/SRTCP packet is
+// authenticated and valid enough to count toward inbound control liveness.
+inline bool ShouldCountVerifiedRtcpControlPacket(bool enable_srtp,
+                                                 bool srtp_active,
+                                                 bool srtcp_enabled,
+                                                 bool srtcp_decrypt_ok,
+                                                 bool parse_rtcp_ok) {
+  if (enable_srtp && !srtp_active) {
+    return false;
+  }
+  if (enable_srtp && srtcp_enabled && !srtcp_decrypt_ok) {
+    return false;
+  }
+  return parse_rtcp_ok;
+}
+
+// Pure SEC-P1-01 gate determining whether an inbound DataAck RTP packet is
+// authenticated enough to count toward inbound control liveness.
+inline bool ShouldCountVerifiedDataAckPacket(bool enable_srtp, bool srtp_active,
+                                             bool audio_data_srtp_enabled,
+                                             bool srtp_decrypt_ok) {
+  if (enable_srtp) {
+    return srtp_active && audio_data_srtp_enabled && srtp_decrypt_ok;
+  }
+  return true;
+}
+
+// Pure delta-construction helper shared by IceTransport and unit tests.
+// Computes per-interval RTP and authenticated control packet deltas without
+// unsigned underflow across resets and derives the clamped loss rate.
+inline RouteQualitySample BuildRouteQualitySample(
+    int64_t now_ms, double rtt_ms, float video_loss_rate, float total_loss_rate,
+    uint32_t cur_packets_rx, uint32_t cur_packets_tx,
+    uint64_t cur_control_packets_rx, uint32_t& prev_packets_rx,
+    uint32_t& prev_packets_tx, uint64_t& prev_control_packets_rx) {
+  RouteQualitySample sample;
+  sample.now_ms = now_ms;
+  sample.rtt_ms = std::isfinite(rtt_ms) ? rtt_ms : -1.0;
+  const double raw_loss = static_cast<double>(
+      video_loss_rate > 0.0f ? video_loss_rate : total_loss_rate);
+  if (!std::isfinite(raw_loss) || raw_loss < 0.0) {
+    sample.loss_rate = 0.0;
+  } else if (raw_loss > 1.0) {
+    sample.loss_rate = 1.0;
+  } else {
+    sample.loss_rate = raw_loss;
+  }
+  sample.packets_rx = (cur_packets_rx >= prev_packets_rx)
+                          ? static_cast<uint64_t>(cur_packets_rx - prev_packets_rx)
+                          : static_cast<uint64_t>(cur_packets_rx);
+  sample.packets_tx = (cur_packets_tx >= prev_packets_tx)
+                          ? static_cast<uint64_t>(cur_packets_tx - prev_packets_tx)
+                          : static_cast<uint64_t>(cur_packets_tx);
+  sample.control_packets_rx =
+      (cur_control_packets_rx >= prev_control_packets_rx)
+          ? (cur_control_packets_rx - prev_control_packets_rx)
+          : cur_control_packets_rx;
+  prev_packets_rx = cur_packets_rx;
+  prev_packets_tx = cur_packets_tx;
+  prev_control_packets_rx = cur_control_packets_rx;
+  return sample;
+}
 
 struct RouteAction {
   RouteActionType type = RouteActionType::None;

@@ -33,13 +33,15 @@ void SetTestEnv(const char* name, const char* value) {
 RouteQualityConfig DefaultConfig() { return RouteQualityConfig{}; }
 
 RouteQualitySample MakeSample(int64_t now_ms, double rtt_ms, double loss_rate,
-                              uint64_t rx = 10, uint64_t tx = 10) {
+                              uint64_t rx = 10, uint64_t tx = 10,
+                              uint64_t ctrl_rx = 0) {
   RouteQualitySample s;
   s.now_ms = now_ms;
   s.rtt_ms = rtt_ms;
   s.loss_rate = loss_rate;
   s.packets_rx = rx;
   s.packets_tx = tx;
+  s.control_packets_rx = ctrl_rx;
   return s;
 }
 
@@ -756,6 +758,174 @@ void TestEmptyNetTrafficStatsZeroInitialization() {
   }
 }
 
+void TestAsymmetricRemoteDesktop60sNoFalseDegrade() {
+  // 1. Controlled host pushes continuous video/audio RTP (packets_tx=100,
+  //    packets_rx=0) after a single initial control RTP packet during grace,
+  //    while authenticated RTCP/SRTCP feedback keeps control_packets_rx >= 1.
+  //    Covers the exact +5.01s post-grace boundary and 60s steady stream.
+  {
+    RouteQualityMonitor monitor(DefaultConfig());
+    monitor.OnRouteChanged(RouteTier::P2P, 10000, true, true);
+    // Initial control packet inside 5s grace period (e.g. Live video settings).
+    assert(monitor.OnSample(MakeSample(10400, -1.0, 0.0, 1, 60, 0)).type ==
+           RouteActionType::None);
+    // First post-grace sample at +5.01s (4610ms since last RTP rx > 4000ms):
+    // must NOT false-degrade when verified control_packets_rx >= 1.
+    assert(monitor.OnSample(MakeSample(15010, -1.0, 0.0, 0, 100, 1)).type ==
+           RouteActionType::None);
+    // Sustain 60s of one-way RTP push with authenticated RTCP control rx.
+    for (int sec = 1; sec <= 60; ++sec) {
+      const RouteAction act = monitor.OnSample(
+          MakeSample(15010 + sec * 1000, -1.0, 0.0, 0, 100, 1));
+      assert(act.type == RouteActionType::None);
+    }
+    const auto snap = monitor.Snapshot();
+    assert(snap.degrade_count == 0);
+    assert(snap.last_degrade_reason.empty());
+  }
+
+  // 2. Independently test liveness proven solely by fresh RTT (rtt_ms=16.0)
+  //    with packets_rx=0 and control_packets_rx=0 across +5.01s and 60s.
+  {
+    RouteQualityMonitor monitor(DefaultConfig());
+    monitor.OnRouteChanged(RouteTier::P2P, 10000, true, true);
+    assert(monitor.OnSample(MakeSample(10400, -1.0, 0.0, 1, 60, 0)).type ==
+           RouteActionType::None);
+    assert(monitor.OnSample(MakeSample(15010, 16.0, 0.0, 0, 100, 0)).type ==
+           RouteActionType::None);
+    for (int sec = 1; sec <= 60; ++sec) {
+      const RouteAction act = monitor.OnSample(
+          MakeSample(15010 + sec * 1000, 16.0, 0.0, 0, 100, 0));
+      assert(act.type == RouteActionType::None);
+    }
+    const auto snap = monitor.Snapshot();
+    assert(snap.degrade_count == 0);
+    assert(snap.last_degrade_reason.empty());
+  }
+}
+
+void TestRealBlackhole4000msFastFallbackPreservedAfterAsymmetricStream() {
+  RouteQualityMonitor monitor(DefaultConfig());
+  monitor.OnRouteChanged(RouteTier::P2P, 10000, true, true);
+  // Healthy asymmetric remote-desktop stream for 10s (past 5s grace period).
+  for (int sec = 0; sec <= 10; ++sec) {
+    const RouteAction act = monitor.OnSample(
+        MakeSample(10000 + sec * 1000, 16.0, 0.0, 0, 100, 2));
+    assert(act.type == RouteActionType::None);
+  }
+  assert(monitor.Snapshot().degrade_count == 0);
+
+  // Genuine silent blackhole starts after t=20000: packets_rx=0,
+  // control_packets_rx=0, rtt_ms=-1.0 while outbound RTP keeps transmitting.
+  assert(monitor.OnSample(MakeSample(21000, -1.0, 0.0, 0, 100, 0)).type ==
+         RouteActionType::None);
+  assert(monitor.OnSample(MakeSample(22000, -1.0, 0.0, 0, 100, 0)).type ==
+         RouteActionType::None);
+  assert(monitor.OnSample(MakeSample(23500, -1.0, 0.0, 0, 100, 0)).type ==
+         RouteActionType::None);
+  assert(monitor.Snapshot().degrade_count == 0);
+
+  // At exact +4000ms (t=24000), must fail over to RelayUdp immediately.
+  const RouteAction act =
+      monitor.OnSample(MakeSample(24000, -1.0, 0.0, 0, 100, 0));
+  assert(act.type == RouteActionType::SwitchToRelayUdp);
+  assert(act.target_tier == RouteTier::RelayUdp);
+  assert(act.reason == "silent-blackhole");
+  assert(monitor.Snapshot().degrade_count == 1);
+  assert(monitor.Snapshot().last_degrade_reason == "silent-blackhole");
+}
+
+void TestControlPacketsIsolatedFromLossThreshold() {
+  RouteQualityMonitor monitor(DefaultConfig());
+  monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+
+  // control_packets_rx=20 (> min_packets_for_loss=5) with packets_rx=0 and
+  // packets_tx=0 must NEVER satisfy min_packets_for_loss or trigger loss
+  // degradation even when loss_rate=0.50.
+  for (int i = 0; i < 20; ++i) {
+    const RouteAction act =
+        monitor.OnSample(MakeSample(5000 + i * 1000, 20.0, 0.50, 0, 0, 20));
+    assert(act.type == RouteActionType::None);
+  }
+  assert(monitor.Snapshot().bad_samples_in_window == 0);
+  assert(monitor.Snapshot().degrade_count == 0);
+
+  // Combined RTP packets=4 (< 5) plus control_packets_rx=15 must still stay
+  // below min_packets_for_loss.
+  for (int i = 0; i < 20; ++i) {
+    const RouteAction act =
+        monitor.OnSample(MakeSample(25000 + i * 1000, 20.0, 0.50, 2, 2, 15));
+    assert(act.type == RouteActionType::None);
+  }
+  assert(monitor.Snapshot().bad_samples_in_window == 0);
+  assert(monitor.Snapshot().degrade_count == 0);
+
+  // Once real RTP packets reach 5 (2 rx + 3 tx), high-loss degrades normally.
+  RouteAction loss_act;
+  for (int i = 0; i < 15; ++i) {
+    loss_act =
+        monitor.OnSample(MakeSample(45000 + i * 1000, 20.0, 0.50, 2, 3, 15));
+    if (i < 14) {
+      assert(loss_act.type == RouteActionType::None);
+    }
+  }
+  assert(loss_act.type == RouteActionType::SwitchToRelayUdp);
+  assert(loss_act.reason == "high-loss");
+}
+
+void TestIceTransportSampleGlueAndSpoofedSrtcpBlackhole() {
+  RouteQualityMonitor monitor(DefaultConfig());
+  monitor.OnRouteChanged(RouteTier::P2P, 10000, true, true);
+  uint32_t prev_rx = 0;
+  uint32_t prev_tx = 0;
+  uint64_t prev_ctrl = 0;
+  uint64_t verified_ctrl = 0;
+  uint32_t cur_rx = 1;
+  uint32_t cur_tx = 60;
+
+  // Initial grace packet.
+  const RouteQualitySample s0 = BuildRouteQualitySample(
+      10400, -1.0, 0.0f, 0.0f, cur_rx, cur_tx, verified_ctrl, prev_rx, prev_tx,
+      prev_ctrl);
+  assert(monitor.OnSample(s0).type == RouteActionType::None);
+
+  // 10s of verified SRTCP keepalive under zero inbound RTP.
+  for (int sec = 1; sec <= 10; ++sec) {
+    cur_tx += 100;
+    if (ShouldCountVerifiedRtcpControlPacket(true, true, true, true, true)) {
+      ++verified_ctrl;
+    }
+    const RouteQualitySample s = BuildRouteQualitySample(
+        15000 + sec * 1000, -1.0, 0.0f, 0.0f, cur_rx, cur_tx, verified_ctrl,
+        prev_rx, prev_tx, prev_ctrl);
+    assert(s.packets_rx == 0 && s.packets_tx == 100 &&
+           s.control_packets_rx == 1);
+    assert(monitor.OnSample(s).type == RouteActionType::None);
+  }
+
+  // Genuine blackhole + flood of spoofed/decrypt-failed SRTCP -> still
+  // switches to RelayUdp at exact +4000ms.
+  for (int step = 1; step <= 4; ++step) {
+    cur_tx += 100;
+    for (int f = 0; f < 50; ++f) {
+      if (ShouldCountVerifiedRtcpControlPacket(true, true, true, false, true)) {
+        ++verified_ctrl;
+      }
+    }
+    const RouteQualitySample s = BuildRouteQualitySample(
+        25000 + step * 1000, -1.0, 0.0f, 0.0f, cur_rx, cur_tx, verified_ctrl,
+        prev_rx, prev_tx, prev_ctrl);
+    assert(s.control_packets_rx == 0);
+    const RouteAction act = monitor.OnSample(s);
+    if (step < 4) {
+      assert(act.type == RouteActionType::None);
+    } else {
+      assert(act.type == RouteActionType::SwitchToRelayUdp);
+      assert(act.reason == "silent-blackhole");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -775,6 +945,10 @@ int main() {
   TestB3SteadyHighLatencyWanAndS8SpikeRegression();
   TestPeriodicUpgradeSkippedShortRetryAndAnswerStagger();
   TestEmptyNetTrafficStatsZeroInitialization();
+  TestAsymmetricRemoteDesktop60sNoFalseDegrade();
+  TestRealBlackhole4000msFastFallbackPreservedAfterAsymmetricStream();
+  TestControlPacketsIsolatedFromLossThreshold();
+  TestIceTransportSampleGlueAndSpoofedSrtcpBlackhole();
   std::cout << "All route_quality_monitor tests passed!" << std::endl;
   return 0;
 }

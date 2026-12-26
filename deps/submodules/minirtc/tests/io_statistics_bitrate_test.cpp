@@ -1,8 +1,10 @@
 // c++ -std=c++17 -pthread -Isrc/statistics tests/io_statistics_bitrate_test.cpp src/statistics/io_statistics.cpp -o bitrate-test
 #include "io_statistics.h"
+#include "../src/transport/route_quality_monitor.h"
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -144,5 +146,161 @@ int main() {
     return true;
   };
 
-  return rates_ok && limits_ok && check_loss() ? 0 : 1;
+  // Issue #9 glue regression: verify IceTransport RouteQualitySample delta
+  // construction, SEC-P1-01 authenticated RTCP/SRTCP/DataAck gating, and
+  // counter reset underflow protection without requiring extra link objects.
+  auto check_route_sample_glue = []() -> bool {
+    using minirtc::BuildRouteQualitySample;
+    using minirtc::RouteQualitySample;
+    using minirtc::ShouldCountVerifiedDataAckPacket;
+    using minirtc::ShouldCountVerifiedRtcpControlPacket;
+
+    // 1. SEC-P1-01 authentication gates: unauthenticated / decrypt-failed /
+    //    malformed RTCP or DataAck packets MUST NEVER increment control rx.
+    if (ShouldCountVerifiedRtcpControlPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/false,
+            /*srtcp_enabled=*/true, /*srtcp_decrypt_ok=*/true,
+            /*parse_rtcp_ok=*/true)) {
+      std::cerr << "Pre-DTLS RTCP must not be counted\n";
+      return false;
+    }
+    if (ShouldCountVerifiedRtcpControlPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/true,
+            /*srtcp_enabled=*/true, /*srtcp_decrypt_ok=*/false,
+            /*parse_rtcp_ok=*/true)) {
+      std::cerr << "SRTCP decrypt failure must not be counted\n";
+      return false;
+    }
+    if (ShouldCountVerifiedRtcpControlPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/true,
+            /*srtcp_enabled=*/true, /*srtcp_decrypt_ok=*/true,
+            /*parse_rtcp_ok=*/false)) {
+      std::cerr << "Malformed RTCP must not be counted\n";
+      return false;
+    }
+    if (!ShouldCountVerifiedRtcpControlPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/true,
+            /*srtcp_enabled=*/true, /*srtcp_decrypt_ok=*/true,
+            /*parse_rtcp_ok=*/true)) {
+      std::cerr << "Authenticated valid SRTCP must be counted\n";
+      return false;
+    }
+    if (!ShouldCountVerifiedRtcpControlPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/true,
+            /*srtcp_enabled=*/false, /*srtcp_decrypt_ok=*/true,
+            /*parse_rtcp_ok=*/true)) {
+      std::cerr << "Post-DTLS legacy RTCP must be counted\n";
+      return false;
+    }
+    if (ShouldCountVerifiedDataAckPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/false,
+            /*audio_data_srtp_enabled=*/true, /*srtp_decrypt_ok=*/true) ||
+        ShouldCountVerifiedDataAckPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/true,
+            /*audio_data_srtp_enabled=*/true, /*srtp_decrypt_ok=*/false) ||
+        ShouldCountVerifiedDataAckPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/true,
+            /*audio_data_srtp_enabled=*/false, /*srtp_decrypt_ok=*/false) ||
+        !ShouldCountVerifiedDataAckPacket(
+            /*enable_srtp=*/true, /*srtp_active=*/true,
+            /*audio_data_srtp_enabled=*/true, /*srtp_decrypt_ok=*/true)) {
+      std::cerr << "SEC-P1-01 DataAck authentication gate mismatch\n";
+      return false;
+    }
+
+    // 2. Asymmetric remote-desktop glue using real IOStatistics counters:
+    //    only outbound RTP + verified inbound SRTCP (zero inbound RTP)
+    //    produces packets_rx == 0, packets_tx > 0, control_packets_rx > 0,
+    //    while forged/decrypt-failed SRTCP leaves control_packets_rx == 0.
+    Stats::NetTrafficStats tx_only_report{};
+    std::promise<void> tx_only_done;
+    auto tx_only_future = tx_only_done.get_future();
+    bool got_tx_only = false;
+    Stats tx_only_stats([&](const Stats::NetTrafficStats& report) {
+      if (got_tx_only) return;
+      tx_only_report = report;
+      got_tx_only = true;
+      tx_only_done.set_value();
+    });
+    for (int i = 0; i < 60; ++i) {
+      tx_only_stats.IncrementVideoOutboundRtpPacketCount();
+    }
+    tx_only_stats.Start();
+    const bool ok_tx_only =
+        tx_only_future.wait_for(std::chrono::seconds(10)) ==
+        std::future_status::ready;
+    tx_only_stats.Stop();
+    if (!ok_tx_only) {
+      std::cerr << "Timed out waiting for tx-only IOStatistics report\n";
+      return false;
+    }
+
+    uint32_t prev_rx = 0;
+    uint32_t prev_tx = 0;
+    uint64_t prev_ctrl = 0;
+    uint64_t verified_ctrl_counter = 0;
+
+    // Authenticated SRTCP increments counter; decrypt-failed SRTCP does not.
+    if (ShouldCountVerifiedRtcpControlPacket(true, true, true, true, true)) {
+      ++verified_ctrl_counter;
+    }
+    if (ShouldCountVerifiedRtcpControlPacket(true, true, true, false, true)) {
+      ++verified_ctrl_counter;
+    }
+    const RouteQualitySample s1 = BuildRouteQualitySample(
+        16000, -1.0, tx_only_report.video_inbound_stats.loss_rate,
+        tx_only_report.total_inbound_stats.loss_rate,
+        tx_only_report.total_inbound_stats.rtp_packet_count,
+        tx_only_report.total_outbound_stats.rtp_packet_count,
+        verified_ctrl_counter, prev_rx, prev_tx, prev_ctrl);
+    if (s1.packets_rx != 0 || s1.packets_tx != 60 ||
+        s1.control_packets_rx != 1) {
+      std::cerr << "Asymmetric IOStatistics glue delta mismatch\n";
+      return false;
+    }
+
+    // Spoofed/decrypt-failed SRTCP flood during blackhole yields ctrl delta=0.
+    for (int forged = 0; forged < 50; ++forged) {
+      if (ShouldCountVerifiedRtcpControlPacket(true, true, true, false, true)) {
+        ++verified_ctrl_counter;
+      }
+    }
+    const RouteQualitySample s2 = BuildRouteQualitySample(
+        17000, -1.0, 0.0f, 0.0f, /*cur_rx=*/0, /*cur_tx=*/120,
+        verified_ctrl_counter, prev_rx, prev_tx, prev_ctrl);
+    if (s2.packets_rx != 0 || s2.packets_tx != 60 ||
+        s2.control_packets_rx != 0) {
+      std::cerr << "Spoofed SRTCP polluted control_packets_rx\n";
+      return false;
+    }
+
+    // 3. Counter reset / rebuild must not underflow unsigned deltas, and
+    //    out-of-range or NaN loss/RTT values must be sanitized cleanly.
+    const RouteQualitySample after_reset = BuildRouteQualitySample(
+        30000, std::numeric_limits<double>::quiet_NaN(), 0.0f,
+        std::numeric_limits<float>::quiet_NaN(), /*cur_rx=*/0, /*cur_tx=*/12,
+        /*cur_ctrl=*/0, prev_rx, prev_tx, prev_ctrl);
+    if (after_reset.packets_rx != 0 || after_reset.packets_tx != 12 ||
+        after_reset.control_packets_rx != 0 || after_reset.rtt_ms != -1.0 ||
+        after_reset.loss_rate != 0.0) {
+      std::cerr << "Reset delta underflow or NaN sanitization failed\n";
+      return false;
+    }
+    const RouteQualitySample next_after_reset = BuildRouteQualitySample(
+        31000, 18.5, 1.5f, 0.1f, /*cur_rx=*/3, /*cur_tx=*/72, /*cur_ctrl=*/3,
+        prev_rx, prev_tx, prev_ctrl);
+    if (next_after_reset.packets_rx != 3 ||
+        next_after_reset.packets_tx != 60 ||
+        next_after_reset.control_packets_rx != 3 ||
+        std::fabs(next_after_reset.loss_rate - 1.0) > 1e-9 ||
+        std::fabs(next_after_reset.rtt_ms - 18.5) > 1e-9) {
+      std::cerr << "Post-reset incremental delta mismatch\n";
+      return false;
+    }
+    return true;
+  };
+
+  return rates_ok && limits_ok && check_loss() && check_route_sample_glue()
+             ? 0
+             : 1;
 }
