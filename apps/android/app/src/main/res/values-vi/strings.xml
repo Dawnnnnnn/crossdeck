@@ -706,10 +706,6 @@
     <string name="text_e36cdd570f98cc50" formatted="false">"Bị tường lửa chặn"</string>
     <string name="text_5afdac77e6a215ff" formatted="false">"Tự hạ cấp"</string>
     <string name="text_8831dec1a24b017b" formatted="false">"Tự hạ cấp {0} lần"</string>
-    <string name="text_0191875c594f3bd2" formatted="false">"Thử lại P2P"</string>
-    <string name="text_dbf995773dcaf37b" formatted="false">"Đã yêu cầu thử lại P2P"</string>
-    <string name="text_a8f5d96c7362d225" formatted="false">"Chuyển tuyến thất bại. Vui lòng thử lại."</string>
-    <string name="text_dabb1667d88f3143" formatted="false">"Tuyến mạng"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Tay cầm chơi game"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"Văn bản khay nhớ tạm vượt quá 4 MiB"</string>
     <string name="text_bd9890ee0dd4a7ec" formatted="false">"Kiểm tra / Cập nhật từ xa"</string>
@@ -781,14 +777,12 @@
     <string name="text_87f80bd40d7156a4" formatted="false">" (tự khớp màn hình ngang)"</string>
     <string name="text_b61f4a337d73cae5" formatted="false">"Thanh kỹ năng MMO"</string>
     <string name="text_b11ca45ea4eb0e31" formatted="false">"Mã hóa phương tiện đầu cuối SRTP đang bật"</string>
-    <string name="text_c1ef2d79b140d741" formatted="false">"Chẩn đoán nâng cao và chuyển tuyến"</string>
     <string name="text_f17ef870bc792a21" formatted="false">"Đang giữ khung hình hiện tại; phiên sẽ tự tiếp tục khi mạng khôi phục"</string>
     <string name="text_6ecae390dd1aba06" formatted="false">"Giữ cố định màn hình khi con trỏ chạm cạnh"</string>
     <string name="text_725f500a9e3ba493" formatted="false">"Ẩn nút nổi ở chế độ toàn màn hình"</string>
     <string name="text_ef7e59ea6ba9b43e" formatted="false">"Chia sẻ micrô (đang kết nối…)"</string>
     <string name="text_663abf0c92168a4f" formatted="false">"Lập trình, tài liệu và bảng tính ưu tiên độ nét chữ"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Định dạng mã chia sẻ không hợp lệ"</string>
-    <string name="text_06e30ac18a3a74c0" formatted="false">"Chuyển sang trung chuyển"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Chuyển màn hình"</string>
     <string name="text_884eb2a4c3e1536b" formatted="false">"Tiết kiệm dữ liệu"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Tự đồng bộ khay nhớ tạm hai chiều"</string>
@@ -815,7 +809,6 @@
     <string name="text_0b20e059caa2a2be" formatted="false">"Màn hình {0}"</string>
     <string name="text_5ca6730d44152201" formatted="false">"Công cụ"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Hiển thị viên trạng thái mạng góc trên trái, xuyên chạm 100%"</string>
-    <string name="text_c84f538fc42a0665" formatted="false">"Đã chuyển sang tuyến trung chuyển"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Đã chuyển sang tay cầm ảo Xbox tiêu chuẩn"</string>
     <string name="text_2d1c19dfac94d9e7" formatted="false">"Đã chuyển sang chế độ mượt tiết kiệm dữ liệu để giảm giật"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Đã gửi lệnh khóa màn hình"</string>
@@ -899,7 +892,6 @@
     <string name="text_59748124a68abf50" formatted="false">"Chế độ chạm"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Vui lòng chọn Khởi động lại trong menu hệ thống ở góc trên bên trái của máy từ xa."</string>
     <string name="text_2fd5cd763760cdde" formatted="false">"Vui lòng chọn Khởi động lại trong menu hệ thống trên máy từ xa."</string>
-    <string name="text_6e4046b5c34ba27c" formatted="false">"Vui lòng kiểm tra mạng rồi thử lại, hoặc chuyển sang kết nối tiếp sức."</string>
     <string name="text_fc50a99caae0cddc" formatted="false">"Bỏ qua"</string>
     <string name="text_fabf516694310238" formatted="false">"Chạm để chọn và chỉnh cỡ bằng thanh trượt dưới; kéo để đổi vị trí"</string>
     <string name="text_275ffd4a3d683649" formatted="false">"Thao tác nguồn từ xa"</string>
@@ -950,4 +942,7 @@
     <string name="text_0cf8e5bdc03e61a4" formatted="false">"Kính lúp chạm chính xác"</string>
     <string name="text_c487fb5279a648f2" formatted="false">"Dịch con trỏ lên trên đầu ngón tay 16dp ở chế độ chạm để tránh che các nút nhỏ"</string>
     <string name="text_fe7526a2a44423fe" formatted="false">"Hiển thị kính ngắm phóng đại phía trên ngón tay khi nhấn giữ hoặc kéo tinh chỉnh ở chế độ chạm"</string>
+    <string name="text_aa20d6e812ea79cb" formatted="false">"Đang tự động tối ưu P2P trực tiếp"</string>
+    <string name="text_42fe09d122e9157e" formatted="false">"Chẩn đoán đường truyền"</string>
+    <string name="text_fa40d4a4eee1f3ba" formatted="false">"Vui lòng kiểm tra mạng rồi thử lại."</string>
 </resources>

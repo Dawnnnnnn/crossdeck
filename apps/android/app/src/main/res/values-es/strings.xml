@@ -706,10 +706,6 @@
     <string name="text_e36cdd570f98cc50" formatted="false">"Bloqueado por firewall"</string>
     <string name="text_5afdac77e6a215ff" formatted="false">"Degradación"</string>
     <string name="text_8831dec1a24b017b" formatted="false">"Degradado auto. {0}×"</string>
-    <string name="text_0191875c594f3bd2" formatted="false">"Reintentar P2P"</string>
-    <string name="text_dbf995773dcaf37b" formatted="false">"Reintento P2P solicitado"</string>
-    <string name="text_a8f5d96c7362d225" formatted="false">"No se pudo cambiar la ruta. Inténtalo de nuevo."</string>
-    <string name="text_dabb1667d88f3143" formatted="false">"Ruta de red"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Mando"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"El texto del portapapeles supera los 4 MiB"</string>
     <string name="text_bd9890ee0dd4a7ec" formatted="false">"Comprobar / Actualización remota"</string>
@@ -781,14 +777,12 @@
     <string name="text_87f80bd40d7156a4" formatted="false">" (horizontal ajustado automáticamente)"</string>
     <string name="text_b61f4a337d73cae5" formatted="false">"Barra de habilidades MMO"</string>
     <string name="text_b11ca45ea4eb0e31" formatted="false">"Cifrado multimedia de extremo a extremo SRTP activo"</string>
-    <string name="text_c1ef2d79b140d741" formatted="false">"Diagnóstico avanzado y enrutamiento"</string>
     <string name="text_f17ef870bc792a21" formatted="false">"Se mantiene la imagen actual; la sesión se reanudará al recuperar la red"</string>
     <string name="text_6ecae390dd1aba06" formatted="false">"Mantener pantalla fija en los bordes del cursor"</string>
     <string name="text_725f500a9e3ba493" formatted="false">"Ocultar botón flotante en pantalla completa"</string>
     <string name="text_ef7e59ea6ba9b43e" formatted="false">"Compartir micrófono (conectando…)"</string>
     <string name="text_663abf0c92168a4f" formatted="false">"Código, documentos y hojas con máxima nitidez"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Formato de código para compartir no válido"</string>
-    <string name="text_06e30ac18a3a74c0" formatted="false">"Cambiar a retransmisión"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Cambiar monitor"</string>
     <string name="text_884eb2a4c3e1536b" formatted="false">"Ahorro de datos"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Sincronización automática bidireccional del portapapeles"</string>
@@ -815,7 +809,6 @@
     <string name="text_0b20e059caa2a2be" formatted="false">"Pantalla {0}"</string>
     <string name="text_5ca6730d44152201" formatted="false">"Herramientas"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Cápsula de red minimalista arriba a la izquierda, 100 % transparente al toque"</string>
-    <string name="text_c84f538fc42a0665" formatted="false">"Cambiado a ruta de retransmisión"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Cambiado a mando virtual Xbox estándar"</string>
     <string name="text_2d1c19dfac94d9e7" formatted="false">"Cambiado a modo fluido de ahorro para reducir tirones"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Comando de bloqueo de pantalla enviado"</string>
@@ -899,7 +892,6 @@
     <string name="text_59748124a68abf50" formatted="false">"Modo táctil"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Selecciona Reiniciar en el menú del sistema arriba a la izquierda del equipo remoto."</string>
     <string name="text_2fd5cd763760cdde" formatted="false">"Selecciona Reiniciar en el menú del sistema remoto."</string>
-    <string name="text_6e4046b5c34ba27c" formatted="false">"Comprueba tu red y vuelve a intentarlo, o cambia a conexión por relé."</string>
     <string name="text_fc50a99caae0cddc" formatted="false">"Omitir"</string>
     <string name="text_fabf516694310238" formatted="false">"Toca para seleccionar, cambia el tamaño abajo y arrastra para mover"</string>
     <string name="text_275ffd4a3d683649" formatted="false">"Acciones rápidas de energía remota"</string>
@@ -950,4 +942,7 @@
     <string name="text_0cf8e5bdc03e61a4" formatted="false">"Lupa táctil de precisión"</string>
     <string name="text_c487fb5279a648f2" formatted="false">"Desplaza el puntero 16dp por encima del dedo en modo táctil para no tapar botones pequeños"</string>
     <string name="text_fe7526a2a44423fe" formatted="false">"Muestra una mira aumentada sobre el dedo al mantener pulsado o arrastrar con precisión en modo táctil"</string>
+    <string name="text_aa20d6e812ea79cb" formatted="false">"Optimizando P2P directo automáticamente"</string>
+    <string name="text_42fe09d122e9157e" formatted="false">"Diagnóstico de enlace"</string>
+    <string name="text_fa40d4a4eee1f3ba" formatted="false">"Comprueba tu red y vuelve a intentarlo."</string>
 </resources>

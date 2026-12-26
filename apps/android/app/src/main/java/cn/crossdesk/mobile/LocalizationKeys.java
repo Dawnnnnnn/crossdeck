@@ -712,10 +712,6 @@ final class LocalizationKeys {
         IDS.put("防火墙拦截", R.string.text_e36cdd570f98cc50);
         IDS.put("自动降级", R.string.text_5afdac77e6a215ff);
         IDS.put("自动降级 {0} 次", R.string.text_8831dec1a24b017b);
-        IDS.put("重打洞", R.string.text_0191875c594f3bd2);
-        IDS.put("已请求重新打洞", R.string.text_dbf995773dcaf37b);
-        IDS.put("路由切换失败，请重试。", R.string.text_a8f5d96c7362d225);
-        IDS.put("网络路由", R.string.text_dabb1667d88f3143);
         IDS.put("游戏手柄", R.string.text_4e2a817d9b817d65);
         IDS.put("剪贴板文本超过 4 MiB", R.string.text_db43c41a66bda2a8);
         IDS.put("检查 / 远程升级", R.string.text_bd9890ee0dd4a7ec);
@@ -787,14 +783,12 @@ final class LocalizationKeys {
         IDS.put("（自动匹配本机横屏）", R.string.text_87f80bd40d7156a4);
         IDS.put("MMO 技能栏", R.string.text_b61f4a337d73cae5);
         IDS.put("SRTP 端到端媒体加密已启用", R.string.text_b11ca45ea4eb0e31);
-        IDS.put("专业诊断与路由切换", R.string.text_c1ef2d79b140d741);
         IDS.put("保留当前画面，恢复网络后将自动续接会话", R.string.text_f17ef870bc792a21);
         IDS.put("光标贴边保持画面原位", R.string.text_6ecae390dd1aba06);
         IDS.put("全屏隐藏悬浮球", R.string.text_725f500a9e3ba493);
         IDS.put("共享麦克风（连接中…）", R.string.text_ef7e59ea6ba9b43e);
         IDS.put("写代码、文档与表格，优先原生清晰度", R.string.text_663abf0c92168a4f);
         IDS.put("分享码格式无效", R.string.text_5a54f1eb04c0d968);
-        IDS.put("切换中继", R.string.text_06e30ac18a3a74c0);
         IDS.put("切换显示器", R.string.text_63e9cbfa49ef186f);
         IDS.put("切省流", R.string.text_884eb2a4c3e1536b);
         IDS.put("剪贴板双向自动同步", R.string.text_ef8f770d16f12799);
@@ -821,7 +815,6 @@ final class LocalizationKeys {
         IDS.put("屏幕 {0}", R.string.text_0b20e059caa2a2be);
         IDS.put("工具", R.string.text_5ca6730d44152201);
         IDS.put("左上角常驻极简网络胶囊，100% 触控透传不挡操作", R.string.text_ad3ad3fa1ea3d781);
-        IDS.put("已切换至中继链路", R.string.text_c84f538fc42a0665);
         IDS.put("已切换至标准 Xbox 虚拟手柄", R.string.text_73eea5040a2d6ee2);
         IDS.put("已切换至流畅省流模式以缓解卡顿", R.string.text_2d1c19dfac94d9e7);
         IDS.put("已发送锁屏指令", R.string.text_ff0f2257f262e666);
@@ -905,7 +898,6 @@ final class LocalizationKeys {
         IDS.put("触控模式", R.string.text_59748124a68abf50);
         IDS.put("请在远端左上角系统菜单中选择重新启动", R.string.text_1f63b1bbb0761899);
         IDS.put("请在远端系统菜单中选择重新启动", R.string.text_2fd5cd763760cdde);
-        IDS.put("请检查网络状态后重试，或尝试切换中继连接", R.string.text_6e4046b5c34ba27c);
         IDS.put("跳过", R.string.text_fc50a99caae0cddc);
         IDS.put("轻点选中并用底部滑块调大小，拖动调整位置", R.string.text_fabf516694310238);
         IDS.put("远端电源快捷操作", R.string.text_275ffd4a3d683649);
@@ -956,6 +948,9 @@ final class LocalizationKeys {
         IDS.put("精准触控放大镜", R.string.text_0cf8e5bdc03e61a4);
         IDS.put("触控模式下将指针相对指尖上移 16dp，避免手指遮挡小按钮", R.string.text_c487fb5279a648f2);
         IDS.put("触控模式下长按或拖点时在指尖上方显示放大准星", R.string.text_fe7526a2a44423fe);
+        IDS.put("自动优化直连中", R.string.text_aa20d6e812ea79cb);
+        IDS.put("专业链路诊断", R.string.text_42fe09d122e9157e);
+        IDS.put("请检查网络状态后重试", R.string.text_fa40d4a4eee1f3ba);
     }
     private LocalizationKeys() {}
 }

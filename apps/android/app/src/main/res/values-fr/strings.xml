@@ -706,10 +706,6 @@
     <string name="text_e36cdd570f98cc50" formatted="false">"Bloqué par pare-feu"</string>
     <string name="text_5afdac77e6a215ff" formatted="false">"Dégradation"</string>
     <string name="text_8831dec1a24b017b" formatted="false">"Rétrogradé auto. {0}×"</string>
-    <string name="text_0191875c594f3bd2" formatted="false">"Relancer P2P"</string>
-    <string name="text_dbf995773dcaf37b" formatted="false">"Relance P2P demandée"</string>
-    <string name="text_a8f5d96c7362d225" formatted="false">"Échec du changement de route. Veuillez réessayer."</string>
-    <string name="text_dabb1667d88f3143" formatted="false">"Route réseau"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Manette"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"Le texte du presse-papiers dépasse 4 Mio"</string>
     <string name="text_bd9890ee0dd4a7ec" formatted="false">"Vérifier / Mise à jour distante"</string>
@@ -781,14 +777,12 @@
     <string name="text_87f80bd40d7156a4" formatted="false">" (paysage adapté automatiquement)"</string>
     <string name="text_b61f4a337d73cae5" formatted="false">"Barre de sorts MMO"</string>
     <string name="text_b11ca45ea4eb0e31" formatted="false">"Chiffrement média de bout en bout SRTP actif"</string>
-    <string name="text_c1ef2d79b140d741" formatted="false">"Diagnostic avancé et routage"</string>
     <string name="text_f17ef870bc792a21" formatted="false">"Image actuelle conservée ; la session reprendra dès le retour du réseau"</string>
     <string name="text_6ecae390dd1aba06" formatted="false">"Garder l’écran fixe aux bords du curseur"</string>
     <string name="text_725f500a9e3ba493" formatted="false">"Masquer la bulle flottante en plein écran"</string>
     <string name="text_ef7e59ea6ba9b43e" formatted="false">"Partager le micro (connexion…)"</string>
     <string name="text_663abf0c92168a4f" formatted="false">"Code, documents et tableurs avec netteté maximale"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Format de code de partage invalide"</string>
-    <string name="text_06e30ac18a3a74c0" formatted="false">"Passer en relais"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Changer d’écran"</string>
     <string name="text_884eb2a4c3e1536b" formatted="false">"Mode éco"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Synchro auto bidirectionnelle du presse-papiers"</string>
@@ -815,7 +809,6 @@
     <string name="text_0b20e059caa2a2be" formatted="false">"Écran {0}"</string>
     <string name="text_5ca6730d44152201" formatted="false">"Outils"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Pastille réseau minimale en haut à gauche, 100 % transparente au toucher"</string>
-    <string name="text_c84f538fc42a0665" formatted="false">"Basculé sur le relais"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Manette virtuelle Xbox standard activée"</string>
     <string name="text_2d1c19dfac94d9e7" formatted="false">"Mode fluide économe activé pour réduire les saccades"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Commande de verrouillage envoyée"</string>
@@ -899,7 +892,6 @@
     <string name="text_59748124a68abf50" formatted="false">"Mode tactile"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Veuillez choisir Redémarrer dans le menu système en haut à gauche de l’écran distant."</string>
     <string name="text_2fd5cd763760cdde" formatted="false">"Veuillez sélectionner Redémarrer dans le menu système distant."</string>
-    <string name="text_6e4046b5c34ba27c" formatted="false">"Vérifiez votre réseau puis réessayez, ou basculez sur le relais."</string>
     <string name="text_fc50a99caae0cddc" formatted="false">"Ignorer"</string>
     <string name="text_fabf516694310238" formatted="false">"Touchez pour sélectionner, redimensionnez en bas et glissez pour déplacer"</string>
     <string name="text_275ffd4a3d683649" formatted="false">"Actions d’alimentation à distance"</string>
@@ -950,4 +942,7 @@
     <string name="text_0cf8e5bdc03e61a4" formatted="false">"Loupe tactile de précision"</string>
     <string name="text_c487fb5279a648f2" formatted="false">"Décale le pointeur de 16dp au-dessus du doigt en mode tactile pour ne pas masquer les petits boutons"</string>
     <string name="text_fe7526a2a44423fe" formatted="false">"Affiche un réticule grossissant au-dessus du doigt lors d’un appui long ou d’un glissement précis en mode tactile"</string>
+    <string name="text_aa20d6e812ea79cb" formatted="false">"Optimisation auto du P2P direct"</string>
+    <string name="text_42fe09d122e9157e" formatted="false">"Diagnostic réseau"</string>
+    <string name="text_fa40d4a4eee1f3ba" formatted="false">"Vérifiez votre réseau puis réessayez."</string>
 </resources>

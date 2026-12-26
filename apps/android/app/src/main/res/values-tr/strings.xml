@@ -706,10 +706,6 @@
     <string name="text_e36cdd570f98cc50" formatted="false">"Güvenlik duvarı engelledi"</string>
     <string name="text_5afdac77e6a215ff" formatted="false">"Otomatik düşürme"</string>
     <string name="text_8831dec1a24b017b" formatted="false">"Otomatik düşürme {0}×"</string>
-    <string name="text_0191875c594f3bd2" formatted="false">"Yeniden dene"</string>
-    <string name="text_dbf995773dcaf37b" formatted="false">"P2P yeniden deneme istendi"</string>
-    <string name="text_a8f5d96c7362d225" formatted="false">"Rota değiştirilemedi. Lütfen tekrar deneyin."</string>
-    <string name="text_dabb1667d88f3143" formatted="false">"Ağ rotası"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Oyun kolu"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"Pano metni 4 MiB sınırını aşıyor"</string>
     <string name="text_bd9890ee0dd4a7ec" formatted="false">"Denetle / Uzaktan Güncelle"</string>
@@ -781,14 +777,12 @@
     <string name="text_87f80bd40d7156a4" formatted="false">" (otomatik yatay ekran)"</string>
     <string name="text_b61f4a337d73cae5" formatted="false">"MMO Yetenek Çubuğu"</string>
     <string name="text_b11ca45ea4eb0e31" formatted="false">"SRTP uçtan uca medya şifrelemesi etkin"</string>
-    <string name="text_c1ef2d79b140d741" formatted="false">"Gelişmiş tanılama ve yönlendirme"</string>
     <string name="text_f17ef870bc792a21" formatted="false">"Mevcut kare korunuyor; ağ düzeldiğinde oturum otomatik devam edecek"</string>
     <string name="text_6ecae390dd1aba06" formatted="false">"İmleç kenarlarında ekranı sabit tut"</string>
     <string name="text_725f500a9e3ba493" formatted="false">"Tam ekranda kayan düğmeyi gizle"</string>
     <string name="text_ef7e59ea6ba9b43e" formatted="false">"Mikrofon paylaş (bağlanıyor…)"</string>
     <string name="text_663abf0c92168a4f" formatted="false">"Kod, belge ve tablolar için doğal netlik önceliği"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Geçersiz paylaşım kodu biçimi"</string>
-    <string name="text_06e30ac18a3a74c0" formatted="false">"Aktarmaya geç"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Ekran değiştir"</string>
     <string name="text_884eb2a4c3e1536b" formatted="false">"Veri tasarrufu"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Panoyu çift yönlü otomatik eşitle"</string>
@@ -815,7 +809,6 @@
     <string name="text_0b20e059caa2a2be" formatted="false">"Ekran {0}"</string>
     <string name="text_5ca6730d44152201" formatted="false">"Araçlar"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Sol üstte dokunmayı %100 geçiren minimal ağ kapsülü"</string>
-    <string name="text_c84f538fc42a0665" formatted="false">"Aktarma rotasına geçildi"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Standart Xbox sanal oyun koluna geçildi"</string>
     <string name="text_2d1c19dfac94d9e7" formatted="false">"Takılmayı azaltmak için akıcı veri tasarrufu moduna geçildi"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Ekran kilitleme komutu gönderildi"</string>
@@ -899,7 +892,6 @@
     <string name="text_59748124a68abf50" formatted="false">"Dokunmatik Mod"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Lütfen uzak bilgisayarın sol üstündeki sistem menüsünden Yeniden Başlat’ı seçin."</string>
     <string name="text_2fd5cd763760cdde" formatted="false">"Lütfen uzak sistem menüsünden Yeniden Başlat’ı seçin."</string>
-    <string name="text_6e4046b5c34ba27c" formatted="false">"Ağ durumunuzu kontrol edip yeniden deneyin veya aktarma bağlantısına geçin."</string>
     <string name="text_fc50a99caae0cddc" formatted="false">"Atla"</string>
     <string name="text_fabf516694310238" formatted="false">"Seçmek için dokunun, alttaki kaydırıcıyla boyutlandırın, taşımak için sürükleyin"</string>
     <string name="text_275ffd4a3d683649" formatted="false">"Uzak güç kısayolları"</string>
@@ -950,4 +942,7 @@
     <string name="text_0cf8e5bdc03e61a4" formatted="false">"Hassas Dokunma Büyüteci"</string>
     <string name="text_c487fb5279a648f2" formatted="false">"Dokunma modunda işaretçiyi parmak ucunun 16dp üzerine kaydırarak küçük düğmelerin kapanmasını önler"</string>
     <string name="text_fe7526a2a44423fe" formatted="false">"Dokunma modunda uzun basarken veya hassas sürüklerken parmağınızın üzerinde büyütülmüş nişangâh gösterir"</string>
+    <string name="text_aa20d6e812ea79cb" formatted="false">"Doğrudan P2P otomatik optimize ediliyor"</string>
+    <string name="text_42fe09d122e9157e" formatted="false">"Bağlantı tanılaması"</string>
+    <string name="text_fa40d4a4eee1f3ba" formatted="false">"Ağ durumunuzu kontrol edip yeniden deneyin."</string>
 </resources>

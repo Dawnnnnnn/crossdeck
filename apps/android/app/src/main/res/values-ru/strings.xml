@@ -706,10 +706,6 @@
     <string name="text_e36cdd570f98cc50" formatted="false">"Заблокировано брандмауэром"</string>
     <string name="text_5afdac77e6a215ff" formatted="false">"Понижение"</string>
     <string name="text_8831dec1a24b017b" formatted="false">"Автопонижений: {0}"</string>
-    <string name="text_0191875c594f3bd2" formatted="false">"Повторить NAT"</string>
-    <string name="text_dbf995773dcaf37b" formatted="false">"Запрошено повторное P2P-соединение"</string>
-    <string name="text_a8f5d96c7362d225" formatted="false">"Не удалось переключить маршрут. Повторите попытку."</string>
-    <string name="text_dabb1667d88f3143" formatted="false">"Сетевой маршрут"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Геймпад"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"Текст буфера обмена превышает 4 МиБ"</string>
     <string name="text_bd9890ee0dd4a7ec" formatted="false">"Проверить / Удалённо обновить"</string>
@@ -781,14 +777,12 @@
     <string name="text_87f80bd40d7156a4" formatted="false">" (автоподбор альб. экрана)"</string>
     <string name="text_b61f4a337d73cae5" formatted="false">"Панель умений MMO"</string>
     <string name="text_b11ca45ea4eb0e31" formatted="false">"Сквозное шифрование медиа SRTP активно"</string>
-    <string name="text_c1ef2d79b140d741" formatted="false">"Расширенная диагностика и маршрутизация"</string>
     <string name="text_f17ef870bc792a21" formatted="false">"Текущий кадр сохранён; сеанс восстановится при появлении сети"</string>
     <string name="text_6ecae390dd1aba06" formatted="false">"Не смещать экран у краёв курсора"</string>
     <string name="text_725f500a9e3ba493" formatted="false">"Скрыть плавающую кнопку в полном экране"</string>
     <string name="text_ef7e59ea6ba9b43e" formatted="false">"Общий микрофон (подключение…)"</string>
     <string name="text_663abf0c92168a4f" formatted="false">"Код, документы и таблицы с максимальной чёткостью"</string>
     <string name="text_5a54f1eb04c0d968" formatted="false">"Неверный формат кода обмена"</string>
-    <string name="text_06e30ac18a3a74c0" formatted="false">"Перейти на ретранслятор"</string>
     <string name="text_63e9cbfa49ef186f" formatted="false">"Переключить монитор"</string>
     <string name="text_884eb2a4c3e1536b" formatted="false">"Экономия трафика"</string>
     <string name="text_ef8f770d16f12799" formatted="false">"Двусторонняя автосинхронизация буфера"</string>
@@ -815,7 +809,6 @@
     <string name="text_0b20e059caa2a2be" formatted="false">"Экран {0}"</string>
     <string name="text_5ca6730d44152201" formatted="false">"Инструменты"</string>
     <string name="text_ad3ad3fa1ea3d781" formatted="false">"Компактный индикатор сети вверху слева с полным пропусканием касаний"</string>
-    <string name="text_c84f538fc42a0665" formatted="false">"Переключено на ретранслятор"</string>
     <string name="text_73eea5040a2d6ee2" formatted="false">"Включён стандартный виртуальный геймпад Xbox"</string>
     <string name="text_2d1c19dfac94d9e7" formatted="false">"Включён плавный экономный режим для устранения задержек"</string>
     <string name="text_ff0f2257f262e666" formatted="false">"Команда блокировки экрана отправлена"</string>
@@ -899,7 +892,6 @@
     <string name="text_59748124a68abf50" formatted="false">"Режим касания"</string>
     <string name="text_1f63b1bbb0761899" formatted="false">"Выберите «Перезагрузить» в системном меню в левом верхнем углу удалённого экрана."</string>
     <string name="text_2fd5cd763760cdde" formatted="false">"Выберите «Перезагрузка» в системном меню удалённого компьютера."</string>
-    <string name="text_6e4046b5c34ba27c" formatted="false">"Проверьте сеть и повторите попытку или переключитесь на ретранслятор."</string>
     <string name="text_fc50a99caae0cddc" formatted="false">"Пропустить"</string>
     <string name="text_fabf516694310238" formatted="false">"Коснитесь для выбора и измените размер ползунком снизу; перетащите для перемещения"</string>
     <string name="text_275ffd4a3d683649" formatted="false">"Питание удалённого ПК"</string>
@@ -950,4 +942,7 @@
     <string name="text_0cf8e5bdc03e61a4" formatted="false">"Лупа точного касания"</string>
     <string name="text_c487fb5279a648f2" formatted="false">"Смещает курсор на 16dp выше пальца в сенсорном режиме, чтобы не закрывать мелкие кнопки"</string>
     <string name="text_fe7526a2a44423fe" formatted="false">"Показывает увеличенное перекрестие над пальцем при долгом нажатии или точном перетаскивании"</string>
+    <string name="text_aa20d6e812ea79cb" formatted="false">"Автооптимизация прямого P2P"</string>
+    <string name="text_42fe09d122e9157e" formatted="false">"Диагностика канала"</string>
+    <string name="text_fa40d4a4eee1f3ba" formatted="false">"Проверьте сеть и повторите попытку."</string>
 </resources>
