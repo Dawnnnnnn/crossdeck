@@ -7648,6 +7648,9 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         opts.offer = self->punch_offer_peer_;
         opts.epoch = self->punch_epoch_;
         opts.initial_control_sequence = self->next_punch_control_seq_;
+        opts.min_remote_hello_seq =
+            standalone ? self->standalone_hello_replay_.highest_seq
+                       : self->inband_hello_replay_.highest_seq;
         if (self->next_punch_control_seq_ <=
             (std::numeric_limits<uint32_t>::max)() - kPunchControlSeqStride) {
           self->next_punch_control_seq_ += kPunchControlSeqStride;

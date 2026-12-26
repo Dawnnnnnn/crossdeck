@@ -46,7 +46,8 @@ class PunchNegotiation {
     std::function<void(const char*)> stage_changed;
   };
   PunchNegotiation(bool offer, punch::Id generation, const punch::Keys& keys,
-                   Hooks hooks, uint32_t initial_sequence = 1);
+                   Hooks hooks, uint32_t initial_sequence = 1,
+                   uint32_t min_remote_hello_seq = 0);
   ~PunchNegotiation();
   PunchNegotiation(const PunchNegotiation&) = delete;
   PunchNegotiation& operator=(const PunchNegotiation&) = delete;
@@ -87,6 +88,7 @@ class PunchNegotiation {
   punch::Kind pending_kind_ = punch::Kind::Hello;
   std::string digest_;
   uint32_t next_sequence_ = 1, attempts_ = 0, limit_ = 48, retries_ = 0;
+  uint32_t min_remote_hello_seq_ = 0;
   int64_t deadline_ = 0, retry_at_ = 0;
   int64_t stable_prepare_after_ms_ = 0;
   int64_t hello_timeout_at_ms_ = 0;

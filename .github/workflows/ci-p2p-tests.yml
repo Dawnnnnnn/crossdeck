@@ -34,9 +34,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_call" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          if [[ "${{ github.event_name }}" == "workflow_call" || "${{ github.event_name }}" == "workflow_dispatch" || "${{ github.workflow }}" == "Build and Release" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "Windows x86 smoke test required (${{ github.event_name }})."
+            echo "Windows x86 smoke test required (${{ github.workflow }} / ${{ github.event_name }})."
             exit 0
           fi
 
@@ -217,7 +217,7 @@ jobs:
     name: Windows x86 MiniRTC Connection Smoke Test
     needs:
       - p2p-unit-tests
-    if: ${{ github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch' || needs.p2p-unit-tests.outputs.run_win_x86_smoke == 'true' }}
+    if: ${{ github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch' || github.workflow == 'Build and Release' || needs.p2p-unit-tests.outputs.run_win_x86_smoke == 'true' }}
     runs-on: windows-2022
     timeout-minutes: 30
     env:

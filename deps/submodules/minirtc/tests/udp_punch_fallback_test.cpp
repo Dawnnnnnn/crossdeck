@@ -1131,6 +1131,102 @@ struct IceAgentTestPeer {
       assert(h.receiver->relay_fallback_mode_.load() == 1);
       assert(h.receiver->punch_source_ == nullptr);
     }
+
+    // 4. Active PunchRuntime fast-path cross-round watermark protection:
+    //    While Round 3 is active (highest_seq=1001 from Round 2, no remote
+    //    Hello received yet), a delayed/replayed Round 1 Hello (seq=1) MUST be
+    //    silently dropped instead of poisoning remote_hello_ and causing the
+    //    genuine Round 3 Hello (seq=2001, different remaining_ms) to fail with
+    //    Stop("conflict"). Also verify legacy seq=1 peers still pass an active
+    //    runtime whose min_remote_hello_seq==1 (1 < 1 is false).
+    {
+      Harness h;
+      h.receiver->SetPunchSignalingSender([](const std::string&) {});
+      int64_t t = g_get_monotonic_time() / 1000 + 30000;
+      uint64_t expected_epoch = h.receiver->punch_epoch_;
+
+      const auto h1_s = Harness::BuildPeerHello(
+          h.standalone_keys, h.standalone_gen, 1, 179000);
+      const auto h2_s = Harness::BuildPeerHello(
+          h.standalone_keys, h.standalone_gen, 1001, 179500);
+      const auto h3_s = Harness::BuildPeerHello(
+          h.standalone_keys, h.standalone_gen, 2001, 180000);
+
+      // Rounds 1 & 2 establish standalone_hello_replay_.highest_seq = 1001.
+      h.receiver->HandlePunchPacket(h1_s.data(), h1_s.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 1);
+      h.EndActiveRound(t);
+
+      t += 3000;
+      h.receiver->HandlePunchPacket(h2_s.data(), h2_s.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->punch_epoch_ == ++expected_epoch);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 1001);
+      h.EndActiveRound(t);
+      h.receiver->pending_signaling_controls_.clear();
+
+      // Local starts Round 3 directly: punch_runtime_ is active on standalone
+      // transport with remote_hello_sequence() == 0 and watermark == 1001.
+      t += 3000;
+      h.receiver->LaunchRepunchWithCurrentSnapshots(
+          "test-active-watermark", /*force_standalone=*/true);
+      h.receiver->punch_standalone_armed_ms_ =
+          g_get_monotonic_time() / 1000 - 5000;
+      IceAgent::PunchTickStatic(h.receiver.get());
+      assert(h.receiver->punch_runtime_ != nullptr);
+      assert(h.receiver->punch_standalone_active_);
+      assert(!h.receiver->punch_runtime_->stopped());
+      assert(h.receiver->punch_runtime_->remote_hello_sequence() == 0);
+
+      // Delayed/replayed Round 1 Hello (seq=1 < 1001) enters active fast-path:
+      // MUST be dropped without poisoning remote_hello_ or stopping runtime.
+      h.receiver->HandlePunchPacket(h1_s.data(), h1_s.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->punch_runtime_ != nullptr);
+      assert(!h.receiver->punch_runtime_->stopped());
+      assert(h.receiver->punch_runtime_->remote_hello_sequence() == 0);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 1001);
+
+      // Genuine Round 3 Hello (seq=2001, different remaining_ms=180000) MUST
+      // be accepted cleanly (no conflict!) and advance highest_seq to 2001.
+      h.receiver->HandlePunchPacket(h3_s.data(), h3_s.size(),
+                                    /*standalone_transport=*/true, t + 50);
+      assert(h.receiver->punch_runtime_ != nullptr);
+      assert(!h.receiver->punch_runtime_->stopped());
+      assert(h.receiver->punch_runtime_->remote_hello_sequence() == 2001);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 2001);
+      h.EndActiveRound(t + 50);
+    }
+    {
+      // Legacy seq=1 peer entering active PunchRuntime with watermark == 1.
+      Harness h;
+      h.receiver->SetPunchSignalingSender([](const std::string&) {});
+      int64_t t = g_get_monotonic_time() / 1000 + 40000;
+      const auto legacy_s = Harness::BuildPeerHello(
+          h.standalone_keys, h.standalone_gen, 1, 180000);
+      h.receiver->HandlePunchPacket(legacy_s.data(), legacy_s.size(),
+                                    /*standalone_transport=*/true, t);
+      assert(h.receiver->standalone_hello_replay_.highest_seq == 1);
+      h.EndActiveRound(t);
+      h.receiver->pending_signaling_controls_.clear();
+
+      h.receiver->LaunchRepunchWithCurrentSnapshots(
+          "test-legacy-active-runtime", /*force_standalone=*/true);
+      h.receiver->punch_standalone_armed_ms_ =
+          g_get_monotonic_time() / 1000 - 5000;
+      IceAgent::PunchTickStatic(h.receiver.get());
+      assert(h.receiver->punch_runtime_ != nullptr);
+      assert(h.receiver->punch_runtime_->remote_hello_sequence() == 0);
+
+      h.receiver->HandlePunchPacket(legacy_s.data(), legacy_s.size(),
+                                    /*standalone_transport=*/true, t + 20000);
+      assert(h.receiver->punch_runtime_ != nullptr);
+      assert(!h.receiver->punch_runtime_->stopped());
+      assert(h.receiver->punch_runtime_->remote_hello_sequence() == 1);
+      h.EndActiveRound(t + 20000);
+    }
   }
 };
 

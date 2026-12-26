@@ -17,13 +17,15 @@ constexpr int64_t kHelloSlowRetryIntervalMs = 2000;
 }
 
 PunchNegotiation::PunchNegotiation(bool offer, Id generation, const Keys& keys,
-                                   Hooks hooks, uint32_t initial_sequence)
+                                   Hooks hooks, uint32_t initial_sequence,
+                                   uint32_t min_remote_hello_seq)
     : offer_(offer),
       generation_(generation),
       tx_(offer ? keys.offer_control : keys.answer_control),
       rx_(offer ? keys.answer_control : keys.offer_control),
       hooks_(std::move(hooks)),
-      next_sequence_(initial_sequence == 0 ? 1u : initial_sequence) {}
+      next_sequence_(initial_sequence == 0 ? 1u : initial_sequence),
+      min_remote_hello_seq_(min_remote_hello_seq) {}
 PunchNegotiation::~PunchNegotiation() {
   OPENSSL_cleanse(tx_.data(), tx_.size());
   OPENSSL_cleanse(rx_.data(), rx_.size());
@@ -200,6 +202,10 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
   auto packet = Decode(data, size, rx_, Domain::Control, generation_);
   if (!packet) return;
   const auto kind = packet->kind;
+  // Drop delayed or replayed HELLO packets from superseded rounds before they
+  // can consume ReplayWindow state or poison remote_hello_. Uses strict `<` so
+  // legacy peers stuck at seq=1 and peer-initiated rounds remain accepted.
+  if (kind == Kind::Hello && packet->sequence < min_remote_hello_seq_) return;
   // Only the original offer may propose the one accepted round. Never let an
   // old/unrelated round consume sequence space or cancel this one.
   if (kind != Kind::Hello && packet->round != round_ &&

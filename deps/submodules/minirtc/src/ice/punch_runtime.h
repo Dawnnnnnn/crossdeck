@@ -99,6 +99,10 @@ struct PunchRuntimeOptions {
   // (e.g., 1, 1001, 2001, ...) so each re-punch round produces a distinct
   // authenticated Hello header/HMAC and defeats cross-round replay.
   uint32_t initial_control_sequence = 1;
+  // Minimum acceptable remote HELLO sequence number (transport watermark from
+  // prior rounds) so an active runtime rejects superseded-round HELLO replays
+  // without poisoning remote_hello_. Strict `<` keeps legacy seq=1 peers valid.
+  uint32_t min_remote_hello_seq = 0;
 };
 
 // Owned by IceAgent; constructed/used/stopped only on its Nice main context.
@@ -258,6 +262,7 @@ class PunchRuntime {
   uint64_t epoch_ = 1;
   const uint64_t log_id_ = 0;
   const uint32_t initial_control_sequence_ = 1;
+  const uint32_t min_remote_hello_seq_ = 0;
   uint32_t control_tx_ = 0, control_rx_ = 0, control_tx_errors_ = 0;
   uint32_t control_tx_bytes_ = 0;
   uint32_t probes_tx_ = 0, probes_rx_ = 0, acks_tx_ = 0, acks_matched_ = 0;

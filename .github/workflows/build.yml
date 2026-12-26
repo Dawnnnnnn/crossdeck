@@ -898,14 +898,17 @@ jobs:
                   for _, d in ipairs(table.wrap(pkg:get("defines"))) do add_def(d) end
                   for _, d in ipairs(table.wrap(pkg:get("linkdirs"))) do add_ldir(d, idir) end
                   if idir then add_ldir("lib", idir) end
+                  local added_files = 0
                   for _, f in ipairs(table.wrap(pkg:libraryfiles())) do
                       if os.isfile(f) and f:lower():endswith(".lib") then
                           add_lib(path.absolute(f))
+                          added_files = added_files + 1
                       end
                   end
-                  for _, l in ipairs(table.wrap(pkg:get("links"))) do add_lib(l) end
+                  if added_files == 0 then
+                      for _, l in ipairs(table.wrap(pkg:get("links"))) do add_lib(l) end
+                  end
                   for _, l in ipairs(table.wrap(pkg:get("syslinks"))) do add_lib(l) end
-                  for _, dep in pairs(pkg:deps() or {}) do collect_pkg(dep) end
               end
 
               local msvc = nil
@@ -1230,6 +1233,7 @@ jobs:
                       inc = {}, inc_seen = {},
                       def = {}, def_seen = {},
                       ldir = {}, ldir_seen = {},
+                      rpath = {}, rpath_seen = {},
                       libfile = {}, libfile_seen = {},
                       link = {}, link_seen = {},
                       fw = {}, fw_seen = {},
@@ -1259,6 +1263,14 @@ jobs:
                   if os.isdir(p) and not c.ldir_seen[p] then
                       c.ldir_seen[p] = true
                       table.insert(c.ldir, p)
+                  end
+              end
+              local function add_rpath(c, d)
+                  if not d or d == "" then return end
+                  local p = path.normalize(path.absolute(d))
+                  if os.isdir(p) and not c.rpath_seen[p] then
+                      c.rpath_seen[p] = true
+                      table.insert(c.rpath, p)
                   end
               end
               local function add_libfile(c, f)
@@ -1294,10 +1306,27 @@ jobs:
                   for _, d in ipairs(table.wrap(pkg:get("defines"))) do add_def(c, d) end
                   for _, d in ipairs(table.wrap(pkg:get("linkdirs"))) do add_ldir(c, d, idir) end
                   if idir then add_ldir(c, "lib", idir) end
-                  local added_files = 0
+                  local static_files = {}
+                  local dylib_files = {}
                   for _, f in ipairs(table.wrap(pkg:libraryfiles())) do
-                      if f:endswith(".a") or f:endswith(".dylib") then
+                      if os.isfile(f) then
+                          if f:endswith(".a") then
+                              table.insert(static_files, f)
+                          elseif f:endswith(".dylib") then
+                              table.insert(dylib_files, f)
+                          end
+                      end
+                  end
+                  local added_files = 0
+                  if #static_files > 0 then
+                      for _, f in ipairs(static_files) do
                           add_libfile(c, f)
+                          added_files = added_files + 1
+                      end
+                  else
+                      for _, f in ipairs(dylib_files) do
+                          add_libfile(c, f)
+                          add_rpath(c, path.directory(f))
                           added_files = added_files + 1
                       end
                   end
@@ -1306,7 +1335,6 @@ jobs:
                   end
                   for _, l in ipairs(table.wrap(pkg:get("syslinks"))) do add_link(c, l) end
                   for _, fw in ipairs(table.wrap(pkg:get("frameworks"))) do add_fw(c, fw) end
-                  for _, dep in pairs(pkg:deps() or {}) do collect_pkg(c, dep) end
               end
               local function collect_target(c, name, include_deps)
                   local t = assert(project.target(name), "target not found: " .. name)
@@ -1333,6 +1361,7 @@ jobs:
               do
                   local c = new_collector()
                   collect_target(c, "private_file", false)
+                  collect_target(c, "crossdesk_wire", false)
                   local args = {
                       "-std=c++17", "-O2", "-mmacosx-version-min=" .. minver,
                       "-I" .. path.join(root, "apps/desktop/src"),
@@ -1345,8 +1374,13 @@ jobs:
                   table.insert(args, path.join(root, "apps/desktop/src/gui/runtime/unlock_exchange.cpp"))
                   table.insert(args, path.join(root, "apps/desktop/src/common/windows_unlock_credentials.cpp"))
                   for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
+                  for _, rp in ipairs(c.rpath) do table.insert(args, "-Wl,-rpath," .. rp) end
                   for _, f in ipairs(c.libfile) do table.insert(args, f) end
                   for _, l in ipairs(c.link) do table.insert(args, "-l" .. l) end
+                  for _, fw in ipairs(c.fw) do
+                      table.insert(args, "-framework")
+                      table.insert(args, fw)
+                  end
                   table.insert(args, "-o")
                   table.insert(args, path.join(out_dir, "mac_unlock_test"))
                   print("Compiling mac_unlock_test...")
@@ -1362,6 +1396,7 @@ jobs:
                   for _, fw in ipairs({"SystemConfiguration", "Foundation", "AppKit", "CoreFoundation"}) do
                       add_fw(c, fw)
                   end
+                  add_link(c, "objc")
                   local args = {
                       "-std=c++20", "-O2", "-mmacosx-version-min=" .. minver,
                       "-DFMT_CONSTEVAL=",
@@ -1391,6 +1426,7 @@ jobs:
                       table.insert(args, path.join(root, src))
                   end
                   for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
+                  for _, rp in ipairs(c.rpath) do table.insert(args, "-Wl,-rpath," .. rp) end
                   for _, f in ipairs(c.libfile) do table.insert(args, f) end
                   for _, l in ipairs(c.link) do table.insert(args, "-l" .. l) end
                   for _, fw in ipairs(c.fw) do
@@ -1419,6 +1455,7 @@ jobs:
                       path.join(out_dir, "readonly_cwd_caps_smoke.cpp"),
                   }
                   for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
+                  for _, rp in ipairs(c.rpath) do table.insert(args, "-Wl,-rpath," .. rp) end
                   for _, f in ipairs(c.libfile) do table.insert(args, f) end
                   for _, l in ipairs(c.link) do table.insert(args, "-l" .. l) end
                   for _, fw in ipairs(c.fw) do
