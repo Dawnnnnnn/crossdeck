@@ -20,13 +20,15 @@ record AppUpdatePackage(String version, String url, long size, String sha256) {
                     .getJSONObject("downloads").getJSONObject("android-arm64");
             String artifactVersion = entry.optString("version");
             if (artifactVersion.length() > 63 || !VERSION.matcher(artifactVersion).matches()) return null;
-            if (!artifactVersion.equals(version)) return null;
+            if (!matchesReleaseVersion(artifactVersion, version)) return null;
             String filename = entry.optString("filename");
             String signedName = "crossdeck-android-arm64-v" + artifactVersion + ".apk";
             if (!signedName.equals(filename)) return null;
             String url = entry.optString("url");
             if (!url.startsWith(DOWNLOAD_BASE) || !url.endsWith("/" + filename)) return null;
-            String tag = url.substring(DOWNLOAD_BASE.length(), url.length() - filename.length() - 1);
+            int tagEnd = url.length() - filename.length() - 1;
+            if (tagEnd <= DOWNLOAD_BASE.length()) return null;
+            String tag = url.substring(DOWNLOAD_BASE.length(), tagEnd);
             if (!TAG.matcher(tag).matches()) return null;
             Object value = entry.opt("size");
             if (!(value instanceof Integer || value instanceof Long)) return null;
@@ -37,6 +39,52 @@ record AppUpdatePackage(String version, String url, long size, String sha256) {
         } catch (JSONException error) {
             return null;
         }
+    }
+
+    static boolean matchesReleaseVersion(String artifactVersion, String releaseVersion) {
+        if (artifactVersion == null || releaseVersion == null || releaseVersion.isEmpty()) return false;
+        if (artifactVersion.equals(releaseVersion)) return true;
+        int prefixLength = releaseVersion.length();
+        if (hasTrailingCompactDate(releaseVersion)
+                || artifactVersion.length() != prefixLength + 9
+                || !artifactVersion.startsWith(releaseVersion)
+                || artifactVersion.charAt(prefixLength) != '-') {
+            return false;
+        }
+        return isValidCompactDate(artifactVersion, prefixLength + 1);
+    }
+
+    private static boolean hasTrailingCompactDate(String value) {
+        int len = value.length();
+        return len >= 9 && value.charAt(len - 9) == '-' && isValidCompactDate(value, len - 8);
+    }
+
+    private static boolean isValidCompactDate(String value, int offset) {
+        for (int i = 0; i < 8; ++i) {
+            char ch = value.charAt(offset + i);
+            if (ch < '0' || ch > '9') return false;
+        }
+        int year = parseDigits(value, offset, 4);
+        int month = parseDigits(value, offset + 4, 2);
+        int day = parseDigits(value, offset + 6, 2);
+        if (year < 1 || month < 1 || month > 12 || day < 1) return false;
+        return day <= daysInMonth(year, month);
+    }
+
+    private static int parseDigits(String value, int offset, int length) {
+        int result = 0;
+        for (int i = 0; i < length; ++i) {
+            result = result * 10 + (value.charAt(offset + i) - '0');
+        }
+        return result;
+    }
+
+    private static int daysInMonth(int year, int month) {
+        return switch (month) {
+            case 2 -> ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) ? 29 : 28;
+            case 4, 6, 9, 11 -> 30;
+            default -> 31;
+        };
     }
 
     boolean matchesDigest(byte[] digest) {

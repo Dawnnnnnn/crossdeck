@@ -75,15 +75,107 @@ public class AppUpdateCheckerTest {
         assertNull(NativeSession.nCheckMobileUpdate("1.6.0", "{\"version\":\"99.0.0\"}".getBytes(StandardCharsets.UTF_8)));
     }
 
-    @Test public void updatePackageRejectsMismatchedArtifactVersion() {
+    private static byte[] androidManifest(String artifactVersion, String tag, long size, String sha) {
+        String filename = "crossdeck-android-arm64-v" + artifactVersion + ".apk";
+        String url = "https://github.com/Dawnnnnnn/crossdeck/releases/download/" + tag + "/" + filename;
+        return ("{\"downloads\":{\"android-arm64\":{\"version\":\"" + artifactVersion + "\","
+                + "\"filename\":\"" + filename + "\","
+                + "\"url\":\"" + url + "\","
+                + "\"size\":" + size + ",\"sha256\":\"" + sha + "\"}}}").getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test public void updatePackageMatchesDatedAndUndatedReleaseVersionsStrictly() {
         String sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        byte[] manifest = ("{\"downloads\":{\"android-arm64\":{\"version\":\"1.7.0\","
-                + "\"filename\":\"crossdeck-android-arm64-v1.7.0.apk\","
-                + "\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.0/crossdeck-android-arm64-v1.7.0.apk\","
+        byte[] undated = androidManifest("1.7.0", "v1.7.0", 1024, sha);
+        AppUpdatePackage undatedPkg = AppUpdatePackage.fromManifest(undated, "1.7.0");
+        assertNotNull(undatedPkg);
+        assertEquals("1.7.0", undatedPkg.version());
+        assertNull(AppUpdatePackage.fromManifest(undated, "1.8.0"));
+        assertNull(AppUpdatePackage.fromManifest(undated, ""));
+
+        byte[] dated = androidManifest("1.8.3-20261226", "v1.8.3-20261226", 32334100, sha);
+        AppUpdatePackage datedPkg = AppUpdatePackage.fromManifest(dated, "1.8.3");
+        assertNotNull(datedPkg);
+        assertEquals("1.8.3", datedPkg.version());
+        assertEquals("https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.8.3-20261226/crossdeck-android-arm64-v1.8.3-20261226.apk",
+                datedPkg.url());
+        assertEquals(32334100L, datedPkg.size());
+        assertEquals(sha, datedPkg.sha256());
+        assertNull(AppUpdatePackage.fromManifest(dated, "1.8.3-1"));
+        assertNull(AppUpdatePackage.fromManifest(dated, "1.8.4"));
+
+        byte[] patched = androidManifest("1.7.13-39-20261225", "android-v1.7.13-39-20261225", 31000000, sha);
+        AppUpdatePackage patchedPkg = AppUpdatePackage.fromManifest(patched, "1.7.13-39");
+        assertNotNull(patchedPkg);
+        assertEquals("1.7.13-39", patchedPkg.version());
+        assertNull(AppUpdatePackage.fromManifest(patched, "1.7.13"));
+
+        byte[] invalidPatchAsDate = androidManifest("1.8.3-2", "v1.8.3-2", 1024, sha);
+        assertNull(AppUpdatePackage.fromManifest(invalidPatchAsDate, "1.8.3"));
+
+        byte[] invalidCalendarDate = androidManifest("1.8.3-20260230", "v1.8.3-20260230", 1024, sha);
+        assertNull(AppUpdatePackage.fromManifest(invalidCalendarDate, "1.8.3"));
+
+        byte[] leapDayValid = androidManifest("1.8.3-20240229", "v1.8.3-20240229", 1024, sha);
+        assertNotNull(AppUpdatePackage.fromManifest(leapDayValid, "1.8.3"));
+        byte[] nonLeapDayInvalid = androidManifest("1.8.3-20250229", "v1.8.3-20250229", 1024, sha);
+        assertNull(AppUpdatePackage.fromManifest(nonLeapDayInvalid, "1.8.3"));
+
+        assertTrue(AppUpdatePackage.matchesReleaseVersion("1.8.3-20261226", "1.8.3"));
+        assertTrue(AppUpdatePackage.matchesReleaseVersion("1.7.13-39-20261225", "1.7.13-39"));
+        assertTrue(AppUpdatePackage.matchesReleaseVersion("1.7.0", "1.7.0"));
+        assertTrue(AppUpdatePackage.matchesReleaseVersion("1.8.3-20240229", "1.8.3"));
+        assertTrue(AppUpdatePackage.matchesReleaseVersion("1.8.3-20000229", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-2", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20261226", "1.8.3-1"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20261226", "1.8.4"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20260230", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20250229", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-19000229", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20261301", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20260010", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20260431", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20260100", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-00000101", "1.8.3"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20261226-20261227", "1.8.3-20261226"));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion("1.8.3-20261226", ""));
+        assertFalse(AppUpdatePackage.matchesReleaseVersion(null, "1.8.3"));
+
+        byte[] missingTagUrl = ("{\"downloads\":{\"android-arm64\":{\"version\":\"1.8.3-20261226\","
+                + "\"filename\":\"crossdeck-android-arm64-v1.8.3-20261226.apk\","
+                + "\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/crossdeck-android-arm64-v1.8.3-20261226.apk\","
                 + "\"size\":1024,\"sha256\":\"" + sha + "\"}}}").getBytes(StandardCharsets.UTF_8);
-        assertNotNull(AppUpdatePackage.fromManifest(manifest, "1.7.0"));
-        assertNull(AppUpdatePackage.fromManifest(manifest, "1.8.0"));
-        assertNull(AppUpdatePackage.fromManifest(manifest, ""));
+        assertNull(AppUpdatePackage.fromManifest(missingTagUrl, "1.8.3"));
+    }
+
+    @Test public void nativeMobileUpdateChainsIntoDatedUpdatePackage() {
+        String sha = "a6a268f3d8e06982f55a20db81dea4e6cec5ee490bce9014082b8d1af0359abf";
+        byte[] manifest = androidManifest("1.8.3-20261226", "v1.8.3-20261226", 32334100, sha);
+        String available = NativeSession.nCheckMobileUpdate("1.8.2", manifest);
+        assertEquals("1.8.3", available);
+        AppUpdatePackage pkg = AppUpdatePackage.fromManifest(manifest, available);
+        assertNotNull(pkg);
+        assertEquals("1.8.3", pkg.version());
+        assertEquals(32334100L, pkg.size());
+        assertEquals(sha, pkg.sha256());
+
+        List<Consumer<byte[]>> replies = new ArrayList<>();
+        AppUpdateChecker checker = new AppUpdateChecker("1.8.2",
+                reply -> { replies.add(reply); return () -> {}; },
+                NativeSession::nCheckMobileUpdate, () -> {});
+        checker.setEnabled(true);
+        replies.get(0).accept(manifest);
+        assertEquals(AppUpdateChecker.Status.AVAILABLE, checker.status);
+        assertEquals("1.8.3", checker.availableVersion);
+        assertNotNull(checker.updatePackage);
+        assertEquals("1.8.3", checker.updatePackage.version());
+
+        byte[] patchedManifest = androidManifest("1.7.13-39-20261225", "v1.7.13-39-20261225", 31000000, sha);
+        String patchedAvailable = NativeSession.nCheckMobileUpdate("1.7.13-38", patchedManifest);
+        assertEquals("1.7.13-39", patchedAvailable);
+        AppUpdatePackage patchedPkg = AppUpdatePackage.fromManifest(patchedManifest, patchedAvailable);
+        assertNotNull(patchedPkg);
+        assertEquals("1.7.13-39", patchedPkg.version());
     }
 
     @Test public void settingsAndAboutReflectUpdatesWithoutReopeningThePage() {

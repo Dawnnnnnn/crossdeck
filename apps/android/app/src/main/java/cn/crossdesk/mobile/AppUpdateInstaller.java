@@ -135,13 +135,15 @@ final class AppUpdateInstaller {
         }
         installSession = session;
         int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
-        // Bind the result to this activity, including the system confirmation intent.
+        // Bind the result to this activity with an explicit package so API 34+ mutable PendingIntent checks stay satisfied.
         try (PackageInstaller.Session staged = installer.openSession(session)) {
-            result = activity.createPendingResult(INSTALL_RESULT, new Intent(), flags | PendingIntent.FLAG_CANCEL_CURRENT);
+            Intent callback = new Intent().setPackage(activity.getPackageName());
+            result = activity.createPendingResult(INSTALL_RESULT, callback, flags | PendingIntent.FLAG_CANCEL_CURRENT);
             if (result == null) throw new IOException("No install result callback");
             staged.commit(result.getIntentSender());
             setStatus(Status.INSTALLING);
         } catch (IOException | RuntimeException error) {
+            android.util.Log.w("CrossDeck", "Android update commit failed", error);
             finishInstall(Status.INSTALL_FAILED, true);
         }
     }
@@ -292,9 +294,15 @@ final class AppUpdateInstaller {
     @SuppressWarnings("deprecation")
     static boolean isSignedUpgrade(PackageManager packages, String packageName, File apk, String version)
             throws PackageManager.NameNotFoundException {
-        int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
-        PackageInfo installed = packages.getPackageInfo(packageName, flags);
-        PackageInfo candidate = packages.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+        int installedFlags = Build.VERSION.SDK_INT >= 28
+                ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+        // Include GET_SIGNATURES for archive parsing to work around AOSP builds where
+        // getPackageArchiveInfo leaves signingInfo null when only GET_SIGNING_CERTIFICATES is set.
+        int archiveFlags = Build.VERSION.SDK_INT >= 28
+                ? (PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES)
+                : PackageManager.GET_SIGNATURES;
+        PackageInfo installed = packages.getPackageInfo(packageName, installedFlags);
+        PackageInfo candidate = packages.getPackageArchiveInfo(apk.getAbsolutePath(), archiveFlags);
         if (candidate == null || !packageName.equals(candidate.packageName) || !version.equals(candidate.versionName)) {
             return false;
         }
@@ -303,13 +311,16 @@ final class AppUpdateInstaller {
         if (candidateCode <= installedCode) return false;
         Signature[] current = signers(installed);
         Signature[] update = signers(candidate);
-        return current != null && current.length != 0 && update != null
+        return current != null && current.length != 0 && update != null && update.length != 0
                 && new HashSet<>(Arrays.asList(current)).equals(new HashSet<>(Arrays.asList(update)));
     }
 
     @SuppressWarnings("deprecation")
     private static Signature[] signers(PackageInfo info) {
-        if (Build.VERSION.SDK_INT < 28) return info.signatures;
-        return info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
+        if (Build.VERSION.SDK_INT >= 28 && info.signingInfo != null) {
+            Signature[] certs = info.signingInfo.getApkContentsSigners();
+            if (certs != null && certs.length != 0) return certs;
+        }
+        return info.signatures;
     }
 }
