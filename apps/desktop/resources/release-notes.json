@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.8.4 更新内容",
+    "1.8.5 更新内容",
+    "修复 P2P 打洞直连后在无键鼠操作约 4 秒时误判静默黑洞（silent-blackhole）并反复降级中继的问题：将已鉴权入向控制包与有效 RTT 纳入链路保活活跃度判定，同时保留真实网络黑洞 4 秒快速回退中继。",
+    "修复同一会话内多次手动重打洞时因控制报文摘要碰撞被防重放误丢弃导致超时的问题：改用跨轮单调递增控制序号，配合接收端按传输通道序号水位与 15 秒 TTL 防重放校验，完整兼容旧版客户端。",
+    "升级覆盖 P2P、低延迟 QoS、视频编解码渲染、跨平台启动安全与 Android 应用内更新的全维度本地与 CI 回归校验门禁，防止版本升级功能回退。",
+    "1.8.4 历史更新",
     "修复 Android 客户端检测到新版本后无法在应用内直接下载安装升级的问题：兼容发布清单中带 8 位构建日期的版本号匹配并补齐下载链接边界校验，同时加固 Android 14–17 安装回调 PendingIntent 的显式包名绑定与 APK 签名解析兼容性。",
     "1.8.3 历史更新",
     "修复 Android 远控连接后画面停留在第一帧不再更新的问题：重构 AndroidMediaCodec 三层严格 DAG 锁，彻底根除与 AOSP ALooper 的 AB-BA 死锁及断连挂起，保障异步格式变更保序与首帧后连续流畅渲染。",
@@ -174,7 +178,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.4",
+    "What’s New in 1.8.5",
+    "Fixed an issue where P2P direct connections falsely triggered silent-blackhole detection and repeatedly downgraded to relay after roughly 4 seconds without keyboard or mouse input: authenticated inbound control packets and valid RTT measurements are now counted toward link liveness while preserving 4-second fast relay fallback on genuine blackholes.",
+    "Fixed manual re-punch timeouts within the same session caused by control message digest collisions triggering anti-replay drops: introduced monotonically increasing control sequence numbers across punch rounds with per-transport sequence watermarks and a 15-second TTL replay guard while remaining fully compatible with older clients.",
+    "Upgraded full-dimension local and CI regression verification gates covering P2P, low-latency QoS, video encode/decode/render pipelines, cross-platform startup security, and Android in-app updates to prevent regressions across releases.",
+    "Earlier in 1.8.4",
     "Fixed an issue where the Android client could not directly download and install updates in-app after detecting a new version: added release manifest version matching for 8-digit build-date suffixes with URL bounds protection, and hardened Android 14–17 install callback PendingIntent explicit package binding and APK signature parsing compatibility.",
     "Earlier in 1.8.3",
     "Fixed an Android issue where remote video froze on the first frame after connecting: refactored AndroidMediaCodec into three strictly ordered DAG locks to eliminate the AB-BA deadlock with AOSP ALooper and teardown hangs, preserving async format-change ordering and smooth continuous rendering after frame 1.",
@@ -348,7 +356,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.4 更新內容",
+    "1.8.5 更新內容",
+    "修復 P2P 打洞直連後在無鍵鼠操作約 4 秒時誤判靜默黑洞（silent-blackhole）並反覆降級中繼的問題：將已鑑權入向控制封包與有效 RTT 納入鏈路保活活躍度判定，同時保留真實網路黑洞 4 秒快速回退中繼。",
+    "修復同一工作階段內多次手動重打洞時因控制報文摘要碰撞被防重放誤丟棄導致逾時的問題：改用跨輪單調遞增控制序號，搭配接收端依傳輸通道序號水位與 15 秒 TTL 防重放校驗，完整相容舊版用戶端。",
+    "升級涵蓋 P2P、低延遲 QoS、視訊編解碼算繪、跨平台啟動安全與 Android 應用程式內更新的全維度本機與 CI 回歸校驗門檻，防止版本升級功能回退。",
+    "1.8.4 歷史更新",
     "修復 Android 用戶端偵測到新版本後無法在應用程式內直接下載安裝升級的問題：相容發佈清單中帶 8 位建置日期的版本號比對並補齊下載連結邊界校驗，同時加固 Android 14–17 安裝回呼 PendingIntent 的明確套件名稱綁定與 APK 簽章解析相容性。",
     "1.8.3 歷史更新",
     "修復 Android 遠控連線後畫面停留在第一幀不再更新的問題：重構 AndroidMediaCodec 三層嚴格 DAG 鎖，徹底根除與 AOSP ALooper 的 AB-BA 死鎖及斷線掛起，確保非同步格式變更保序與首幀後連續流暢渲染。",
@@ -522,7 +534,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.4",
+    "Что нового в версии 1.8.5",
+    "Исправлена проблема, из-за которой прямое P2P-соединение ошибочно срабатывало на детектор тихой «чёрной дыры» (silent-blackhole) и многократно откатывалось на ретрансляцию примерно через 4 секунды без ввода с клавиатуры или мыши: теперь аутентифицированные входящие управляющие пакеты и корректный RTT учитываются при оценке активности канала, при этом сохраняется быстрый 4-секундный переход на ретрансляцию при реальном обрыве.",
+    "Исправлены тайм-ауты при повторном ручном пробитии NAT в рамках одной сессии, вызванные коллизией дайджестов управляющих сообщений и ложным отбрасыванием защитой от повторов: добавлены монотонно возрастающие порядковые номера между раундами, отслеживание верхнего уровня по каналу транспорта и защита от повторов с TTL 15 секунд при полной совместимости со старыми клиентами.",
+    "Расширены локальные и CI-проверки регрессий по всем ключевым направлениям — P2P, QoS с низкой задержкой, кодирование/декодирование и рендеринг видео, кроссплатформенная безопасность запуска и обновления внутри приложения Android — для предотвращения регрессий при выпуске версий.",
+    "Ранее в 1.8.4",
     "Исправлена проблема, из-за которой клиент Android не мог напрямую загрузить и установить обновление внутри приложения после обнаружения новой версии: добавлена совместимость сопоставления версий манифеста релиза с 8-значной датой сборки и проверка границ URL, а также усилены явная привязка пакета PendingIntent для обратного вызова установки на Android 14–17 и совместимость разбора подписей APK.",
     "Ранее в 1.8.3",
     "Исправлена проблема на Android, при которой удалённое видео зависало на первом кадре после подключения: блокировки AndroidMediaCodec переработаны в трёхуровневую строгую иерархию DAG для полного устранения взаимной блокировки AB-BA с AOSP ALooper и зависаний при отключении, с сохранением порядка асинхронных смен формата и плавного рендеринга после первого кадра.",
@@ -696,6 +712,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.5 の更新内容",
+    "P2P 直接接続後にキーボードやマウス操作がない状態が約 4 秒続くとサイレントブラックホール（silent-blackhole）と誤判定され、繰り返しリレーへ降格される問題を修正しました。認証済みの受信制御パケットと有効な RTT を回線活性判定に含める一方、実際のブラックホール発生時の 4 秒高速リレーフォールバックは維持します。",
+    "同一セッション内で手動リパンチを複数回実行した際に制御メッセージのダイジェスト衝突でリプレイ防止に誤破棄されタイムアウトする問題を修正しました。ラウンド横断の単調増加制御シーケンス番号と、トランスポート経路別のシーケンス水位および 15 秒 TTL によるリプレイ保護を導入し、旧クライアントとの完全な互換性を維持しています。",
+    "P2P、低遅延 QoS、映像エンコード／デコード／描画、クロスプラットフォーム起動セキュリティ、Android アプリ内更新を網羅するローカルおよび CI の包括的なリグレッション検証ゲートを強化し、バージョン更新時の機能退行を防止しました。",
     "1.8.4 の更新内容",
     "Android クライアントで新しいバージョンを検出した後にアプリ内で直接ダウンロード・インストールして更新できない問題を修正しました。リリースマニフェストの 8 桁ビルド日付付きバージョン照合と URL 境界検証に対応し、Android 14–17 のインストールコールバック用 PendingIntent の明示的パッケージ指定および APK 署名解析の互換性も強化しました。",
     "1.8.3 の更新内容",
@@ -870,7 +890,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.4 업데이트 내용",
+    "1.8.5 업데이트 내용",
+    "P2P 직접 연결 후 키보드나 마우스 입력 없이 약 4초가 지나면 사일런트 블랙홀(silent-blackhole)로 오판되어 반복적으로 릴레이로 강등되던 문제를 수정했습니다. 인증된 수신 제어 패킷과 유효한 RTT를 링크 활성도 판정에 포함하면서 실제 네트워크 블랙홀 시 4초 빠른 릴레이 폴백은 유지합니다.",
+    "동일 세션에서 수동 재펀칭을 여러 번 실행할 때 제어 메시지 다이제스트 충돌로 재전송 방지(anti-replay)에 오탐 폐기되어 타임아웃되던 문제를 수정했습니다. 라운드 간 단조 증가 제어 시퀀스 번호와 수신 측 전송 채널별 시퀀스 워터마크 및 15초 TTL 재전송 방지를 도입했으며 구버전 클라이언트와 완벽히 호환됩니다.",
+    "P2P, 저지연 QoS, 비디오 인코딩/디코딩/렌더링, 크로스 플랫폼 시작 보안 및 Android 앱 내 업데이트를 아우르는 전방위 로컬 및 CI 회귀 검증 게이트를 업그레이드하여 버전 업그레이드 시 기능 퇴행을 방지합니다.",
+    "1.8.4 이전 업데이트",
     "Android 클라이언트에서 새 버전을 감지한 뒤 앱 내에서 직접 다운로드 및 설치 업그레이드를 진행할 수 없던 문제를 수정했습니다. 8자리 빌드 날짜가 포함된 릴리스 매니페스트 버전 매칭과 URL 경계 검사를 지원하고, Android 14–17 설치 콜백 PendingIntent의 명시적 패키지 바인딩과 APK 서명 파싱 호환성도 함께 강화했습니다.",
     "1.8.3 이전 업데이트",
     "Android에서 원격 연결 후 화면이 첫 프레임에 멈춰 갱신되지 않는 문제를 수정했습니다. AndroidMediaCodec을 3단계 엄격한 DAG 락 구조로 재설계해 AOSP ALooper와의 AB-BA 데드락 및 연결 해제 정지를 근절하고, 비동기 포맷 변경 순서 보장과 첫 프레임 이후 연속 렌더링을 확보했습니다.",
@@ -1044,7 +1068,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.4",
+    "Neuerungen in 1.8.5",
+    "Ein Problem wurde behoben, bei dem P2P-Direktverbindungen nach etwa 4 Sekunden ohne Tastatur- oder Mauseingabe fälschlicherweise einen Silent-Blackhole-Zustand meldeten und wiederholt auf Relay zurückfielen: Authentifizierte eingehende Steuerpakete sowie gültige RTT-Werte fließen nun in die Verbindungsaktivität ein, während der schnelle 4-Sekunden-Relay-Fallback bei echten Netzwerk-Blackholes erhalten bleibt.",
+    "Timeouts bei mehrfachem manuellem Neu-Punching innerhalb derselben Sitzung wurden behoben, die durch Kollisionen von Steuerpaket-Digests im Anti-Replay-Schutz verursacht wurden: Eingeführt wurden rundenübergreifend monoton steigende Steuer-Sequenznummern sowie empfängerseitige Sequenz-Wasserstände pro Transportkanal mit 15-Sekunden-TTL-Schutz bei voller Kompatibilität zu älteren Clients.",
+    "Die lokalen und CI-basierten Regressionsprüfungen wurden umfassend auf P2P, Low-Latency-QoS, Video-Encoding/-Decoding/-Rendering, plattformübergreifende Startsicherheit und Android-In-App-Updates erweitert, um Rückschritte bei Versionsupdates zuverlässig zu verhindern.",
+    "Früher in 1.8.4",
     "Ein Problem wurde behoben, bei dem der Android-Client nach Erkennung einer neuen Version Updates nicht direkt in der App herunterladen und installieren konnte: Die Versionsprüfung unterstützt nun Release-Manifeste mit 8-stelligem Build-Datum samt URL-Grenzprüfung; zudem wurden die explizite Paketbindung des Installations-Callback-PendingIntent unter Android 14–17 und die Kompatibilität beim Auslesen von APK-Signaturen gehärtet.",
     "Früher in 1.8.3",
     "Problem unter Android behoben, bei dem das Remote-Video nach dem Verbinden beim ersten Frame einfror: AndroidMediaCodec wurde auf drei streng geordnete DAG-Sperren umgestellt, um den AB-BA-Deadlock mit dem AOSP-ALooper sowie Hänger beim Trennen vollständig zu beseitigen und nach Frame 1 flüssiges Weiterrendern mit korrekter Reihenfolge asynchroner Formatwechsel zu sichern.",
@@ -1218,7 +1246,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.4",
+    "Nouveautés de la 1.8.5",
+    "Correction d’un problème où une connexion P2P directe déclenchait à tort une détection de trou noir silencieux (silent-blackhole) et rétrogradait de façon répétée vers le relais après environ 4 secondes sans saisie clavier ni souris : les paquets de contrôle entrants authentifiés et les mesures RTT valides sont désormais pris en compte dans l’activité du lien, tout en conservant le basculement rapide en 4 secondes vers le relais en cas de réel trou noir réseau.",
+    "Correction des délais d’attente lors de plusieurs tentatives manuelles de perçage NAT dans une même session, dus à des collisions de condensats de messages de contrôle rejetés à tort par la protection anti-rejeu : ajout de numéros de séquence de contrôle strictement croissants entre les cycles, combinés côté réception à un niveau de séquence par canal de transport et une garde anti-rejeu TTL de 15 secondes, en totale compatibilité avec les anciens clients.",
+    "Renforcement des portes de vérification de régression locales et CI couvrant le P2P, la QoS faible latence, l’encodage/décodage/rendu vidéo, la sécurité au démarrage multiplateforme et la mise à jour intégrée sur Android afin de prévenir toute régression lors des montées de version.",
+    "Précédemment dans 1.8.4",
     "Correction d’un problème empêchant le client Android de télécharger et d’installer directement les mises à jour dans l’application après la détection d’une nouvelle version : prise en charge de la correspondance des versions du manifeste comportant une date de compilation à 8 chiffres avec validation des bornes d’URL, et renforcement de la liaison explicite du paquet pour le PendingIntent de retour d’installation sous Android 14–17 ainsi que de la compatibilité d’analyse des signatures APK.",
     "Précédemment dans 1.8.3",
     "Correction d’un problème sur Android où la vidéo distante restait figée sur la première image après la connexion : refonte d’AndroidMediaCodec avec trois verrous DAG strictement ordonnés pour éliminer l’interblocage AB-BA avec AOSP ALooper et les blocages à la déconnexion, tout en préservant l’ordre des changements de format asynchrones et un rendu continu fluide.",
@@ -1392,7 +1424,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.4",
+    "Novedades de la versión 1.8.5",
+    "Se corrigió un problema por el cual las conexiones directas P2P detectaban erróneamente un agujero negro silencioso (silent-blackhole) y degradaban repetidamente a retransmisión tras unos 4 segundos sin entrada de teclado o ratón: ahora los paquetes de control entrantes autenticados y el RTT válido cuentan para la actividad del enlace, manteniendo la conmutación rápida a retransmisión en 4 segundos ante un agujero negro real.",
+    "Se corrigieron los tiempos de espera agotados al ejecutar múltiples reintentos manuales de perforación NAT dentro de la misma sesión debido a colisiones de resumen en mensajes de control descartados por la protección antirrepetición: se añadieron números de secuencia de control monotónicamente crecientes entre rondas, marcas de secuencia por canal de transporte en recepción y guarda antirrepetición con TTL de 15 segundos con compatibilidad total con clientes anteriores.",
+    "Se actualizaron las puertas integrales de verificación de regresión locales y de CI que cubren P2P, QoS de baja latencia, codificación/decodificación/renderizado de video, seguridad de inicio multiplataforma y actualización integrada en Android para evitar regresiones entre versiones.",
+    "Anteriormente en 1.8.4",
     "Se corrigió un problema que impedía al cliente de Android descargar e instalar actualizaciones directamente desde la aplicación tras detectar una nueva versión: se añadió compatibilidad para emparejar versiones del manifiesto de lanzamiento con sufijo de fecha de compilación de 8 dígitos y validación de límites de URL, además de reforzar el enlace explícito de paquete en el PendingIntent de instalación en Android 14–17 y la compatibilidad al leer firmas de APK.",
     "Anteriormente en 1.8.3",
     "Se corrigió un problema en Android donde el video remoto se congelaba en el primer fotograma tras conectar: se refactorizó AndroidMediaCodec con tres bloqueos DAG estrictamente ordenados para eliminar el interbloqueo AB-BA con AOSP ALooper y los bloqueos al desconectar, garantizando el orden de cambios de formato asíncronos y un renderizado continuo fluido.",
@@ -1566,7 +1602,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.4",
+    "Novidades da versão 1.8.5",
+    "Corrigido o problema em que conexões P2P diretas acionavam falsamente a detecção de buraco negro silencioso (silent-blackhole) e voltavam repetidamente para retransmissão após cerca de 4 segundos sem entrada de teclado ou mouse: pacotes de controle recebidos autenticados e medições válidas de RTT agora contam para a atividade do link, preservando o fallback rápido de 4 segundos para retransmissão em buracos negros reais.",
+    "Corrigidos os tempos esgotados em múltiplas tentativas manuais de reconexão P2P na mesma sessão causados por colisões de digest de mensagens de controle descartadas pelo filtro anti-replay: adicionados números de sequência de controle monotonicamente crescentes entre rodadas, controle de marca d’água de sequência por canal de transporte na recepção e proteção anti-replay com TTL de 15 segundos, mantendo compatibilidade total com clientes antigos.",
+    "Aprimoradas as portas completas de verificação de regressão locais e de CI cobrindo P2P, QoS de baixa latência, codificação/decodificação/renderização de vídeo, segurança de inicialização multiplataforma e atualização no aplicativo Android para evitar regressões em novas versões.",
+    "Anteriormente na versão 1.8.4",
     "Corrigido o problema que impedia o cliente Android de baixar e instalar atualizações diretamente no aplicativo após detectar uma nova versão: adicionada compatibilidade para correspondência de versões no manifesto de lançamento com sufixo de data de compilação de 8 dígitos e proteção de limites de URL, além de reforçar a vinculação explícita de pacote no PendingIntent de retorno de instalação no Android 14–17 e a compatibilidade na leitura de assinaturas de APK.",
     "Anteriormente na versão 1.8.3",
     "Corrigido um problema no Android em que o vídeo remoto congelava no primeiro quadro após conectar: o AndroidMediaCodec foi refatorado em três travas DAG estritamente ordenadas para eliminar o deadlock AB-BA com o AOSP ALooper e travamentos ao desconectar, preservando a ordem das mudanças assíncronas de formato e garantindo renderização contínua fluida após o primeiro quadro.",
@@ -1740,7 +1780,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.4 sürümündeki yenilikler",
+    "1.8.5 sürümündeki yenilikler",
+    "P2P doğrudan bağlantı kurulduktan sonra yaklaşık 4 saniye klavye veya fare girişi olmadığında yanlışlıkla sessiz kara delik (silent-blackhole) algılanıp bağlantının tekrar tekrar aktarmaya düşürülmesi sorunu giderildi: kimliği doğrulanmış gelen kontrol paketleri ve geçerli RTT ölçümleri artık hat canlılığına dahil edilirken gerçek ağ kara deliklerinde 4 saniyelik hızlı aktarma geri dönüşü korunur.",
+    "Aynı oturum içinde birden fazla manuel yeniden P2P delme girişiminde kontrol iletisi özet çakışması nedeniyle yeniden oynatma korumasının (anti-replay) paketleri yanlışlıkla bırakması sonucu oluşan zaman aşımı sorunu giderildi: turlar arasında tekdüze artan kontrol sıra numaraları, alıcıda aktarım kanalı bazlı sıra seviyesi takibi ve 15 saniye TTL koruması eklendi; eski istemcilerle tam uyumluluk korundu.",
+    "Sürüm yükseltmelerinde işlev gerilemelerini önlemek amacıyla P2P, düşük gecikmeli QoS, video kodlama/çözme/işleme, çoklu platform başlatma güvenliği ve Android uygulama içi güncellemelerini kapsayan kapsamlı yerel ve CI regresyon doğrulama kapıları yükseltildi.",
+    "1.8.4 önceki değişiklikler",
     "Android istemcisinin yeni sürüm algıladıktan sonra güncellemeyi doğrudan uygulama içinde indirip yükleyememesi sorunu giderildi: 8 haneli derleme tarihli sürüm bildirim eşleşmesi ve URL sınır koruması eklendi; Android 14–17 yükleme geri çağrısı PendingIntent için açık paket bağlama ve APK imza ayrıştırma uyumluluğu güçlendirildi.",
     "1.8.3 önceki değişiklikler",
     "Android’de bağlantı kurulduktan sonra uzak görüntünün ilk karede donup güncellenmemesi sorunu giderildi: AndroidMediaCodec üç katmanlı katı DAG kilidiyle yeniden yapılandırılarak AOSP ALooper ile oluşan AB-BA kilitlenmesi ve bağlantı kesme takılmaları tamamen kaldırıldı, asenkron biçim değişim sırası ve ilk kareden sonra kesintisiz akıcı işleme güvence altına alındı.",
@@ -1914,7 +1958,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.4",
+    "מה חדש בגרסה 1.8.5",
+    "תוקנה תקלה שבה חיבורי P2P ישירים זיהו בטעות חור שחור שקט (silent-blackhole) וירדו שוב ושוב לממסר לאחר כ-4 שניות ללא קלט מקלדת או עכבר: חבילות בקרה נכנסות מאומתות ומדידות RTT תקינות נספרות כעת כפעילות קישור, תוך שמירה על מעבר מהיר לממסר תוך 4 שניות בחור שחור אמיתי.",
+    "תוקנו פסקי זמן בניסיונות חוזרים ידניים של חדירת NAT באותה שיחה שנגרמו מהתנגשות תקצירי הודעות בקרה ודחייתן השגויה במנגנון מניעת שידור חוזר: נוספו מספרי סדר בקרה עולים מונוטונית בין סבבים, מעקב רף סדר לפי ערוץ תעבורה בצד המקבל והגנת מניעת שידור חוזר עם TTL של 15 שניות תוך תאימות מלאה ללקוחות ישנים.",
+    "שודרגו שערי אימות הרגרסיה המקומיים וב-CI לכיסוי מלא של P2P, QoS בהשהיה נמוכה, קידוד/פענוח/רינדור וידאו, אבטחת הפעלה חוצת פלטפורמות ועדכון בתוך האפליקציה ב-Android כדי למנוע נסיגות בין גרסאות.",
+    "קודם בגרסה 1.8.4",
     "תוקנה תקלה שבה לקוח Android לא הצליח להוריד ולהתקין עדכון ישירות מתוך האפליקציה לאחר זיהוי גרסה חדשה: נוספה תמיכה בהתאמת מספרי גרסה במניפסט הפרסום הכוללים סיומת תאריך בנייה בן 8 ספרות עם אימות גבולות URL, וכן הוקשחו קישור שם החבילה המפורש ב-PendingIntent של החזרת ההתקנה ב-Android 14–17 ותאימות קריאת חתימות APK.",
     "קודם בגרסה 1.8.3",
     "תוקנה תקלה ב-Android שבה הווידאו המרוחק קפא על הפריים הראשון לאחר החיבור: מנגנון הנעילה של AndroidMediaCodec נבנה מחדש לשלוש שכבות DAG מסודרות בקפדנות כדי לבטל לחלוטין קיפאון הדדי AB-BA מול AOSP ALooper ותקיעות בניתוק, תוך שמירת סדר שינויי פורמט אסינכרוניים ורינדור רציף וחלק.",
@@ -2088,7 +2136,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.4",
+    "Có gì mới trong phiên bản 1.8.5",
+    "Khắc phục lỗi kết nối trực tiếp P2P nhận diện nhầm hố đen im lặng (silent-blackhole) và liên tục hạ cấp về chuyển tiếp sau khoảng 4 giây không có thao tác bàn phím hoặc chuột: các gói điều khiển đến đã xác thực và chỉ số RTT hợp lệ nay được tính vào mức độ hoạt động của liên kết, đồng thời vẫn giữ cơ chế chuyển nhanh sang chuyển tiếp sau 4 giây khi gặp hố đen mạng thực sự.",
+    "Khắc phục lỗi quá thời gian khi thực hiện đục lỗ P2P thủ công nhiều lần trong cùng phiên do va chạm bản tóm lược gói điều khiển khiến cơ chế chống phát lại loại bỏ nhầm: bổ sung số thứ tự điều khiển tăng đơn điệu xuyên các lượt, kết hợp ngưỡng số thứ tự theo kênh truyền ở phía nhận và bảo vệ chống phát lại TTL 15 giây, tương thích hoàn toàn với các phiên bản cũ.",
+    "Nâng cấp toàn diện cổng kiểm tra hồi quy cục bộ và CI bao phủ P2P, QoS độ trễ thấp, mã hóa/giải mã/hiển thị video, bảo mật khởi động đa nền tảng và cập nhật ngay trong ứng dụng Android nhằm ngăn ngừa suy giảm tính năng khi nâng cấp phiên bản.",
+    "Trước đó trong bản 1.8.4",
     "Khắc phục lỗi ứng dụng Android không thể tải và cài đặt nâng cấp trực tiếp trong ứng dụng sau khi phát hiện phiên bản mới: hỗ trợ khớp số phiên bản có hậu tố ngày dựng 8 chữ số trong tệp kê khai phát hành kèm kiểm tra biên URL, đồng thời gia cố việc gắn tên gói tường minh cho PendingIntent gọi lại khi cài đặt trên Android 14–17 và tăng tương thích khi đọc chữ ký APK.",
     "Trước đó trong bản 1.8.3",
     "Khắc phục lỗi trên Android khiến hình ảnh điều khiển từ xa bị đứng yên ở khung hình đầu tiên sau khi kết nối: tái cấu trúc AndroidMediaCodec thành 3 tầng khóa DAG chặt chẽ để triệt tiêu hoàn toàn deadlock AB-BA với AOSP ALooper và treo khi ngắt kết nối, đồng thời bảo toàn thứ tự đổi định dạng bất đồng bộ và hiển thị mượt liên tục sau khung hình đầu.",
