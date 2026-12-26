@@ -1,6 +1,6 @@
 {
   "name": "@chunkdash/crossdesk-mcp",
-  "version": "1.8.3",
+  "version": "1.8.4",
   "private": true,
   "type": "module",
   "description": "Local CrossDesk MCP tools and remote desktop panels",
