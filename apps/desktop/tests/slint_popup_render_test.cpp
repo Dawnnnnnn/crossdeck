@@ -4,9 +4,10 @@
 #include "ui/ui_localization.h"
 
 #include <algorithm>
-#include <iostream>
-#include <fstream>
+#include <cstddef>
 #include <cstdlib>
+#include <fstream>
+#include <iostream>
 #include <string>
 
 using namespace std::chrono_literals;
@@ -17,13 +18,57 @@ bool Check(bool value, const char* message) {
   return value;
 }
 
-auto CreateMainWindow() {
+auto CreateMainWindow(int language = 0) {
   auto main = crossdesk::ui::MainWindow::create();
   // Text and language options now come from the application. Load them before
   // measuring or clicking layouts whose geometry depends on their labels.
-  crossdesk::ui_localization::ApplyMainWindowStrings(main, 0);
-  main->set_language_index(0);
+  crossdesk::ui_localization::ApplyMainWindowStrings(main, language);
+  main->set_language_index(language);
   return main;
+}
+
+struct PixelSpan {
+  int left = -1;
+  int right = -1;
+  bool valid() const { return left >= 0 && right >= left; }
+  int center() const { return (left + right) / 2; }
+};
+
+slint::Rgb8Pixel PixelAt(const RenderTestWindow& screen, int x, int y) {
+  return screen.pixels.at(std::size_t(y) * screen.extent.width + std::size_t(x));
+}
+
+int ColorDiff(slint::Rgb8Pixel a, slint::Rgb8Pixel b) {
+  return std::abs(int(a.r) - int(b.r)) + std::abs(int(a.g) - int(b.g)) +
+         std::abs(int(a.b) - int(b.b));
+}
+
+template <typename Pred>
+PixelSpan FindHorizontalSpan(const RenderTestWindow& screen, int y, int x_start,
+                             int x_end, int min_width, Pred pred) {
+  if (y < 0 || y >= int(screen.extent.height)) return {};
+  const int begin = std::max(0, x_start);
+  const int end = std::min(int(screen.extent.width), x_end);
+  int run_start = -1;
+  for (int x = begin; x <= end; ++x) {
+    const bool match = x < end && pred(PixelAt(screen, x, y));
+    if (match) {
+      if (run_start < 0) run_start = x;
+    } else if (run_start >= 0) {
+      if (x - run_start >= min_width) return {run_start, x - 1};
+      run_start = -1;
+    }
+  }
+  return {};
+}
+
+PixelSpan FindBorderSpan(const RenderTestWindow& screen, int y, int x_start,
+                         int x_end, slint::Rgb8Pixel bg, int min_diff,
+                         int min_width) {
+  return FindHorizontalSpan(screen, y, x_start, x_end, min_width,
+                            [&](slint::Rgb8Pixel p) {
+                              return ColorDiff(p, bg) >= min_diff;
+                            });
 }
 
 bool VerifyStreamPopups(RenderTestPlatform& platform) {
@@ -306,7 +351,9 @@ bool VerifyAutostartSettings(RenderTestPlatform& platform) {
 }
 
 bool VerifyGalleryPopups(RenderTestPlatform& platform) {
-  auto wall = CreateMainWindow();
+  // Use English labels so headless Linux containers without CJK fonts render
+  // real glyphs instead of narrow fallback boxes that shift button geometry.
+  auto wall = CreateMainWindow(crossdesk::localization::kEnglishLanguage);
   auto& screen = *platform.adapter;
   wall->set_gallery_mode(true);
   wall->window().set_size(slint::LogicalSize({900, 600}));
@@ -326,31 +373,77 @@ bool VerifyGalleryPopups(RenderTestPlatform& platform) {
     crossdesk::ui::UpdateModelRows(*network, std::vector(8, row));
   });
   screen.Settle();
+  // Locate the font-metric-dependent Network and Add triggers directly from
+  // their rendered 1px FlatSurface borders (footer y=566..589, toolbar y=12..35).
+  const auto footer_bg = PixelAt(screen, 10, 566);
+  auto network_span = FindBorderSpan(screen, 566, 40, 500, footer_bg, 18, 30);
+  if (!network_span.valid()) {
+    network_span = FindBorderSpan(screen, 589, 40, 500, footer_bg, 18, 30);
+  }
+  const int network_x = network_span.valid() ? network_span.center() : 155;
+  const auto toolbar_bg = PixelAt(screen, 10, 12);
+  auto add_span = FindBorderSpan(screen, 12, 300, 810, toolbar_bg, 18, 24);
+  if (!add_span.valid()) {
+    add_span = FindBorderSpan(screen, 35, 300, 810, toolbar_bg, 18, 24);
+  }
+  const int add_x = add_span.valid() ? add_span.center() : 615;
+  const int add_right = add_span.valid() ? add_span.right + 6 : 648;
   const auto baseline = screen.Region(75, 100, 740, 400);
   for (int repeat = 0; repeat < 2; ++repeat) {
-    screen.Click(160, 578);
-    if (!Check(wall->get_gallery_network_open() && screen.Region(75, 100, 740, 400) != baseline,
-               "DeskHub network dialog must paint immediately during live refresh")) return false;
+    screen.Click(float(network_x), 578);
+    const bool open = wall->get_gallery_network_open();
+    const auto painted = screen.Region(75, 100, 740, 400);
+    if (!Check(open && painted != baseline,
+               "DeskHub network dialog must paint immediately during live refresh")) {
+      std::cerr << "  repeat=" << repeat << " network_x=" << network_x
+                << " span=[" << network_span.left << "," << network_span.right
+                << "] open=" << open << " changed=" << (painted != baseline) << '\n';
+      return false;
+    }
     // Eight rows fill the available height, placing the dialog 16 px from the top.
     if (repeat == 0) screen.Click(780, 46, 4);
     else screen.Key(slint::platform::key_codes::Escape);
-    if (!Check(!wall->get_gallery_network_open() && screen.Region(75, 100, 740, 400) == baseline,
-               "DeskHub network dialog must close completely without pointer movement")) return false;
+    const bool closed = !wall->get_gallery_network_open();
+    const auto restored = screen.Region(75, 100, 740, 400);
+    if (!Check(closed && restored == baseline,
+               "DeskHub network dialog must close completely without pointer movement")) {
+      std::cerr << "  repeat=" << repeat << " closed=" << closed
+                << " restored=" << (restored == baseline) << '\n';
+      return false;
+    }
   }
-  // Open the add menu, leave the pointer on it, then select its first row.
-  // DeskHub's top-right gear button shifts the Add trigger 30 px left.
-  const auto menu_closed = screen.Region(460, 42, 220, 60);
-  screen.Click(650, 24);
-  if (!Check(screen.Region(460, 42, 220, 60) != menu_closed,
-             "DeskHub add menu must appear without pointer movement")) return false;
-  screen.Click(570, 55, 4);
-  if (!Check(wall->get_gallery_adding(), "Add menu must open the device dialog")) return false;
+  // Open the add menu (right-aligned to add_right, menu-width=232px, y=40..138),
+  // leave the pointer on it, then select its first row (y=44..74).
+  const int menu_region_x = std::max(0, add_right - 220);
+  const auto menu_closed = screen.Region(menu_region_x, 42, 200, 60);
+  screen.Click(float(add_x), 24);
+  const auto menu_opened = screen.Region(menu_region_x, 42, 200, 60);
+  if (!Check(menu_opened != menu_closed,
+             "DeskHub add menu must appear without pointer movement")) {
+    std::cerr << "  add_x=" << add_x << " add_right=" << add_right
+              << " span=[" << add_span.left << "," << add_span.right
+              << "] menu_region_x=" << menu_region_x << '\n';
+    return false;
+  }
+  screen.Click(float(add_right - 116), 59, 4);
+  if (!Check(wall->get_gallery_adding(), "Add menu must open the device dialog")) {
+    std::cerr << "  clicked=(" << (add_right - 116) << ",59) adding="
+              << wall->get_gallery_adding() << '\n';
+    return false;
+  }
   screen.Click(422, 421, 4);
-  return Check(!wall->get_gallery_adding(), "Add dialog Cancel must respond immediately");
+  if (!Check(!wall->get_gallery_adding(), "Add dialog Cancel must respond immediately")) {
+    std::cerr << "  adding=" << wall->get_gallery_adding() << '\n';
+    return false;
+  }
+  return true;
 }
 
 bool VerifyUpdateRecovery(RenderTestPlatform& platform) {
-  auto main = CreateMainWindow();
+  // Use English labels so Install update vs Retry update produce distinct ASCII
+  // glyphs even in headless Linux containers without CJK fonts.
+  constexpr int kLang = crossdesk::localization::kEnglishLanguage;
+  auto main = CreateMainWindow(kLang);
   auto& screen = *platform.adapter;
   const float width = main->get_minimum_window_width();
   const float height = main->get_minimum_window_height();
@@ -363,48 +456,80 @@ bool VerifyUpdateRecovery(RenderTestPlatform& platform) {
   main->on_open_manual_download([&] { ++manual_downloads; });
   main->show();
   screen.Settle();
-  const float button_y = height / 2 + std::min(488.f, height - 32) / 2 - 41;
-  const float action_x = width / 2 + 161;
-  const float manual_x = action_x - 118;
+  // Match main_window.slint DialogSurface height: min(640px, parent.height - 32px).
+  const float button_y = height / 2 + std::min(640.f, height - 32.f) / 2 - 41.f;
+  const float action_x = width / 2 + 161.f;
+  const float manual_x = action_x - 118.f;
   const auto action_pixels = [&] {
     return screen.Region(int(action_x - 40), int(button_y - 12), 80, 24);
   };
   const auto install_label = action_pixels();
   main->set_update_install_failed(true);
   main->set_update_install_status(crossdesk::ui_localization::Text(
-      crossdesk::localization::update_install_failed[0] + "\nDownload failed"));
+      crossdesk::localization::update_install_failed[kLang] + "\nDownload failed"));
   screen.Settle();
-  if (!Check(action_pixels() != install_label,
-             "A failed update must visibly replace Install update with Retry update")) return false;
+  const auto retry_label = action_pixels();
+  if (!Check(retry_label != install_label,
+             "A failed update must visibly replace Install update with Retry update")) {
+    std::cerr << "  size=" << width << "x" << height << " action=(" << action_x
+              << "," << button_y << ") hash=" << retry_label << '\n';
+    return false;
+  }
   screen.Click(manual_x, button_y);
   if (!Check(manual_downloads == 1 && install_requests == 0 && !main->get_update_confirm_open(),
-             "Manual download must remain reachable after failure without starting automatic installation")) return false;
+             "Manual download must remain reachable after failure without starting automatic installation")) {
+    std::cerr << "  manual=(" << manual_x << "," << button_y
+              << ") manual_downloads=" << manual_downloads
+              << " install_requests=" << install_requests
+              << " confirm_open=" << main->get_update_confirm_open() << '\n';
+    return false;
+  }
   screen.Click(action_x, button_y);
   if (!Check(install_requests == 1 && main->get_update_confirm_open(),
-             "Retry must open the installation confirmation")) return false;
+             "Retry must open the installation confirmation")) {
+    std::cerr << "  install_requests=" << install_requests
+              << " confirm_open=" << main->get_update_confirm_open() << '\n';
+    return false;
+  }
   screen.Key(slint::platform::key_codes::Escape);
-  if (!Check(!main->get_update_confirm_open(), "Retry confirmation must remain cancellable")) return false;
+  if (!Check(!main->get_update_confirm_open(), "Retry confirmation must remain cancellable")) {
+    return false;
+  }
   main->set_update_install_busy(true);
   screen.Settle();
   screen.Click(action_x, button_y);
   screen.Click(manual_x, button_y);
   if (!Check(install_requests == 1 && manual_downloads == 1,
-             "Recovery buttons must reject repeated clicks while an update is running")) return false;
+             "Recovery buttons must reject repeated clicks while an update is running")) {
+    std::cerr << "  install_requests=" << install_requests
+              << " manual_downloads=" << manual_downloads << '\n';
+    return false;
+  }
   main->set_update_install_busy(false);
   main->set_update_install_available(false);
   main->set_update_install_status(crossdesk::ui_localization::Text(
-      crossdesk::localization::update_install_failed_manual[0]));
+      crossdesk::localization::update_install_failed_manual[kLang]));
   // The application's primary action falls back to manual download when the
   // current installation or signed manifest no longer supports automatic updates.
   main->on_open_download([&] { ++manual_downloads; });
   screen.Settle();
   screen.Click(action_x, button_y);
-  return Check(manual_downloads == 2 && !main->get_update_confirm_open(),
-               "An unavailable automatic retry must retain the primary manual download action");
+  if (!Check(manual_downloads == 2 && !main->get_update_confirm_open(),
+             "An unavailable automatic retry must retain the primary manual download action")) {
+    std::cerr << "  manual_downloads=" << manual_downloads
+              << " confirm_open=" << main->get_update_confirm_open() << '\n';
+    return false;
+  }
+  return true;
 }
 
 bool VerifyServerPanel(RenderTestPlatform& platform) {
   auto panel = crossdesk::ui::ServerWindow::create();
+  // Load English strings so button widths measure real Latin glyphs on headless
+  // Linux containers without CJK fonts, then locate both footer buttons directly
+  // from their rendered pixels so font-metric variations cannot miss.
+  crossdesk::ui_localization::ApplyServerStrings(
+      panel, crossdesk::localization::kEnglishLanguage);
   auto& screen = *platform.adapter;
   panel->set_controllers(std::make_shared<slint::VectorModel<crossdesk::ui::ControllerEntry>>(
       std::vector<crossdesk::ui::ControllerEntry>{{"1", "First"}, {"2", "Second"}}));
@@ -423,21 +548,65 @@ bool VerifyServerPanel(RenderTestPlatform& platform) {
   });
   screen.Settle();
   screen.Click(50, 84, 4);
-  if (!Check(selected == 1, "Controlled-side controller selection must respond to a held click")) return false;
+  if (!Check(selected == 1, "Controlled-side controller selection must respond to a held click")) {
+    std::cerr << "  selected=" << selected << '\n';
+    return false;
+  }
+  const auto is_danger_red = [](slint::Rgb8Pixel p) {
+    return p.r > 180 && p.g < 80 && p.b < 70;
+  };
+  const auto disc_span = FindHorizontalSpan(screen, 113, 10, 215, 20, is_danger_red);
+  const int disc_x = disc_span.valid() ? disc_span.center() : 165;
+  int footer_top = 110;
+  for (int y = 104; y <= 116; ++y) {
+    if (is_danger_red(PixelAt(screen, disc_x, y))) {
+      footer_top = y;
+      break;
+    }
+  }
+  const int footer_y = footer_top + 14;
+  const auto panel_bg = PixelAt(screen, 10, 105);
+  const int send_limit = disc_span.valid() ? std::max(10, disc_span.left - 3) : 108;
+  PixelSpan send_span{};
+  for (int y : {footer_top, footer_top + 1, footer_top - 1}) {
+    send_span = FindBorderSpan(screen, y, 10, send_limit, panel_bg, 18, 20);
+    if (send_span.valid()) break;
+  }
+  const int send_x = send_span.valid() ? send_span.center() : 72;
   const auto normal_height = screen.extent.height;
-  screen.Click(180, 123, 4);
+  screen.Click(float(disc_x), float(footer_y), 4);
   if (!Check(panel->get_confirming_disconnect() && screen.extent.height == normal_height,
-             "Disconnect confirmation must use the space reserved below the buttons")) return false;
-  screen.Click(110, 123, 4);
+             "Disconnect confirmation must use the space reserved below the buttons")) {
+    std::cerr << "  disc=(" << disc_x << "," << footer_y << ") span=[" << disc_span.left
+              << "," << disc_span.right << "] confirming=" << panel->get_confirming_disconnect()
+              << " height=" << screen.extent.height << " normal=" << normal_height << '\n';
+    return false;
+  }
+  screen.Click(float(send_x), float(footer_y), 4);
   if (!Check(!panel->get_confirming_disconnect() && disconnected == 0 && screen.extent.height == normal_height,
-             "Cancel must clear the confirmation and preserve the panel height")) return false;
-  screen.Click(180, 123, 4);
-  screen.Click(180, 123, 4);
+             "Cancel must clear the confirmation and preserve the panel height")) {
+    std::cerr << "  send=(" << send_x << "," << footer_y << ") span=[" << send_span.left
+              << "," << send_span.right << "] confirming=" << panel->get_confirming_disconnect()
+              << " disconnected=" << disconnected << " height=" << screen.extent.height
+              << " normal=" << normal_height << '\n';
+    return false;
+  }
+  screen.Click(float(disc_x), float(footer_y), 4);
+  screen.Click(float(disc_x), float(footer_y), 4);
   if (!Check(disconnected == 1 && !panel->get_confirming_disconnect(),
-             "Disconnect all must require and accept confirmation")) return false;
-  screen.Click(110, 123, 4);
-  return Check(picked == 1 && screen.extent.height == normal_height + 58,
-               "Controlled-side file progress must resize the panel immediately");
+             "Disconnect all must require and accept confirmation")) {
+    std::cerr << "  disconnected=" << disconnected
+              << " confirming=" << panel->get_confirming_disconnect() << '\n';
+    return false;
+  }
+  screen.Click(float(send_x), float(footer_y), 4);
+  if (!Check(picked == 1 && screen.extent.height == normal_height + 58,
+             "Controlled-side file progress must resize the panel immediately")) {
+    std::cerr << "  picked=" << picked << " height=" << screen.extent.height
+              << " expected=" << (normal_height + 58) << '\n';
+    return false;
+  }
+  return true;
 }
 
 bool VerifyExtendedDisplayConnectDialog(RenderTestPlatform& platform) {
