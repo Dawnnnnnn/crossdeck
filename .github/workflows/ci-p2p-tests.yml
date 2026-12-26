@@ -192,6 +192,8 @@ jobs:
           ccache -M 500M
           ccache -z
 
+          python3 -B scripts/run_local_regression.py --suite p2p --list | grep -q "p2p_full_stack_e2e_test"
+
           python3 -B scripts/run_local_regression.py \
             --suite all \
             --jobs "$(nproc)" \
