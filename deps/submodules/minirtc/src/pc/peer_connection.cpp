@@ -895,6 +895,32 @@ int PeerConnection::RestartP2pPunch() {
   return ret;
 }
 
+int PeerConnection::NotifyNetworkChanged(bool has_active_network) {
+  std::vector<std::shared_ptr<ConnectionInterface>> connections;
+  bool inited = false;
+  {
+    std::shared_lock lock(peer_connection_map_mutex_);
+    if (destroying_) return -1;
+    inited = inited_;
+    connections.reserve(peer_connection_map_.size());
+    for (const auto& peer_connection : peer_connection_map_) {
+      if (peer_connection.second) {
+        connections.push_back(peer_connection.second);
+      }
+    }
+  }
+  if (connections.empty()) {
+    return inited ? 0 : -1;
+  }
+  int ret = -1;
+  for (const auto& connection : connections) {
+    if (connection->NotifyNetworkChanged(has_active_network) == 0) {
+      ret = 0;
+    }
+  }
+  return ret;
+}
+
 int PeerConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                    const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);

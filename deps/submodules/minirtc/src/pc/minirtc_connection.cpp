@@ -292,6 +292,11 @@ int MiniRtcConnection::RestartP2pPunch() {
   return transport ? transport->RestartP2pPunch() : -1;
 }
 
+int MiniRtcConnection::NotifyNetworkChanged(bool has_active_network) {
+  auto transport = GetIceTransport();
+  return transport ? transport->NotifyNetworkChanged(has_active_network) : -1;
+}
+
 void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
   if ((!info_.transmission_id.empty() && !msg.transmission_id.empty() &&
        msg.transmission_id != info_.transmission_id) ||

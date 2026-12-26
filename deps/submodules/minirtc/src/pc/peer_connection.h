@@ -103,6 +103,7 @@ class PeerConnection {
                                std::optional<MiniRtcVideoChromaFormat> video_chroma_format = std::nullopt);
   int SwitchNetworkRoute(MiniRtcRoutePreference preference);
   int RestartP2pPunch();
+  int NotifyNetworkChanged(bool has_active_network);
 
   int Join(const std::string& transmission_id, uint64_t attempt_id = 0, uint32_t timeout_ms = 0);
   MiniRtcJoinProgress PollJoin(uint64_t attempt_id);

@@ -44,10 +44,10 @@ struct RouteQualityConfig {
   // 15-sample loss/RTT window. Set to 0 to disable.
   int64_t silent_blackhole_ms = 4000;
   // Continuous periodic P2P upgrade base interval while on relay without active
-  // degradation lock, with exponential backoff (15s -> 30s -> 60s -> 120s).
-  // Set to 0 to disable periodic probing without prior degrade.
+  // degradation lock, with exponential backoff (15s -> 30s -> 60s -> 120s ->
+  // 180s). Set to 0 to disable periodic probing without prior degrade.
   int64_t relay_periodic_upgrade_ms = 15000;
-  int64_t max_relay_periodic_upgrade_ms = 120000;
+  int64_t max_relay_periodic_upgrade_ms = 180000;
 
   static RouteQualityConfig FromEnvironment();
 };
@@ -158,6 +158,7 @@ class RouteQualityMonitor {
 
   void OnRouteChanged(RouteTier actual_tier, int64_t now_ms, bool has_udp_relay,
                       bool has_tcp_tls_relay);
+  void OnNetworkChanged(int64_t now_ms);
   void SetAvailableRelays(bool has_udp_relay, bool has_tcp_tls_relay);
   RouteAction SetManualPreference(RoutePreference pref, int64_t now_ms);
   RouteAction OnSample(const RouteQualitySample& sample);
@@ -197,6 +198,7 @@ class RouteQualityMonitor {
   bool seen_rx_on_current_route_ = false;
   int64_t last_rx_activity_ms_ = 0;
   int64_t next_periodic_relay_upgrade_ms_ = 0;
+  int64_t next_network_change_upgrade_ms_ = 0;
   uint32_t periodic_upgrade_backoff_count_ = 0;
   int64_t periodic_upgrade_initial_offset_ms_ = 0;
   double baseline_rtt_ms_ = -1.0;

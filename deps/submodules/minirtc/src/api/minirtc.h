@@ -168,6 +168,16 @@ MINIRTC_API int MiniRtcSwitchNetworkRoute(MiniRtcPeerPtr* peer_ptr,
 MINIRTC_API int MiniRtcRestartP2pPunch(MiniRtcPeerPtr* peer_ptr);
 
 /**
+ * @brief Notify active peer sessions of an OS/app-level network or route change
+ * (e.g. Wi-Fi/cellular switch, wake from sleep, VPN toggle).
+ * @param has_active_network Non-zero when an active network is available, 0 when
+ * connectivity is lost.
+ * @return 0 on success, -1 on invalid argument or inactive peer.
+ */
+MINIRTC_API int MiniRtcNotifyNetworkChanged(MiniRtcPeerPtr* peer_ptr,
+                                            int has_active_network);
+
+/**
  * @brief Stop the peer, release its resources, and set the caller's handle null.
  * @param peer_ptr Address of a live handle returned by MiniRtcCreatePeer.
  *

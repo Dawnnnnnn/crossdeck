@@ -50,6 +50,8 @@
 
 namespace minirtc {
 
+class NetworkChangeMonitor;
+
 struct IceP2pDiagnostics {
   std::string local_nat_type;
   std::string remote_nat_type;
@@ -211,13 +213,26 @@ class IceAgent {
 
   void SetPunchSignalingSender(
       std::function<void(const std::string&)> sender);
+  void SetNetworkChangedCallback(std::function<void()> callback);
   void OnPunchSignalingControl(const std::string& wire_candidate);
-  int SetRelayFallbackMode(uint8_t mode);
+  void SetManualForceRelay(bool forced);
+  bool IsForceRelayLocked() const;
+  bool IsControlling() const { return controlling_; }
+  int SetRelayFallbackMode(uint8_t mode, bool manual_force = false);
   int RestartP2pPunch(bool force = true);
+  void OnExternalNetworkChanged(bool has_active_network,
+                                bool from_transport = false);
+  void NoteInboundControlActivity();
   void MaybeEvaluateBetterDirectPath(double current_rtt_ms);
   bool HasUdpRelayCandidate() const { return has_udp_relay_.load(); }
   bool HasTcpTlsRelayCandidate() const { return has_tcp_tls_relay_.load(); }
   IceP2pDiagnostics GetP2pDiagnostics() const;
+
+  static bool ShouldTriggerMidSessionRebind(bool ext_ip_changed,
+                                            bool local_nic_lost,
+                                            int64_t rx_silence_ms,
+                                            int64_t min_silence_ms = 5000,
+                                            int64_t hard_stall_ms = 12000);
 
   // Pure policy helpers used by IceAgent and covered directly by unit tests.
   static size_t ApplyCachedEgressPoolToSnapshot(
@@ -382,6 +397,9 @@ class IceAgent {
   std::atomic<bool> has_udp_relay_{false};
   std::atomic<bool> has_tcp_tls_relay_{false};
   std::atomic<uint8_t> relay_fallback_mode_{0};
+  std::atomic<bool> manual_force_relay_{false};
+  std::atomic<uint64_t> upgrade_probe_epoch_{0};
+  std::atomic<int64_t> upgrade_protection_until_ms_{0};
   GSource* late_check_source_ = nullptr;
   unsigned late_check_slot_ = 0;
   void ScheduleLateCheck();
@@ -490,6 +508,9 @@ class IceAgent {
   bool on_direct_p2p_ = false;
   std::atomic<bool> on_direct_p2p_atomic_{false};
   int64_t last_p2p_rx_ms_ = 0;
+  int64_t last_direct_selected_ms_ = 0;
+  std::atomic<int64_t> last_p2p_control_rx_ms_{0};
+  int64_t last_external_net_change_ms_ = 0;
   std::string active_direct_pair_key_;
   std::map<std::string, double> verified_direct_pair_rtts_;
   std::atomic<bool> rebind_probe_in_flight_{false};
@@ -504,7 +525,11 @@ class IceAgent {
   std::string repunch_pending_reason_;
   bool repunch_pending_force_mbb_ = false;
   int64_t repunch_pending_triggered_ms_ = 0;
+  uint64_t repunch_pending_probe_epoch_ = 0;
   std::atomic<int64_t> recovery_protection_until_ms_{0};
+  std::mutex net_change_cb_mutex_;
+  std::function<void()> on_network_changed_;
+  std::unique_ptr<NetworkChangeMonitor> network_change_monitor_;
   GSource* roam_watch_source_ = nullptr;
   std::string local_ip_fingerprint_;
   int64_t last_roam_rebind_ms_ = 0;
@@ -533,11 +558,18 @@ class IceAgent {
                             int64_t delta_wall_ms);
   void OnNetworkInterfaceChanged(const std::string& new_fingerprint,
                                  int64_t now_ms);
+  void HandleNetworkChangeOnIceContext(const std::string& new_fingerprint,
+                                       int64_t now_ms,
+                                       const std::string& reason);
+  bool IsDirectP2pHealthyOnIceContext(int64_t now_ms,
+                                      int64_t max_silence_ms = 4000) const;
+  void NotifyRouteMonitorNetworkChanged();
   void TickNatLifetimeAndKeepalive(int64_t now_ms);
   void CheckMidSessionRebind(int64_t now_ms);
   void TriggerFreshStunAndRepunch(const std::string& reason,
                                   bool force_mbb_relay_bridge,
-                                  int64_t triggered_at_ms = 0);
+                                  int64_t triggered_at_ms = 0,
+                                  uint64_t probe_epoch = 0);
   void LaunchRepunchWithCurrentSnapshots(const std::string& reason,
                                          bool force_standalone = false);
   void NotifyAuxEgressDiscovered(

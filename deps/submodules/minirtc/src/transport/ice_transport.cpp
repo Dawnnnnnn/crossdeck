@@ -364,6 +364,7 @@ IceTransport::IceTransport(
 
 IceTransport::~IceTransport() {
   is_closed_ = true;
+  if (ice_agent_) ice_agent_->SetNetworkChangedCallback(nullptr);
   if (ice_io_statistics_) ice_io_statistics_->Stop();
   SSRCManager::Instance().DeleteSsrc(receiver_rtt_ssrc_);
 }
@@ -469,6 +470,11 @@ int IceTransport::InitIceTransmission(
       });
 
   ice_agent_->SetDirectErrorCallback(direct_error_);
+  ice_agent_->SetNetworkChangedCallback([this]() {
+    if (is_closed_) return;
+    const int64_t now_ms = clock_ ? clock_->CurrentTimeUs() / 1000 : 0;
+    route_quality_monitor_.OnNetworkChanged(now_ms);
+  });
   ice_agent_->SetPunchSignalingSender([this](const std::string& wire) {
     if (is_closed_) return;
     std::lock_guard<std::mutex> lock(local_candidate_mutex_);
@@ -772,25 +778,42 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
 
 void IceTransport::ApplyRouteAction(const RouteAction& action) {
   if (is_closed_ || !ice_agent_) return;
+  const bool is_manual = (action.reason == "manual");
   switch (action.type) {
     case RouteActionType::SwitchToRelayUdp:
+      if (!is_manual && !ice_agent_->IsControlling()) {
+        LOG_INFO(
+            "ICE route monitor skipping SwitchToRelayUdp on controlled peer "
+            "(reason={}) to prevent locking direct upgrades",
+            action.reason);
+        break;
+      }
       LOG_WARN("ICE route monitor switching to UDP relay, reason={}",
                action.reason);
-      ice_agent_->SetRelayFallbackMode(1);
+      ice_agent_->SetRelayFallbackMode(1, is_manual);
       break;
     case RouteActionType::SwitchToRelayTcpTls:
+      if (!is_manual && !ice_agent_->IsControlling()) {
+        LOG_INFO(
+            "ICE route monitor skipping SwitchToRelayTcpTls on controlled peer "
+            "(reason={}) to prevent locking direct upgrades",
+            action.reason);
+        break;
+      }
       LOG_WARN("ICE route monitor switching to TCP/TLS relay, reason={}",
                action.reason);
-      ice_agent_->SetRelayFallbackMode(2);
+      ice_agent_->SetRelayFallbackMode(2, is_manual);
       break;
     case RouteActionType::ProbeUpgradeToP2P: {
       const bool is_periodic = (action.reason == "periodic-upgrade");
+      const bool is_network_changed = (action.reason == "network-changed");
       if (!is_periodic) {
         LOG_INFO("ICE route monitor probing P2P upgrade, reason={}",
                  action.reason);
         ice_agent_->SetRelayFallbackMode(0);
       }
-      const int rc = ice_agent_->RestartP2pPunch(/*force=*/!is_periodic);
+      const int rc = ice_agent_->RestartP2pPunch(
+          /*force=*/(!is_periodic && !is_network_changed));
       if (is_periodic && rc == 1) {
         const int64_t now_ms = clock_ ? clock_->CurrentTimeUs() / 1000 : 0;
         route_quality_monitor_.OnPeriodicUpgradeSkipped(now_ms, 4000);
@@ -806,6 +829,9 @@ void IceTransport::ApplyRouteAction(const RouteAction& action) {
 int IceTransport::SwitchNetworkRoute(MiniRtcRoutePreference preference) {
   if (is_closed_ || !ice_agent_ || preference > MiniRtcRouteForceRelayTcpTls)
     return -1;
+  const bool force_relay = (preference == MiniRtcRouteForceRelayUdp ||
+                            preference == MiniRtcRouteForceRelayTcpTls);
+  ice_agent_->SetManualForceRelay(force_relay);
   const int64_t now_ms = clock_ ? clock_->CurrentTimeUs() / 1000 : 0;
   route_quality_monitor_.SetAvailableRelays(
       ice_agent_->HasUdpRelayCandidate(),
@@ -827,6 +853,17 @@ int IceTransport::SwitchNetworkRoute(MiniRtcRoutePreference preference) {
 int IceTransport::RestartP2pPunch() {
   if (is_closed_ || !ice_agent_) return -1;
   return ice_agent_->RestartP2pPunch();
+}
+
+int IceTransport::NotifyNetworkChanged(bool has_active_network) {
+  if (is_closed_ || !ice_agent_) return -1;
+  if (has_active_network) {
+    const int64_t now_ms = clock_ ? clock_->CurrentTimeUs() / 1000 : 0;
+    route_quality_monitor_.OnNetworkChanged(now_ms);
+  }
+  ice_agent_->OnExternalNetworkChanged(has_active_network,
+                                       /*from_transport=*/true);
+  return 0;
 }
 
 void IceTransport::OnPunchSignalingControl(const std::string& wire_candidate,
@@ -972,6 +1009,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
             enable_srtp_, ice_transport_controller_->IsSrtpActive(),
             srtcp_enabled_, srtcp_decrypt_ok, rtcp_parsed)) {
       verified_control_rx_packets_.fetch_add(1, std::memory_order_relaxed);
+      if (ice_agent_) ice_agent_->NoteInboundControlActivity();
     }
     return;
   }
@@ -1021,6 +1059,7 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
                 enable_srtp_, ice_transport_controller_->IsSrtpActive(),
                 audio_data_srtp_enabled_, srtp_decrypt_ok)) {
           verified_control_rx_packets_.fetch_add(1, std::memory_order_relaxed);
+          if (ice_agent_) ice_agent_->NoteInboundControlActivity();
         }
         return;
       }
@@ -1293,6 +1332,7 @@ int IceTransport::DestroyIceTransmission() {
   // or selected-pair callbacks can race with tearing down controller maps and
   // transceivers.
   if (ice_agent_) {
+    ice_agent_->SetNetworkChangedCallback(nullptr);
     ice_agent_->StopSending();
   }
 

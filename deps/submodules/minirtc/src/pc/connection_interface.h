@@ -144,6 +144,7 @@ class ConnectionInterface {
 
   virtual int SwitchNetworkRoute(MiniRtcRoutePreference) { return -1; }
   virtual int RestartP2pPunch() { return -1; }
+  virtual int NotifyNetworkChanged(bool) { return -1; }
 
   virtual void ProcessIceWorkMsg(const IceWorkMsg& msg) = 0;
 };

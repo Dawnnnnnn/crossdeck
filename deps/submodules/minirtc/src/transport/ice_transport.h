@@ -135,6 +135,7 @@ class IceTransport {
 
   int SwitchNetworkRoute(MiniRtcRoutePreference preference);
   int RestartP2pPunch();
+  int NotifyNetworkChanged(bool has_active_network);
   void OnPunchSignalingControl(const std::string& wire_candidate,
                                const std::string& candidate_ufrag = "");
 

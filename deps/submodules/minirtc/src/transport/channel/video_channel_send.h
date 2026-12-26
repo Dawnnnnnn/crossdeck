@@ -18,6 +18,7 @@
 #include "congestion_control_feedback.h"
 #include "encoded_frame.h"
 #include "ice_agent.h"
+#include "io_statistics.h"
 #include "media_channel.h"
 #include "paced_sender.h"
 #include "rtp_fec.h"

@@ -300,7 +300,64 @@ int main() {
     return true;
   };
 
-  return rates_ok && limits_ok && check_loss() && check_route_sample_glue()
+  // Pure video-only outbound accounting regression: video RTP sends MUST
+  // advance video/total outbound packet counts and bitrates so blackhole
+  // detection sees packets_tx > 0 even when no audio/data packets are sent.
+  auto check_video_only_outbound_accounting = []() -> bool {
+    Stats::NetTrafficStats video_report{};
+    std::promise<void> video_done;
+    auto video_future = video_done.get_future();
+    bool recorded = false;
+    Stats stats([&](const Stats::NetTrafficStats& report) {
+      if (recorded) return;
+      video_report = report;
+      recorded = true;
+      video_done.set_value();
+    });
+    for (int i = 0; i < 45; ++i) {
+      stats.IncrementVideoOutboundRtpPacketCount();
+      stats.UpdateVideoOutboundBytes(1200);
+    }
+    stats.Start();
+    const bool got =
+        video_future.wait_for(std::chrono::seconds(10)) ==
+        std::future_status::ready;
+    stats.Stop();
+    if (!got) {
+      std::cerr << "Timed out waiting for video-only outbound report\n";
+      return false;
+    }
+    if (video_report.video_outbound_stats.rtp_packet_count != 45 ||
+        video_report.total_outbound_stats.rtp_packet_count != 45 ||
+        video_report.video_outbound_stats.bitrate != 432'000 ||
+        video_report.total_outbound_stats.bitrate != 432'000) {
+      std::cerr << "Video-only outbound stats mismatch: v_pkts="
+                << video_report.video_outbound_stats.rtp_packet_count
+                << " t_pkts="
+                << video_report.total_outbound_stats.rtp_packet_count
+                << " v_br=" << video_report.video_outbound_stats.bitrate
+                << " t_br=" << video_report.total_outbound_stats.bitrate
+                << '\n';
+      return false;
+    }
+    uint32_t prev_rx = 0;
+    uint32_t prev_tx = 0;
+    uint64_t prev_ctrl = 0;
+    const auto s = minirtc::BuildRouteQualitySample(
+        10000, -1.0, 0.0f, 0.0f,
+        video_report.total_inbound_stats.rtp_packet_count,
+        video_report.total_outbound_stats.rtp_packet_count, 0, prev_rx, prev_tx,
+        prev_ctrl);
+    if (s.packets_rx != 0 || s.packets_tx != 45) {
+      std::cerr << "Video-only BuildRouteQualitySample mismatch: rx="
+                << s.packets_rx << " tx=" << s.packets_tx << '\n';
+      return false;
+    }
+    return true;
+  };
+
+  return rates_ok && limits_ok && check_loss() && check_route_sample_glue() &&
+                 check_video_only_outbound_accounting()
              ? 0
              : 1;
 }

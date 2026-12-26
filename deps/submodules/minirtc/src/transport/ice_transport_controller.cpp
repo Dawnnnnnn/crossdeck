@@ -432,6 +432,10 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
             switch (packet->packet_type().value()) {
               case webrtc::RtpPacketMediaType::kVideo:
               case webrtc::RtpPacketMediaType::kRetransmission: {
+                if (self->ice_io_statistics_) {
+                  self->ice_io_statistics_->UpdateVideoOutboundBytes(
+                      static_cast<uint32_t>(send_size));
+                }
                 self->last_active_stream_ = packet->get_stream_name();
                 std::shared_lock lock(self->stream_senders_mutex_);
                 auto sender_it =
@@ -448,6 +452,28 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
                   }
                   sender_it->second->transceiver->OnSentRtpPacket(
                       std::move(packet));
+                } else if (self->ice_io_statistics_) {
+                  self->ice_io_statistics_
+                      ->IncrementVideoOutboundRtpPacketCount();
+                }
+              } break;
+              case webrtc::RtpPacketMediaType::kForwardErrorCorrection:
+              case webrtc::RtpPacketMediaType::kPadding: {
+                if (self->ice_io_statistics_) {
+                  self->ice_io_statistics_->UpdateVideoOutboundBytes(
+                      static_cast<uint32_t>(send_size));
+                  if (!packet->is_keepalive()) {
+                    self->ice_io_statistics_
+                        ->IncrementVideoOutboundRtpPacketCount();
+                  }
+                }
+              } break;
+              case webrtc::RtpPacketMediaType::kAudio: {
+                if (self->ice_io_statistics_) {
+                  self->ice_io_statistics_->UpdateAudioOutboundBytes(
+                      static_cast<uint32_t>(send_size));
+                  self->ice_io_statistics_
+                      ->IncrementAudioOutboundRtpPacketCount();
                 }
               } break;
               default:

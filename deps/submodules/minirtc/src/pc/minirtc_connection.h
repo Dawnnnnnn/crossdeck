@@ -56,6 +56,7 @@ class MiniRtcConnection : public ConnectionInterface {
                             const char* stream_id) override;
   int SwitchNetworkRoute(MiniRtcRoutePreference preference) override;
   int RestartP2pPunch() override;
+  int NotifyNetworkChanged(bool has_active_network) override;
 
   void ProcessIceWorkMsg(const IceWorkMsg& msg) override;
 

@@ -21,6 +21,7 @@
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
 #include "log.h"
+#include "network_change_monitor.h"
 #include "network_proxy.h"
 #include "nice/interfaces.h"
 #include "nice/punch.h"
@@ -55,7 +56,10 @@ constexpr guint kHistoryCheckpointDelayMs = 2000;
 constexpr guint kRoamWatchIntervalMs = 1000;
 constexpr int64_t kRoamDebounceMs = 2500;
 constexpr int64_t kBetterPathEvalIntervalMs = 60000;
-constexpr int64_t kB2RxStallCheckMs = 2000;
+constexpr int64_t kB2RxStallCheckMs = 5000;
+constexpr int64_t kB2HardStallThresholdMs = 12000;
+constexpr int64_t kDirectP2pHealthySilenceMs = 4000;
+constexpr int64_t kUpgradeProbeProtectionMs = 10000;
 constexpr int64_t kUdpBlockedTcpParallelDelayMs = 1500;
 constexpr uint8_t kPmtuMagic[4] = {0xf3, 0x4d, 0x54, 0x55};
 constexpr uint8_t kPmtuTypeProbe = 1;
@@ -1077,6 +1081,17 @@ int IceAgent::DestroyIceAgent() {
   }
 
   aux_probe_cancelled_.store(true, std::memory_order_release);
+  {
+    std::unique_ptr<NetworkChangeMonitor> net_monitor;
+    {
+      std::lock_guard<std::mutex> lock(net_change_cb_mutex_);
+      net_monitor = std::move(network_change_monitor_);
+      on_network_changed_ = nullptr;
+    }
+    if (net_monitor) {
+      net_monitor->Stop();
+    }
+  }
   if (tcp_punch_engine_) {
     tcp_punch_engine_->Stop();
     tcp_punch_running_.store(false, std::memory_order_release);
@@ -1119,6 +1134,17 @@ int IceAgent::DestroyIceAgent() {
   // spawned during the shutdown window can outlive DestroyIceAgent().
   JoinAuxProbeThread();
   JoinRebindProbeThread();
+  {
+    std::unique_ptr<NetworkChangeMonitor> net_monitor;
+    {
+      std::lock_guard<std::mutex> lock(net_change_cb_mutex_);
+      net_monitor = std::move(network_change_monitor_);
+      on_network_changed_ = nullptr;
+    }
+    if (net_monitor) {
+      net_monitor->Stop();
+    }
+  }
 
   // Serialize the final update with the mobile checkpoint outside the ICE loop.
   if (history_write_.valid()) {
@@ -2760,11 +2786,12 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
   const int64_t recv_now_ms = g_get_monotonic_time() / 1000;
   last_app_rx_ms_.store(recv_now_ms, std::memory_order_relaxed);
   app_rx_count_.fetch_add(1, std::memory_order_relaxed);
-  if (on_direct_p2p_) {
-    last_p2p_rx_ms_ = recv_now_ms;
-  }
   if (size >= 8 && buffer &&
       HandleInBandPmtuPacket(reinterpret_cast<const uint8_t*>(buffer), size)) {
+    if (on_direct_p2p_) {
+      last_p2p_rx_ms_ = recv_now_ms;
+      last_p2p_control_rx_ms_.store(recv_now_ms, std::memory_order_release);
+    }
     return;
   }
   if (punch_remote_supported_ && dtls_peer_verified_) MaybeStartPunch();
@@ -2777,6 +2804,9 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
     }
     return;  // Includes relay-carried PROBE: never forward to
              // DTLS/SRTP/business.
+  }
+  if (on_direct_p2p_) {
+    last_p2p_rx_ms_ = recv_now_ms;
   }
 
   const bool looks_dtls =
@@ -3036,7 +3066,16 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
               self->repunch_override_direct_ = false;
               self->recovery_protection_until_ms_.store(
                   0, std::memory_order_release);
+              self->upgrade_protection_until_ms_.store(
+                  0, std::memory_order_release);
               self->last_p2p_rx_ms_ = 0;
+              self->last_direct_selected_ms_ = pair_now_ms;
+              self->last_p2p_control_rx_ms_.store(0,
+                                                  std::memory_order_release);
+              if (!self->IsForceRelayLocked()) {
+                self->relay_fallback_mode_.store(0, std::memory_order_release);
+                nice_agent_set_relay_fallback(agent, stream, component, 0);
+              }
               self->active_direct_pair_key_ = FormatDirectPairKey(
                   selected_local->addr, selected_remote->addr);
               self->CancelLateCheck();
@@ -3156,6 +3195,9 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
               self->on_direct_p2p_atomic_.store(false,
                                                 std::memory_order_release);
               self->last_p2p_rx_ms_ = 0;
+              self->last_direct_selected_ms_ = 0;
+              self->last_p2p_control_rx_ms_.store(0,
+                                                  std::memory_order_release);
               self->active_direct_pair_key_.clear();
               {
                 std::lock_guard<std::mutex> lock(self->p2p_diag_mutex_);
@@ -3172,12 +3214,16 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
               }
               if (self->rebind_mbb_pending_) {
                 self->rebind_mbb_pending_ = false;
-                nice_agent_set_relay_fallback(agent, stream, 1, 0);
-                ResetDirectRecheckIfSupported(agent, stream);
-                self->recovery_protection_until_ms_.store(
-                    g_get_monotonic_time() / 1000 + 8000,
-                    std::memory_order_release);
-                self->LaunchRepunchWithCurrentSnapshots("mbb-relay-ready");
+                if (!self->IsForceRelayLocked()) {
+                  self->relay_fallback_mode_.store(0,
+                                                   std::memory_order_release);
+                  nice_agent_set_relay_fallback(agent, stream, 1, 0);
+                  ResetDirectRecheckIfSupported(agent, stream);
+                  self->recovery_protection_until_ms_.store(
+                      g_get_monotonic_time() / 1000 + 8000,
+                      std::memory_order_release);
+                  self->LaunchRepunchWithCurrentSnapshots("mbb-relay-ready");
+                }
               }
             }
           }
@@ -3363,8 +3409,8 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
 
   // Cross-mode switch while a runtime is active on the other transport.
   if (punch_runtime_) {
-    if (!is_hello || !dtls_peer_verified_ || !punch_remote_supported_ ||
-        now_ms - last_rebind_recovery_ms_ < 2000) {
+    if (IsForceRelayLocked() || !is_hello || !dtls_peer_verified_ ||
+        !punch_remote_supported_ || now_ms - last_rebind_recovery_ms_ < 2000) {
       return;
     }
     if (!standalone_transport) {
@@ -3420,6 +3466,9 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
   }
 
   if (standalone_transport) {
+    if (IsForceRelayLocked()) {
+      return;
+    }
     if (is_hello && dtls_peer_verified_ && punch_remote_supported_ &&
         (on_direct_p2p_ || punch_attempted_ ||
          relay_fallback_mode_.load(std::memory_order_acquire) != 0) &&
@@ -3472,14 +3521,24 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
         punch_mapping_updated_ = true;
         MaybeStartPunch();
       }
-    } else if (is_hello && relay_ready &&
+    } else if (is_hello && relay_ready && !IsForceRelayLocked() &&
                (last_punch_stop_ms_ == 0 ||
                 now_ms - last_punch_stop_ms_ >= 1500) &&
                now_ms - last_rebind_recovery_ms_ >= 2000) {
       // Peer initiated an authenticated fresh in-band punch round (e.g. post OS
-      // sleep/wake, CGNAT rebind, roam, or periodic upgrade). Wake responder
-      // even if silent-blackhole relay fallback was active or initial connect
-      // went direct P2P without ever running PunchRuntime.
+      // sleep/wake, CGNAT rebind, roam, or periodic upgrade). Never kick a
+      // currently healthy direct P2P session back to Relay on a stale/in-flight
+      // PunchHello.
+      if (!is_relay_pair &&
+          IsDirectP2pHealthyOnIceContext(now_ms, kDirectP2pHealthySilenceMs)) {
+        RememberConsumedHello(decoded->sequence, hello_digest,
+                              /*standalone_transport=*/false, now_ms);
+        LOG_INFO(
+            "ICE punch session={:016x} event=peer-inband-hello-ignored-healthy-"
+            "direct (keeping active direct P2P without relay fallback)",
+            punch_log_id_.load());
+        return;
+      }
       RememberConsumedHello(decoded->sequence, hello_digest,
                             /*standalone_transport=*/false, now_ms);
       last_rebind_recovery_ms_ = now_ms;
@@ -3489,7 +3548,8 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
       if (is_relay_pair) {
         LaunchRepunchWithCurrentSnapshots("peer-inband-recovery",
                                           /*force_standalone=*/false);
-      } else if (has_udp_relay_.load() || has_tcp_tls_relay_.load()) {
+      } else if (controlling_ &&
+                 (has_udp_relay_.load() || has_tcp_tls_relay_.load())) {
         rebind_mbb_pending_ = true;
         rebind_mbb_start_ms_ = now_ms;
         const uint8_t mode = has_udp_relay_.load() ? 1 : 2;
@@ -3498,6 +3558,9 @@ void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
             "ICE punch session={:016x} event=peer-inband-mbb-bridge "
             "mode={}",
             punch_log_id_.load(), mode);
+      } else {
+        LaunchRepunchWithCurrentSnapshots("peer-inband-recovery-direct",
+                                          /*force_standalone=*/true);
       }
     }
   }
@@ -3514,10 +3577,91 @@ void IceAgent::OnPunchSignalingControl(const std::string& wire_candidate) {
   });
 }
 
-int IceAgent::SetRelayFallbackMode(uint8_t mode) {
+void IceAgent::SetNetworkChangedCallback(std::function<void()> callback) {
+  std::lock_guard<std::mutex> lock(net_change_cb_mutex_);
+  on_network_changed_ = std::move(callback);
+}
+
+void IceAgent::NotifyRouteMonitorNetworkChanged() {
+  std::function<void()> cb;
+  {
+    std::lock_guard<std::mutex> lock(net_change_cb_mutex_);
+    cb = on_network_changed_;
+  }
+  if (cb && !destroyed_.load(std::memory_order_acquire)) {
+    cb();
+  }
+}
+
+void IceAgent::SetManualForceRelay(bool forced) {
+  manual_force_relay_.store(forced, std::memory_order_release);
+  if (forced) {
+    upgrade_probe_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    upgrade_protection_until_ms_.store(0, std::memory_order_release);
+    recovery_protection_until_ms_.store(0, std::memory_order_release);
+  }
+}
+
+bool IceAgent::IsForceRelayLocked() const {
+  return MiniRtcIsRelayOnly(turn_mode_) ||
+         manual_force_relay_.load(std::memory_order_acquire);
+}
+
+void IceAgent::NoteInboundControlActivity() {
+  if (on_direct_p2p_atomic_.load(std::memory_order_acquire)) {
+    last_p2p_control_rx_ms_.store(g_get_monotonic_time() / 1000,
+                                  std::memory_order_release);
+  }
+}
+
+bool IceAgent::IsDirectP2pHealthyOnIceContext(int64_t now_ms,
+                                              int64_t max_silence_ms) const {
+  if (!on_direct_p2p_) return false;
+  const int64_t latest_rx_ms = std::max(
+      last_p2p_rx_ms_, last_p2p_control_rx_ms_.load(std::memory_order_acquire));
+  if (latest_rx_ms > 0 && now_ms - latest_rx_ms <= max_silence_ms) {
+    return true;
+  }
+  if (last_direct_selected_ms_ > 0 &&
+      now_ms - last_direct_selected_ms_ <= max_silence_ms) {
+    return true;
+  }
+  return false;
+}
+
+bool IceAgent::ShouldTriggerMidSessionRebind(bool ext_ip_changed,
+                                             bool local_nic_lost,
+                                             int64_t rx_silence_ms,
+                                             int64_t min_silence_ms,
+                                             int64_t hard_stall_ms) {
+  if (rx_silence_ms < min_silence_ms) {
+    return false;
+  }
+  return ext_ip_changed || local_nic_lost || rx_silence_ms >= hard_stall_ms;
+}
+
+int IceAgent::SetRelayFallbackMode(uint8_t mode, bool manual_force) {
   if (mode > 2 || destroyed_ || !nice_inited_) return -1;
-  if (mode != 0) {
-    const int64_t now_ms = g_get_monotonic_time() / 1000;
+  if (manual_force) {
+    SetManualForceRelay(mode != 0);
+  } else if (mode == 0) {
+    manual_force_relay_.store(false, std::memory_order_release);
+  }
+
+  // On the Controlled peer, auto relay fallback cannot emit Controlling
+  // USE-CANDIDATE relay nominations; latching relay_fallback_mode_ to 1/2
+  // would only lock out periodic P2P upgrades and direct renomination.
+  if (mode != 0 && !manual_force && !controlling_) {
+    LOG_INFO(
+        "ICE skipping auto relay fallback mode={} on controlled peer to avoid "
+        "blocking P2P recovery",
+        mode);
+    return 0;
+  }
+
+  const int64_t now_ms = g_get_monotonic_time() / 1000;
+  bool preserve_upgrade_probe = false;
+  if (mode != 0 && !manual_force) {
     const int64_t protect_until =
         recovery_protection_until_ms_.load(std::memory_order_acquire);
     if (protect_until > now_ms) {
@@ -3527,15 +3671,37 @@ int IceAgent::SetRelayFallbackMode(uint8_t mode) {
           mode, protect_until - now_ms);
       return 0;
     }
+    const int64_t upgrade_until =
+        upgrade_protection_until_ms_.load(std::memory_order_acquire);
+    if (upgrade_until > now_ms) {
+      if (mode == 2 && !on_direct_p2p_atomic_.load(std::memory_order_acquire)) {
+        // Already on Relay and escalating RelayUdp -> RelayTcpTls: allow the
+        // transport switch to proceed for resiliency, without killing or
+        // swallowing the concurrent P2P upgrade probe.
+        preserve_upgrade_probe = true;
+      } else {
+        LOG_INFO(
+            "ICE deferring relay fallback mode={} during active P2P upgrade "
+            "probe ({}ms remaining)",
+            mode, upgrade_until - now_ms);
+        return 0;
+      }
+    }
   }
-  relay_fallback_mode_.store(mode, std::memory_order_release);
-  DispatchIceCallback([this, mode] {
+  if (!preserve_upgrade_probe) {
+    relay_fallback_mode_.store(mode, std::memory_order_release);
+  }
+  DispatchIceCallback([this, mode, manual_force, preserve_upgrade_probe] {
     if (destroyed_ || !agent_ || !stream_id_) return;
-    if (mode != 0) {
-      const int64_t now_ms = g_get_monotonic_time() / 1000;
+    const int64_t cb_now_ms = g_get_monotonic_time() / 1000;
+    if (mode != 0 && !manual_force) {
+      if (!controlling_) {
+        relay_fallback_mode_.store(0, std::memory_order_release);
+        return;
+      }
       const int64_t protect_until =
           recovery_protection_until_ms_.load(std::memory_order_acquire);
-      if (protect_until > now_ms) {
+      if (protect_until > cb_now_ms) {
         relay_fallback_mode_.store(0, std::memory_order_release);
         LOG_INFO(
             "ICE skipping queued relay fallback mode={} during active "
@@ -3543,23 +3709,79 @@ int IceAgent::SetRelayFallbackMode(uint8_t mode) {
             mode);
         return;
       }
-      if (punch_runtime_) {
+      const int64_t upgrade_until =
+          upgrade_protection_until_ms_.load(std::memory_order_acquire);
+      const bool in_upgrade_window = upgrade_until > cb_now_ms;
+      if (in_upgrade_window && (!preserve_upgrade_probe || on_direct_p2p_)) {
+        if (!preserve_upgrade_probe) {
+          relay_fallback_mode_.store(0, std::memory_order_release);
+        }
+        LOG_INFO(
+            "ICE skipping queued relay fallback mode={} during active P2P "
+            "upgrade probe",
+            mode);
+        return;
+      }
+      if (!in_upgrade_window && !preserve_upgrade_probe && punch_runtime_) {
         RefreshCachedPunchDiagnosticsLocked();
         punch_runtime_->Stop("route-degraded", /*notify=*/true,
                              /*prune_checks=*/true);
         punch_runtime_.reset();
-        last_punch_stop_ms_ = now_ms;
+        last_punch_stop_ms_ = cb_now_ms;
+      }
+    } else if (mode != 0 && manual_force) {
+      if (punch_runtime_) {
+        RefreshCachedPunchDiagnosticsLocked();
+        punch_runtime_->Stop("force-relay", /*notify=*/true,
+                             /*prune_checks=*/true);
+        punch_runtime_.reset();
+        last_punch_stop_ms_ = cb_now_ms;
       }
     }
     const gboolean ok =
         nice_agent_set_relay_fallback(agent_, stream_id_, 1, mode);
-    LOG_INFO("ICE relay fallback mode={} applied={}", mode, ok ? "true" : "false");
+    LOG_INFO("ICE relay fallback mode={} manual={} preserve_upgrade={} "
+             "applied={}",
+             mode, manual_force, preserve_upgrade_probe, ok ? "true" : "false");
   });
   return 0;
 }
 
 int IceAgent::RestartP2pPunch(bool force) {
-  if (destroyed_ || !nice_inited_ || !punch_remote_supported_) return -1;
+  if (destroyed_ || !nice_inited_) return -1;
+  if (MiniRtcIsRelayOnly(turn_mode_)) return -1;
+  if (!force && IsForceRelayLocked()) {
+    LOG_DEBUG("ICE P2P upgrade skipped: ForceRelay is active");
+    return 0;
+  }
+  const int64_t now_ms = g_get_monotonic_time() / 1000;
+  if (!punch_remote_supported_.load(std::memory_order_acquire)) {
+    if (!force && on_direct_p2p_atomic_.load(std::memory_order_acquire)) {
+      return 0;
+    }
+    if (force) {
+      manual_force_relay_.store(false, std::memory_order_release);
+    }
+    const uint64_t probe_epoch =
+        upgrade_probe_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    upgrade_protection_until_ms_.store(now_ms + kUpgradeProbeProtectionMs,
+                                       std::memory_order_release);
+    relay_fallback_mode_.store(0, std::memory_order_release);
+    DispatchIceCallback([this, force, probe_epoch] {
+      if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
+      if (!force && (on_direct_p2p_ || IsForceRelayLocked())) return;
+      relay_fallback_mode_.store(0, std::memory_order_release);
+      nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
+      ResetDirectRecheckIfSupported(agent_, stream_id_);
+      const guint rechecked =
+          nice_agent_recheck_direct(agent_, stream_id_, 1, force ? TRUE : FALSE);
+      LOG_INFO(
+          "ICE RestartP2pPunch fallback to nice_agent_recheck_direct "
+          "(punch_remote_supported=false, force={}, epoch={}, rechecked={})",
+          force, probe_epoch, rechecked);
+    });
+    return 0;
+  }
   if (!force) {
     if (on_direct_p2p_atomic_.load(std::memory_order_acquire)) return 0;
     const bool udp_active = punch_active_.load(std::memory_order_acquire);
@@ -3574,12 +3796,17 @@ int IceAgent::RestartP2pPunch(bool force) {
       return 1;
     }
   } else {
+    manual_force_relay_.store(false, std::memory_order_release);
     relay_fallback_mode_.store(0, std::memory_order_release);
   }
-  DispatchIceCallback([this, force] {
+  const uint64_t probe_epoch =
+      upgrade_probe_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  upgrade_protection_until_ms_.store(now_ms + kUpgradeProbeProtectionMs,
+                                     std::memory_order_release);
+  DispatchIceCallback([this, force, probe_epoch] {
     if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
     if (!force) {
-      if (on_direct_p2p_) return;
+      if (on_direct_p2p_ || IsForceRelayLocked()) return;
       const bool udp_punch_active =
           (punch_runtime_ && !punch_runtime_->stopped()) ||
           punch_source_ != nullptr;
@@ -3594,7 +3821,10 @@ int IceAgent::RestartP2pPunch(bool force) {
             udp_punch_active, tcp_punch_active, rebind_active);
         return;
       }
-      LOG_INFO("ICE route monitor probing P2P upgrade, reason=periodic-upgrade");
+      LOG_INFO(
+          "ICE route monitor probing P2P upgrade, reason=periodic-upgrade "
+          "epoch={}",
+          probe_epoch);
       relay_fallback_mode_.store(0, std::memory_order_release);
     }
     nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
@@ -3605,7 +3835,7 @@ int IceAgent::RestartP2pPunch(bool force) {
         !MiniRtcIsRelayOnly(turn_mode_)) {
       TriggerFreshStunAndRepunch(force ? "manual-restart" : "periodic-upgrade",
                                  /*force_mbb_relay_bridge=*/false,
-                                 g_get_monotonic_time() / 1000);
+                                 g_get_monotonic_time() / 1000, probe_epoch);
       return;
     }
     LaunchRepunchWithCurrentSnapshots(force ? "manual-restart"
@@ -3674,6 +3904,7 @@ void IceAgent::LaunchRepunchWithCurrentSnapshots(const std::string& reason,
                                                  bool force_standalone) {
   if (!gcontext_ || !g_main_context_is_owner(gcontext_)) return;
   if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
+  if (IsForceRelayLocked()) return;
   if (relay_fallback_mode_.load(std::memory_order_acquire) != 0) return;
 
   nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
@@ -3759,18 +3990,24 @@ void IceAgent::LaunchRepunchWithCurrentSnapshots(const std::string& reason,
 
 void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
                                           bool force_mbb_relay_bridge,
-                                          int64_t triggered_at_ms) {
+                                          int64_t triggered_at_ms,
+                                          uint64_t probe_epoch) {
   if (!gcontext_ || !g_main_context_is_owner(gcontext_)) return;
   if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
+  if (IsForceRelayLocked()) return;
   if (rebind_probe_in_flight_.exchange(true, std::memory_order_acq_rel)) {
     repunch_pending_ = true;
     repunch_pending_reason_ = reason;
     repunch_pending_force_mbb_ =
         repunch_pending_force_mbb_ || force_mbb_relay_bridge;
     repunch_pending_triggered_ms_ = triggered_at_ms;
+    if (probe_epoch != 0) {
+      repunch_pending_probe_epoch_ = probe_epoch;
+    }
     LOG_INFO(
-        "ICE {} STUN refresh queued behind in-flight probe (force_mbb={})",
-        reason, repunch_pending_force_mbb_);
+        "ICE {} STUN refresh queued behind in-flight probe (force_mbb={}, "
+        "epoch={})",
+        reason, repunch_pending_force_mbb_, repunch_pending_probe_epoch_);
     return;
   }
 
@@ -3857,7 +4094,7 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
     return;
   }
   rebind_probe_thread_ = std::thread(
-      [this, reason, force_mbb_relay_bridge, triggered_at_ms,
+      [this, reason, force_mbb_relay_bridge, triggered_at_ms, probe_epoch,
        active_ips = std::move(active_ips), hosts = std::move(hosts),
        udp_servers = std::move(udp_servers),
        cached_profile_copy = std::move(cached_profile_copy),
@@ -4163,7 +4400,7 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
         // immediately on GMainContext without hitting an in-flight race.
         rebind_probe_in_flight_.store(false, std::memory_order_release);
         DispatchIceCallback([this, reason, force_mbb_relay_bridge,
-                             triggered_at_ms,
+                             triggered_at_ms, probe_epoch,
                              fresh_srflx_to_publish =
                                  std::move(fresh_srflx_to_publish)]() {
           if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
@@ -4190,15 +4427,33 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
             const std::string next_reason = std::move(repunch_pending_reason_);
             const bool next_mbb = repunch_pending_force_mbb_;
             const int64_t next_ts = repunch_pending_triggered_ms_;
+            const uint64_t next_epoch = repunch_pending_probe_epoch_;
             repunch_pending_ = false;
             repunch_pending_reason_.clear();
             repunch_pending_force_mbb_ = false;
             repunch_pending_triggered_ms_ = 0;
-            TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts);
+            repunch_pending_probe_epoch_ = 0;
+            TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts,
+                                       next_epoch);
             return;
           }
-          if (relay_fallback_mode_.load(std::memory_order_acquire) != 0) return;
+          if (IsForceRelayLocked()) return;
           const int64_t now_ms = g_get_monotonic_time() / 1000;
+          const bool protected_upgrade =
+              probe_epoch != 0 &&
+              probe_epoch ==
+                  upgrade_probe_epoch_.load(std::memory_order_acquire) &&
+              now_ms <=
+                  upgrade_protection_until_ms_.load(std::memory_order_acquire);
+          if (relay_fallback_mode_.load(std::memory_order_acquire) != 0) {
+            if (!protected_upgrade) return;
+            LOG_INFO(
+                "ICE {} STUN refresh completed under upgrade protection "
+                "(epoch={}); clearing concurrent auto relay fallback mode={}",
+                reason, probe_epoch,
+                relay_fallback_mode_.load(std::memory_order_acquire));
+            relay_fallback_mode_.store(0, std::memory_order_release);
+          }
           if (on_direct_p2p_) {
             bool selected_local_alive = false;
             NiceCandidate *sel_local = nullptr, *sel_remote = nullptr;
@@ -4218,15 +4473,18 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
                     base_ip[0] != '\0' && IpInFingerprint(base_ip, live_fp);
               }
             }
+            const int64_t latest_rx_ms = std::max(
+                last_p2p_rx_ms_,
+                last_p2p_control_rx_ms_.load(std::memory_order_acquire));
             if (selected_local_alive && triggered_at_ms > 0 &&
-                last_p2p_rx_ms_ >= triggered_at_ms) {
+                latest_rx_ms >= triggered_at_ms) {
               LOG_INFO(
                   "ICE {} refresh completed while direct P2P is receiving "
                   "fresh traffic on live NIC; keeping active direct path",
                   reason);
               return;
             }
-            if (force_mbb_relay_bridge &&
+            if (force_mbb_relay_bridge && controlling_ &&
                 (has_udp_relay_.load() || has_tcp_tls_relay_.load())) {
               rebind_mbb_pending_ = true;
               rebind_mbb_start_ms_ = now_ms;
@@ -4494,13 +4752,31 @@ void IceAgent::StartRoamWatch() {
   roam_watch_source_ = g_timeout_source_new(kRoamWatchIntervalMs);
   g_source_set_callback(roam_watch_source_, RoamWatchTickStatic, this, nullptr);
   g_source_attach(roam_watch_source_, gcontext_);
+
+  auto monitor = std::make_unique<NetworkChangeMonitor>(1200);
+  if (monitor->Start([this]() {
+        this->OnExternalNetworkChanged(/*has_active_network=*/true,
+                                       /*from_transport=*/false);
+      })) {
+    std::lock_guard<std::mutex> lock(net_change_cb_mutex_);
+    network_change_monitor_ = std::move(monitor);
+  }
 }
 
 void IceAgent::StopRoamWatch() {
-  if (!roam_watch_source_) return;
-  g_source_destroy(roam_watch_source_);
-  g_source_unref(roam_watch_source_);
-  roam_watch_source_ = nullptr;
+  if (roam_watch_source_) {
+    g_source_destroy(roam_watch_source_);
+    g_source_unref(roam_watch_source_);
+    roam_watch_source_ = nullptr;
+  }
+  std::unique_ptr<NetworkChangeMonitor> monitor;
+  {
+    std::lock_guard<std::mutex> lock(net_change_cb_mutex_);
+    monitor = std::move(network_change_monitor_);
+  }
+  if (monitor) {
+    monitor->Stop();
+  }
 }
 
 gboolean IceAgent::RoamWatchTickStatic(gpointer data) {
@@ -4563,11 +4839,14 @@ gboolean IceAgent::RoamWatchTickStatic(gpointer data) {
     const std::string next_reason = std::move(self->repunch_pending_reason_);
     const bool next_mbb = self->repunch_pending_force_mbb_;
     const int64_t next_ts = self->repunch_pending_triggered_ms_;
+    const uint64_t next_epoch = self->repunch_pending_probe_epoch_;
     self->repunch_pending_ = false;
     self->repunch_pending_reason_.clear();
     self->repunch_pending_force_mbb_ = false;
     self->repunch_pending_triggered_ms_ = 0;
-    self->TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts);
+    self->repunch_pending_probe_epoch_ = 0;
+    self->TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts,
+                                     next_epoch);
   }
 
   // 2. Make-Before-Break relay bridge timeout guard (800ms): if local TURN-UDP
@@ -4576,11 +4855,14 @@ gboolean IceAgent::RoamWatchTickStatic(gpointer data) {
   if (self->rebind_mbb_pending_ &&
       now_ms - self->rebind_mbb_start_ms_ >= 800) {
     self->rebind_mbb_pending_ = false;
-    nice_agent_set_relay_fallback(self->agent_, self->stream_id_, 1, 0);
-    self->recovery_protection_until_ms_.store(now_ms + 15000,
-                                              std::memory_order_release);
-    self->LaunchRepunchWithCurrentSnapshots("mbb-timeout",
-                                            /*force_standalone=*/true);
+    if (!self->IsForceRelayLocked()) {
+      self->relay_fallback_mode_.store(0, std::memory_order_release);
+      nice_agent_set_relay_fallback(self->agent_, self->stream_id_, 1, 0);
+      self->recovery_protection_until_ms_.store(now_ms + 15000,
+                                                std::memory_order_release);
+      self->LaunchRepunchWithCurrentSnapshots("mbb-timeout",
+                                              /*force_standalone=*/true);
+    }
   }
 
   // 3. Drive NAT mapping lifetime probing & adaptive keepalive (B1).
@@ -4629,25 +4911,93 @@ void IceAgent::OnSystemWakeDetected(int64_t now_mono_ms, int64_t delta_mono_ms,
   path_mtu_prober_.Reset();
   SetComponentSocketsDontFragment(false);
   nat_lifetime_prober_.Reset();
-  ResetDirectRecheckIfSupported(agent_, stream_id_);
 #if defined(NICE_PUNCH_V2_ABI) && NICE_PUNCH_V2_ABI >= 5
   if (nice_agent_punch_get_v2_abi() >= 5 && agent_ && stream_id_) {
     nice_agent_refresh_local_interfaces(agent_, stream_id_, 1);
     ConfigureSocketBuffers();
   }
 #endif
-  if (punch_remote_supported_.load(std::memory_order_acquire)) {
-    relay_fallback_mode_.store(0, std::memory_order_release);
-    recovery_protection_until_ms_.store(now_mono_ms + 8000,
-                                        std::memory_order_release);
-    TriggerFreshStunAndRepunch("os-wake", /*force_mbb_relay_bridge=*/true,
-                               now_mono_ms);
+  if (IsForceRelayLocked()) {
+    LOG_INFO("ICE OS wake detected under ForceRelay; keeping relay locked");
+    return;
   }
+  NotifyRouteMonitorNetworkChanged();
+  ResetDirectRecheckIfSupported(agent_, stream_id_);
+  relay_fallback_mode_.store(0, std::memory_order_release);
+  if (agent_ && stream_id_) {
+    nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
+  }
+  const uint64_t probe_epoch =
+      upgrade_probe_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  upgrade_protection_until_ms_.store(now_mono_ms + kUpgradeProbeProtectionMs,
+                                     std::memory_order_release);
+  recovery_protection_until_ms_.store(now_mono_ms + 8000,
+                                      std::memory_order_release);
+  if (punch_remote_supported_.load(std::memory_order_acquire)) {
+    // Only engage MBB relay bridge if we were previously on direct P2P;
+    // when already on Relay, keep the live Relay flow uninterrupted until
+    // a new direct pair succeeds.
+    const bool force_mbb = on_direct_p2p_;
+    if (!udp_stun_endpoints_.empty() &&
+        !aux_probe_cancelled_.load(std::memory_order_acquire) &&
+        !direct_policy_.enabled() && !ice_config_.proxy) {
+      TriggerFreshStunAndRepunch("os-wake", force_mbb, now_mono_ms,
+                                 probe_epoch);
+    } else {
+      LaunchRepunchWithCurrentSnapshots("os-wake");
+    }
+  } else if (agent_ && stream_id_) {
+    const guint rechecked =
+        nice_agent_recheck_direct(agent_, stream_id_, 1, FALSE);
+    LOG_INFO("ICE OS wake fallback to nice_agent_recheck_direct rechecked={}",
+             rechecked);
+  }
+}
+
+void IceAgent::OnExternalNetworkChanged(bool has_active_network,
+                                        bool from_transport) {
+  if (destroyed_ || send_disabled_ || !nice_inited_) return;
+  if (!has_active_network) {
+    DispatchIceCallback([this] {
+      if (destroyed_ || send_disabled_) return;
+      LOG_INFO("ICE external network marked offline; waiting for active link");
+      if (port_mapping_client_) {
+        port_mapping_client_->NoteNetworkDown();
+      }
+    });
+    return;
+  }
+  DispatchIceCallback([this, from_transport] {
+    if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
+    const int64_t now_ms = g_get_monotonic_time() / 1000;
+    if (last_external_net_change_ms_ > 0 &&
+        now_ms - last_external_net_change_ms_ < 1000) {
+      return;
+    }
+    last_external_net_change_ms_ = now_ms;
+    if (!from_transport) {
+      NotifyRouteMonitorNetworkChanged();
+    }
+    const std::string fp = ComputeLocalIpFingerprint();
+    HandleNetworkChangeOnIceContext(
+        fp, now_ms,
+        from_transport ? "external-network-change" : "os-network-change");
+  });
 }
 
 void IceAgent::OnNetworkInterfaceChanged(const std::string& new_fingerprint,
                                          int64_t now_ms) {
-  local_ip_fingerprint_ = new_fingerprint;
+  NotifyRouteMonitorNetworkChanged();
+  HandleNetworkChangeOnIceContext(new_fingerprint, now_ms, "roam");
+}
+
+void IceAgent::HandleNetworkChangeOnIceContext(
+    const std::string& new_fingerprint, int64_t now_ms,
+    const std::string& reason) {
+  if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
+  if (!new_fingerprint.empty()) {
+    local_ip_fingerprint_ = new_fingerprint;
+  }
   last_roam_rebind_ms_ = now_ms;
   const uint32_t count =
       roam_rebind_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -4655,32 +5005,10 @@ void IceAgent::OnNetworkInterfaceChanged(const std::string& new_fingerprint,
     std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
     cached_p2p_diag_.roam_rebind_count = count;
   }
-  LOG_INFO(
-      "ICE network interface change detected (roam #{}): pruning dead "
-      "snapshots, refreshing STUN, and re-punching without dropping session",
-      count);
-  if (port_mapping_client_) {
-    port_mapping_client_->NoteNetworkDown();
-  }
-  port_mapping_started_.store(false, std::memory_order_release);
-  pending_port_mapping_.reset();
-  hairpin_state_.store(-1, std::memory_order_release);
-  ipv6_stun_verified_.store(false, std::memory_order_release);
-  verified_direct_pair_rtts_.clear();
-  endpoint_tracker_.Clear();
-  path_mtu_prober_.Reset();
-  SetComponentSocketsDontFragment(false);
-  confirmed_payload_mtu_.store(path_mtu_prober_.recommended_payload_mtu(false),
-                               std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
-    cached_p2p_diag_.path_mtu = path_mtu_prober_.confirmed_mtu();
-  }
-  nat_lifetime_prober_.Reset();
 
-  // Immediately evict stale punch_snapshots_ & NAT observations belonging to
-  // disappeared/down NICs so re-punch NEVER reuses dead interface snapshots.
-  {
+  // Evict stale punch_snapshots_ & NAT observations belonging to disappeared
+  // NICs so re-punch NEVER reuses dead interface snapshots.
+  if (!new_fingerprint.empty()) {
     std::lock_guard<std::mutex> lock(nat_mutex_);
     for (auto it = punch_snapshots_.begin(); it != punch_snapshots_.end();) {
       if (!IpInFingerprint(it->second.local_ip, new_fingerprint)) {
@@ -4729,11 +5057,6 @@ void IceAgent::OnNetworkInterfaceChanged(const std::string& new_fingerprint,
     }
   }
 
-  if (aux_probe_done_.load(std::memory_order_acquire)) {
-    JoinAuxProbeThread();
-    aux_probe_started_.store(false, std::memory_order_release);
-  }
-  ResetDirectRecheckIfSupported(agent_, stream_id_);
 #if defined(NICE_PUNCH_V2_ABI) && NICE_PUNCH_V2_ABI >= 5
   if (nice_agent_punch_get_v2_abi() >= 5 && agent_ && stream_id_) {
     const guint added =
@@ -4749,38 +5072,38 @@ void IceAgent::OnNetworkInterfaceChanged(const std::string& new_fingerprint,
       }
       ConfigureSocketBuffers();
       LOG_INFO(
-          "ICE hotplug refresh added {} new local interface(s) "
+          "ICE hotplug refresh ({}) added {} new local interface(s) "
           "(Make-Before-Break, total={})",
-          added, total_hotplug);
+          reason, added, total_hotplug);
     }
   }
 #endif
+
+  bool selected_is_direct = false;
   bool selected_local_lost = false;
-  if (nice_agent_punch_get_v2_abi() >= 4 && agent_ && stream_id_) {
-    nice_agent_punch_extend_deadline(agent_, stream_id_, 1,
-                                     (now_ms + 180000) * 1000);
-    // If the currently selected direct pair's local NIC just disappeared,
-    // immediately nominate a surviving local UDP HOST candidate (e.g. a
-    // pre-warmed hotplug-* interface) for seamless Make-Before-Break failover.
-    NiceCandidate *sel_local = nullptr, *sel_remote = nullptr;
-    if (nice_agent_get_selected_pair(agent_, stream_id_, 1, &sel_local,
-                                     &sel_remote) &&
-        sel_local && sel_remote &&
-        sel_local->type != NICE_CANDIDATE_TYPE_RELAYED &&
-        sel_remote->type != NICE_CANDIDATE_TYPE_RELAYED &&
-        sel_remote->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
-      const auto& sel_base = nice_address_is_valid(&sel_local->base_addr)
-                                 ? sel_local->base_addr
-                                 : sel_local->addr;
-      char sel_base_ip[NICE_ADDRESS_STRING_LEN] = {};
-      if (nice_address_is_valid(&sel_base)) {
-        nice_address_to_string(&sel_base, sel_base_ip);
-      }
-      if (sel_base_ip[0] && !IpInFingerprint(sel_base_ip, new_fingerprint)) {
-        selected_local_lost = true;
-        // Clear stale pre-vanish RX timestamp so fresh-traffic guards never
-        // mistake a packet received on the dead NIC for post-roam traffic.
-        last_p2p_rx_ms_ = 0;
+  NiceCandidate *sel_local = nullptr, *sel_remote = nullptr;
+  if (nice_agent_get_selected_pair(agent_, stream_id_, 1, &sel_local,
+                                   &sel_remote) &&
+      sel_local && sel_remote &&
+      sel_local->type != NICE_CANDIDATE_TYPE_RELAYED &&
+      sel_remote->type != NICE_CANDIDATE_TYPE_RELAYED) {
+    selected_is_direct = true;
+    const auto& sel_base = nice_address_is_valid(&sel_local->base_addr)
+                               ? sel_local->base_addr
+                               : sel_local->addr;
+    char sel_base_ip[NICE_ADDRESS_STRING_LEN] = {};
+    if (nice_address_is_valid(&sel_base)) {
+      nice_address_to_string(&sel_base, sel_base_ip);
+    }
+    if (!new_fingerprint.empty() && sel_base_ip[0] &&
+        !IpInFingerprint(sel_base_ip, new_fingerprint)) {
+      selected_local_lost = true;
+      // Clear stale pre-vanish RX timestamp so fresh-traffic guards never
+      // mistake a packet received on the dead NIC for post-roam traffic.
+      last_p2p_rx_ms_ = 0;
+      last_p2p_control_rx_ms_.store(0, std::memory_order_release);
+      if (nice_agent_punch_get_v2_abi() >= 4 &&
+          sel_remote->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
         const int remote_fam = nice_address_ip_version(&sel_remote->addr);
         GSList* locals =
             nice_agent_get_local_candidates(agent_, stream_id_, 1);
@@ -4820,20 +5143,89 @@ void IceAgent::OnNetworkInterfaceChanged(const std::string& new_fingerprint,
       }
     }
   }
+
+  if (IsForceRelayLocked()) {
+    LOG_INFO(
+        "ICE {} (#{}) under ForceRelay: refreshed local interfaces only, "
+        "keeping relay locked",
+        reason, count);
+    return;
+  }
+
+  // Healthy direct P2P on a surviving local IP: refresh local candidates only,
+  // never disrupt the active direct path or trigger a pointless re-punch.
+  if (selected_is_direct && !selected_local_lost &&
+      IsDirectP2pHealthyOnIceContext(now_ms, kDirectP2pHealthySilenceMs)) {
+    LOG_INFO(
+        "ICE {} (#{}) while direct P2P is healthy on surviving local IP: "
+        "refreshed candidates without disrupting direct path",
+        reason, count);
+    return;
+  }
+
+  LOG_INFO(
+      "ICE network change ({} #{}): refreshing STUN and launching silent "
+      "Make-Before-Break recovery (selected_direct={} local_lost={} "
+      "prev_fallback_mode={})",
+      reason, count, selected_is_direct, selected_local_lost,
+      relay_fallback_mode_.load(std::memory_order_acquire));
+
+  if (port_mapping_client_) {
+    port_mapping_client_->NoteNetworkDown();
+  }
+  port_mapping_started_.store(false, std::memory_order_release);
+  pending_port_mapping_.reset();
+  hairpin_state_.store(-1, std::memory_order_release);
+  ipv6_stun_verified_.store(false, std::memory_order_release);
+  verified_direct_pair_rtts_.clear();
+  endpoint_tracker_.Clear();
+  path_mtu_prober_.Reset();
+  SetComponentSocketsDontFragment(false);
+  confirmed_payload_mtu_.store(path_mtu_prober_.recommended_payload_mtu(false),
+                               std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+    cached_p2p_diag_.path_mtu = path_mtu_prober_.confirmed_mtu();
+  }
+  nat_lifetime_prober_.Reset();
+
+  if (aux_probe_done_.load(std::memory_order_acquire)) {
+    JoinAuxProbeThread();
+    aux_probe_started_.store(false, std::memory_order_release);
+  }
+  ResetDirectRecheckIfSupported(agent_, stream_id_);
+  if (nice_agent_punch_get_v2_abi() >= 4 && agent_ && stream_id_) {
+    nice_agent_punch_extend_deadline(agent_, stream_id_, 1,
+                                     (now_ms + 180000) * 1000);
+  }
+
+  // Clear any auto-degraded relay fallback mode (without tearing down the
+  // currently active Relay pair) so direct candidates can promote seamlessly
+  // once verified (Make-Before-Break).
+  relay_fallback_mode_.store(0, std::memory_order_release);
+  nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
+  const uint64_t probe_epoch =
+      upgrade_probe_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  upgrade_protection_until_ms_.store(now_ms + kUpgradeProbeProtectionMs,
+                                     std::memory_order_release);
+  recovery_protection_until_ms_.store(now_ms + 8000, std::memory_order_release);
+
   if (punch_remote_supported_.load(std::memory_order_acquire)) {
-    if (selected_local_lost) {
-      relay_fallback_mode_.store(0, std::memory_order_release);
-      recovery_protection_until_ms_.store(now_ms + 8000,
-                                          std::memory_order_release);
-    }
-    if (relay_fallback_mode_.load(std::memory_order_acquire) == 0) {
-      // Do NOT call RestartP2pPunch with stale dead snapshots! Trigger fresh STUN
-      // probing on surviving/new NICs, then re-punch with Make-Before-Break if
-      // direct P2P did not already seamlessly resume.
-      TriggerFreshStunAndRepunch("roam",
+    if (!udp_stun_endpoints_.empty() &&
+        !aux_probe_cancelled_.load(std::memory_order_acquire) &&
+        !direct_policy_.enabled() && !ice_config_.proxy) {
+      TriggerFreshStunAndRepunch(reason,
                                  /*force_mbb_relay_bridge=*/selected_local_lost,
-                                 now_ms);
+                                 now_ms, probe_epoch);
+    } else {
+      LaunchRepunchWithCurrentSnapshots(reason);
     }
+  } else {
+    const guint rechecked =
+        nice_agent_recheck_direct(agent_, stream_id_, 1, FALSE);
+    LOG_INFO(
+        "ICE {} fallback to nice_agent_recheck_direct (rechecked={})",
+        reason, rechecked);
   }
 }
 
@@ -4897,6 +5289,7 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
   if (!dtls_peer_verified_ || !agent_ || !stream_id_ || send_disabled_ ||
       destroyed_ || !on_direct_p2p_ || rebind_mbb_pending_ ||
       punch_runtime_ || punch_source_ || repunch_override_direct_ ||
+      IsForceRelayLocked() ||
       relay_fallback_mode_.load(std::memory_order_acquire) != 0)
     return;
   if (now_ms < recovery_protection_until_ms_.load(std::memory_order_acquire))
@@ -4904,10 +5297,13 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
   if (udp_stun_endpoints_.empty() ||
       !punch_remote_supported_.load(std::memory_order_acquire))
     return;
-  if (last_p2p_rx_ms_ <= 0 || now_ms - last_p2p_rx_ms_ < kB2RxStallCheckMs)
+  const int64_t latest_rx_ms = std::max(
+      last_p2p_rx_ms_, last_p2p_control_rx_ms_.load(std::memory_order_acquire));
+  if (latest_rx_ms <= 0 || now_ms - latest_rx_ms < kB2RxStallCheckMs)
     return;
+  const int64_t rx_silence_ms = now_ms - latest_rx_ms;
   const int64_t last_tx = last_app_tx_ms_.load(std::memory_order_relaxed);
-  if (last_tx <= last_p2p_rx_ms_ || now_ms - last_tx > 3000) return;
+  if (last_tx <= latest_rx_ms || now_ms - last_tx > 3000) return;
   if (now_ms - last_rebind_check_ms_ < 3000 ||
       now_ms - last_rebind_recovery_ms_ < 15000)
     return;
@@ -4966,7 +5362,8 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
   }
   rebind_probe_thread_ = std::thread(
       [this, active_local_ip, old_local_port, old_ext_ip, old_ext_port,
-       stall_detected_ms, udp_servers = std::move(udp_servers)]() {
+       stall_detected_ms, rx_silence_ms,
+       udp_servers = std::move(udp_servers)]() {
         struct InFlightGuard {
           std::atomic<bool>& flag;
           ~InFlightGuard() { flag.store(false, std::memory_order_release); }
@@ -4984,65 +5381,110 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
                   std::move(repunch_pending_reason_);
               const bool next_mbb = repunch_pending_force_mbb_;
               const int64_t next_ts = repunch_pending_triggered_ms_;
+              const uint64_t next_epoch = repunch_pending_probe_epoch_;
               repunch_pending_ = false;
               repunch_pending_reason_.clear();
               repunch_pending_force_mbb_ = false;
               repunch_pending_triggered_ms_ = 0;
-              TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts);
+              repunch_pending_probe_epoch_ = 0;
+              TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts,
+                                         next_epoch);
             }
           });
         };
 
-        // Probe active NIC using a fresh UDP socket while recording its bound
-        // local port so port-preserving Cone NAT (e.g. silent blackhole without
-        // rebinding) is cleanly distinguished from genuine CGNAT port/IP rebind.
+        // Check whether the selected local NIC disappeared or public IP
+        // changed. Never treat an ephemeral probe socket's different mapped
+        // port as a NAT rebind: non-port-preserving/Symmetric/CGNAT gateways
+        // always assign a new external port to a new local socket.
+        const std::string live_fp = ComputeLocalIpFingerprint();
+        const bool local_nic_lost =
+            !live_fp.empty() && !IpInFingerprint(active_local_ip, live_fp);
+
         const auto conc = ProbeStunConcurrent(udp_servers, active_local_ip, 800,
                                               2, &aux_probe_cancelled_);
         if (destroyed_ || aux_probe_cancelled_.load(std::memory_order_acquire))
           return;
         if (!conc.udp_reachable || !conc.best_mapped.valid()) {
-          maybe_drain_pending();
+          if (!ShouldTriggerMidSessionRebind(/*ext_ip_changed=*/false,
+                                             local_nic_lost, rx_silence_ms,
+                                             kB2RxStallCheckMs,
+                                             kB2HardStallThresholdMs)) {
+            maybe_drain_pending();
+            return;
+          }
+          // Selected NIC disappeared or hard stall exceeded threshold even
+          // though STUN probe got no reply; hand off to ICE context for
+          // recovery if traffic is still dead.
+          rebind_probe_in_flight_.store(false, std::memory_order_release);
+          DispatchIceCallback([this, stall_detected_ms, local_nic_lost,
+                               rx_silence_ms]() {
+            if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
+            if (repunch_pending_) {
+              const std::string next_reason =
+                  std::move(repunch_pending_reason_);
+              const bool next_mbb = repunch_pending_force_mbb_;
+              const int64_t next_ts = repunch_pending_triggered_ms_;
+              const uint64_t next_epoch = repunch_pending_probe_epoch_;
+              repunch_pending_ = false;
+              repunch_pending_reason_.clear();
+              repunch_pending_force_mbb_ = false;
+              repunch_pending_triggered_ms_ = 0;
+              repunch_pending_probe_epoch_ = 0;
+              TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts,
+                                         next_epoch);
+              return;
+            }
+            const int64_t latest_rx_now = std::max(
+                last_p2p_rx_ms_,
+                last_p2p_control_rx_ms_.load(std::memory_order_acquire));
+            if (!on_direct_p2p_ || latest_rx_now >= stall_detected_ms ||
+                punch_runtime_ || punch_source_ || repunch_override_direct_ ||
+                rebind_mbb_pending_ || IsForceRelayLocked() ||
+                relay_fallback_mode_.load(std::memory_order_acquire) != 0)
+              return;
+            const int64_t now = g_get_monotonic_time() / 1000;
+            last_rebind_recovery_ms_ = now;
+            recovery_protection_until_ms_.store(now + 15000,
+                                                std::memory_order_release);
+            LOG_WARN(
+                "ICE mid-session direct stall confirmed without STUN reply "
+                "(local_nic_lost={} rx_silence={}ms); triggering recovery",
+                local_nic_lost, rx_silence_ms);
+            ResetDirectRecheckIfSupported(agent_, stream_id_);
+            if (controlling_ &&
+                (has_udp_relay_.load() || has_tcp_tls_relay_.load())) {
+              rebind_mbb_pending_ = true;
+              rebind_mbb_start_ms_ = now;
+              const uint8_t mode = has_udp_relay_.load() ? 1 : 2;
+              nice_agent_set_relay_fallback(agent_, stream_id_, 1, mode);
+            } else {
+              LaunchRepunchWithCurrentSnapshots("direct-hard-stall",
+                                                /*force_standalone=*/true);
+            }
+          });
           return;
         }
         const std::string& new_ip = conc.best_mapped.ip;
         const uint16_t new_port = conc.best_mapped.port;
-
-        // Also inspect port-preservation behavior via a quick direct probe on a
-        // known local port to distinguish Cone port-preserving from SNAT range.
-        bool new_port_preserving = false;
-        if (!conc.mapping_varies_by_dest && !conc.observations.empty()) {
-          const auto step_check = ProbeCrossSocketStep(
-              udp_servers, 0, active_local_ip, 400, &aux_probe_cancelled_);
-          if (step_check.confirmed) {
-            new_port_preserving = step_check.port_preserving;
-          }
-        }
-        const bool old_port_preserving =
-            (old_local_port != 0 && old_ext_port == old_local_port);
-        const bool ip_changed = (new_ip != old_ext_ip);
-        const bool preservation_changed =
-            old_port_preserving && !new_port_preserving;
-        const bool snat_port_changed =
-            !old_port_preserving && (new_port != old_ext_port);
-        const bool rebind_detected =
-            ip_changed || preservation_changed || snat_port_changed;
+        const bool ext_ip_changed = (new_ip != old_ext_ip);
+        const bool rebind_detected = ShouldTriggerMidSessionRebind(
+            ext_ip_changed, local_nic_lost, rx_silence_ms, kB2RxStallCheckMs,
+            kB2HardStallThresholdMs);
         if (!rebind_detected) {
           LOG_DEBUG(
-              "ICE B2 STUN check on {} during RX stall: mapping unchanged "
-              "(old={}:{}, new={}:{}, old_pp={}, new_pp={})",
-              active_local_ip, old_ext_ip, old_ext_port, new_ip, new_port,
-              old_port_preserving, new_port_preserving);
+              "ICE B2 STUN check on {} during RX silence ({}ms): public IP "
+              "unchanged and NIC alive (old={}:{}, probe={}:{}); keeping "
+              "direct path",
+              active_local_ip, rx_silence_ms, old_ext_ip, old_ext_port, new_ip,
+              new_port);
           maybe_drain_pending();
           return;
         }
 
-        // NAT rebinding confirmed! Refresh snapshots immediately.
+        // Genuine public IP change, NIC loss, or hard stall confirmed!
         const int64_t ts = g_get_monotonic_time() / 1000;
-        const uint16_t effective_new_port =
-            (!conc.mapping_varies_by_dest && new_port_preserving &&
-             old_local_port != 0)
-                ? old_local_port
-                : new_port;
+        const uint16_t effective_new_port = new_port;
         {
           std::lock_guard<std::mutex> lock(nat_mutex_);
           last_known_ext_by_ip_[active_local_ip] = {new_ip, effective_new_port};
@@ -5055,15 +5497,11 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
               uint32_t seq = 1;
               for (const auto& obs : conc.observations) {
                 if (!obs.mapped.valid()) continue;
-                const uint16_t mapped_port =
-                    (!conc.mapping_varies_by_dest && new_port_preserving &&
-                     snap.local_port != 0)
-                        ? snap.local_port
-                        : obs.mapped.port;
                 snap.samples.push_back(
                     {snap.socket, snap.generation,
                      obs.server_ip.empty() ? obs.server.host : obs.server_ip,
-                     obs.mapped.ip, obs.server.port, mapped_port, ts, seq++});
+                     obs.mapped.ip, obs.server.port, obs.mapped.port, ts,
+                     seq++});
               }
               if (snap.samples.size() == 1) {
                 snap.single_sample_fallback = true;
@@ -5073,10 +5511,11 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
         }
 
         LOG_WARN(
-            "ICE mid-session CGNAT port rebinding detected on {}: old={}:{} "
-            "new={}:{}; triggering fast Make-Before-Break re-punch",
+            "ICE mid-session rebind/stall confirmed on {}: old={}:{} "
+            "new={}:{} (ext_ip_changed={} local_nic_lost={} "
+            "rx_silence={}ms); triggering Make-Before-Break recovery",
             active_local_ip, old_ext_ip, old_ext_port, new_ip,
-            effective_new_port);
+            effective_new_port, ext_ip_changed, local_nic_lost, rx_silence_ms);
 
         rebind_probe_in_flight_.store(false, std::memory_order_release);
         DispatchIceCallback([this, stall_detected_ms, active_local_ip,
@@ -5086,16 +5525,22 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
             const std::string next_reason = std::move(repunch_pending_reason_);
             const bool next_mbb = repunch_pending_force_mbb_;
             const int64_t next_ts = repunch_pending_triggered_ms_;
+            const uint64_t next_epoch = repunch_pending_probe_epoch_;
             repunch_pending_ = false;
             repunch_pending_reason_.clear();
             repunch_pending_force_mbb_ = false;
             repunch_pending_triggered_ms_ = 0;
-            TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts);
+            repunch_pending_probe_epoch_ = 0;
+            TriggerFreshStunAndRepunch(next_reason, next_mbb, next_ts,
+                                       next_epoch);
             return;
           }
-          if (!on_direct_p2p_ || last_p2p_rx_ms_ >= stall_detected_ms ||
+          const int64_t latest_rx_now = std::max(
+              last_p2p_rx_ms_,
+              last_p2p_control_rx_ms_.load(std::memory_order_acquire));
+          if (!on_direct_p2p_ || latest_rx_now >= stall_detected_ms ||
               punch_runtime_ || punch_source_ || repunch_override_direct_ ||
-              rebind_mbb_pending_)
+              rebind_mbb_pending_ || IsForceRelayLocked())
             return;
           if (relay_fallback_mode_.load(std::memory_order_acquire) != 0) return;
           if (nice_agent_punch_get_v2_abi() >= 4 && old_local_port != 0 &&
@@ -5122,7 +5567,8 @@ void IceAgent::CheckMidSessionRebind(int64_t now_ms) {
             cached_p2p_diag_.roam_rebind_count = count;
           }
           ResetDirectRecheckIfSupported(agent_, stream_id_);
-          if (has_udp_relay_.load() || has_tcp_tls_relay_.load()) {
+          if (controlling_ &&
+              (has_udp_relay_.load() || has_tcp_tls_relay_.load())) {
             rebind_mbb_pending_ = true;
             rebind_mbb_start_ms_ = now;
             const uint8_t mode = has_udp_relay_.load() ? 1 : 2;

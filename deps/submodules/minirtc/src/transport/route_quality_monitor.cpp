@@ -14,6 +14,7 @@ namespace minirtc {
 namespace {
 
 constexpr int64_t kP2PStableResetMs = 60000;
+constexpr int64_t kNetworkChangeUpgradeDebounceMs = 1500;
 constexpr double kRttBaselineSpikeMarginMs = 150.0;
 constexpr double kExtremeRttMs = 600.0;
 constexpr double kMaxHealthyBaselineRttMs = 450.0;
@@ -238,6 +239,7 @@ void RouteQualityMonitor::OnRouteChanged(RouteTier actual_tier, int64_t now_ms,
                                          bool has_udp_relay,
                                          bool has_tcp_tls_relay) {
   std::lock_guard<std::mutex> lock(mutex_);
+  const RouteTier prev_tier = current_tier_;
   current_tier_ = actual_tier;
   has_udp_relay_ = has_udp_relay;
   has_tcp_tls_relay_ = has_tcp_tls_relay;
@@ -251,18 +253,55 @@ void RouteQualityMonitor::OnRouteChanged(RouteTier actual_tier, int64_t now_ms,
     has_p2p_stable_since_ = true;
     next_upgrade_probe_ms_ = 0;
     next_periodic_relay_upgrade_ms_ = 0;
+    next_network_change_upgrade_ms_ = 0;
     periodic_upgrade_backoff_count_ = 0;
   } else {
     has_p2p_stable_since_ = false;
-    periodic_upgrade_backoff_count_ = 0;
-    next_periodic_relay_upgrade_ms_ =
-        config_.relay_periodic_upgrade_ms > 0
-            ? (now_ms + config_.relay_periodic_upgrade_ms +
-               periodic_upgrade_initial_offset_ms_)
-            : 0;
+    // Keep any active periodic/network-change P2P upgrade schedule intact when
+    // stepping internally between relay transports (RelayUdp <-> RelayTcpTls).
+    if (prev_tier == RouteTier::P2P || next_periodic_relay_upgrade_ms_ == 0) {
+      periodic_upgrade_backoff_count_ = 0;
+      next_periodic_relay_upgrade_ms_ =
+          config_.relay_periodic_upgrade_ms > 0
+              ? (now_ms + config_.relay_periodic_upgrade_ms +
+                 periodic_upgrade_initial_offset_ms_)
+              : 0;
+    }
   }
   seen_rx_on_current_route_ = false;
   last_rx_activity_ms_ = now_ms;
+}
+
+void RouteQualityMonitor::OnNetworkChanged(int64_t now_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Strictly preserve ForceRelay / ForceP2P manual locking semantics.
+  if (!config_.enabled || preference_ != RoutePreference::Auto) {
+    return;
+  }
+  ClearWindowLocked();
+  baseline_rtt_ms_ = -1.0;
+  baseline_rtt_samples_ = 0;
+  route_entered_ms_ = now_ms;
+  last_rx_activity_ms_ = now_ms;
+
+  if (current_tier_ == RouteTier::P2P) {
+    // Already on P2P: refresh grace window without resetting to degraded.
+    seen_rx_on_current_route_ = false;
+    return;
+  }
+
+  // Currently on Relay (Auto mode): immediately clear degrade/backoff/cooldown
+  // state and schedule a short-debounce ProbeUpgradeToP2P.
+  degrade_count_ = 0;
+  backoff_count_ = 0;
+  last_degrade_reason_.clear();
+  next_upgrade_probe_ms_ = 0;
+  periodic_upgrade_backoff_count_ = 0;
+  const int64_t scheduled_ms = now_ms + kNetworkChangeUpgradeDebounceMs;
+  next_network_change_upgrade_ms_ = scheduled_ms;
+  if (config_.relay_periodic_upgrade_ms > 0) {
+    next_periodic_relay_upgrade_ms_ = scheduled_ms;
+  }
 }
 
 void RouteQualityMonitor::SetAvailableRelays(bool has_udp_relay,
@@ -281,6 +320,7 @@ RouteAction RouteQualityMonitor::SetManualPreference(RoutePreference pref,
 
   switch (pref) {
     case RoutePreference::ForceRelayUdp:
+      next_network_change_upgrade_ms_ = 0;
       if (current_tier_ != RouteTier::RelayUdp && has_udp_relay_) {
         return {RouteActionType::SwitchToRelayUdp, RouteTier::RelayUdp,
                 "manual"};
@@ -288,6 +328,7 @@ RouteAction RouteQualityMonitor::SetManualPreference(RoutePreference pref,
       return {RouteActionType::None, current_tier_, ""};
 
     case RoutePreference::ForceRelayTcpTls:
+      next_network_change_upgrade_ms_ = 0;
       if (current_tier_ != RouteTier::RelayTcpTls && has_tcp_tls_relay_) {
         return {RouteActionType::SwitchToRelayTcpTls, RouteTier::RelayTcpTls,
                 "manual"};
@@ -348,9 +389,10 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
        sample.now_ms - route_entered_ms_ < config_.grace_period_ms);
 
   const uint64_t min_packets = config_.min_packets_for_loss;
-  const bool enough_packets =
-      sample.packets_rx >= min_packets || sample.packets_tx >= min_packets ||
-      (sample.packets_rx + sample.packets_tx) >= min_packets;
+  // `loss_rate` measures inbound RTP sequence gaps; only inbound RTP packet
+  // volume may gate it so outbound-heavy streams with tiny inbound traffic
+  // never trigger false loss degradation.
+  const bool enough_packets = (sample.packets_rx >= min_packets);
   const bool loss_bad = enough_packets && loss_rate >= config_.max_loss_rate;
 
   // Learn rolling healthy baseline RTT on P2P so steady-state 250-400ms
@@ -391,10 +433,12 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
     } else if (!has_p2p_stable_since_) {
       p2p_stable_since_ms_ = sample.now_ms;
       has_p2p_stable_since_ = true;
-    } else if (backoff_count_ > 0 &&
+    } else if ((backoff_count_ > 0 || degrade_count_ > 0) &&
                sample.now_ms >= p2p_stable_since_ms_ &&
                sample.now_ms - p2p_stable_since_ms_ >= kP2PStableResetMs) {
+      degrade_count_ = 0;
       backoff_count_ = 0;
+      last_degrade_reason_.clear();
       p2p_stable_since_ms_ = sample.now_ms;
     }
   }
@@ -485,14 +529,37 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
       if (action_type != RouteActionType::None) {
         const std::string reason = ResolveDegradeReasonLocked();
         ClearWindowLocked();
-        ++degrade_count_;
-        ++backoff_count_;
-        const int64_t cooldown = ComputeCooldownMsLocked(backoff_count_);
-        next_upgrade_probe_ms_ = cooldown > 0 ? (sample.now_ms + cooldown) : 0;
-        last_degrade_reason_ = reason;
+        if (current_tier_ == RouteTier::P2P) {
+          ++degrade_count_;
+          ++backoff_count_;
+          const int64_t cooldown = ComputeCooldownMsLocked(backoff_count_);
+          next_upgrade_probe_ms_ =
+              cooldown > 0 ? (sample.now_ms + cooldown) : 0;
+          next_network_change_upgrade_ms_ = 0;
+          last_degrade_reason_ = reason;
+        }
+        // Internal RelayUdp -> RelayTcpTls failover is fully decoupled from
+        // P2P upgrade scheduling: never bump degrade_count_/backoff_count_,
+        // never overwrite next_upgrade_probe_ms_, and never suppress
+        // periodic-upgrade.
         return {action_type, target_tier, reason};
       }
     }
+  }
+
+  if ((current_tier_ == RouteTier::RelayUdp ||
+       current_tier_ == RouteTier::RelayTcpTls) &&
+      next_network_change_upgrade_ms_ > 0 &&
+      sample.now_ms >= next_network_change_upgrade_ms_) {
+    next_network_change_upgrade_ms_ = 0;
+    ++recovery_probe_count_;
+    periodic_upgrade_backoff_count_ = 0;
+    next_periodic_relay_upgrade_ms_ =
+        config_.relay_periodic_upgrade_ms > 0
+            ? (sample.now_ms + config_.relay_periodic_upgrade_ms)
+            : 0;
+    return {RouteActionType::ProbeUpgradeToP2P, RouteTier::P2P,
+            "network-changed"};
   }
 
   if ((current_tier_ == RouteTier::RelayUdp ||
@@ -563,6 +630,7 @@ void RouteQualityMonitor::Reset(int64_t now_ms) {
   seen_rx_on_current_route_ = false;
   last_rx_activity_ms_ = now_ms;
   next_periodic_relay_upgrade_ms_ = 0;
+  next_network_change_upgrade_ms_ = 0;
   periodic_upgrade_backoff_count_ = 0;
   baseline_rtt_ms_ = -1.0;
   baseline_rtt_samples_ = 0;

@@ -1,7 +1,13 @@
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <openssl/bio.h>
@@ -11,6 +17,7 @@
 
 #include "ice_agent.h"
 #include "ice_utils.h"
+#include "network_change_monitor.h"
 #include "punch_config.h"
 #include "punch_coordinator.h"
 #include "punch_protocol.h"
@@ -1228,9 +1235,294 @@ struct IceAgentTestPeer {
       h.EndActiveRound(t + 20000);
     }
   }
+
+  static void RunV186ResilienceRegressions() {
+    // 1. ShouldTriggerMidSessionRebind: >= 5000ms silence required; never
+    //    rebind solely on different ephemeral probe ports (unchanged public IP
+    //    + live NIC + silence < 12000ms).
+    assert(!IceAgent::ShouldTriggerMidSessionRebind(true, true, 0));
+    assert(!IceAgent::ShouldTriggerMidSessionRebind(true, true, 2000));
+    assert(!IceAgent::ShouldTriggerMidSessionRebind(true, true, 4999));
+    assert(!IceAgent::ShouldTriggerMidSessionRebind(false, false, 5000));
+    assert(!IceAgent::ShouldTriggerMidSessionRebind(false, false, 11999));
+    assert(IceAgent::ShouldTriggerMidSessionRebind(true, false, 5000));
+    assert(IceAgent::ShouldTriggerMidSessionRebind(false, true, 5000));
+    assert(IceAgent::ShouldTriggerMidSessionRebind(false, false, 12000));
+
+    // Helper to add a direct remote HOST candidate and select it on Harness.
+    auto select_direct_pair = [](Harness& h) {
+      GSList* locals =
+          nice_agent_get_local_candidates(h.nice, h.stream_id, 1);
+      assert(locals != nullptr);
+      const std::string local_foundation =
+          static_cast<NiceCandidate*>(locals->data)->foundation;
+      g_slist_free_full(locals,
+                        reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+
+      NiceCandidate* remote_host =
+          nice_candidate_new(NICE_CANDIDATE_TYPE_HOST);
+      remote_host->component_id = 1;
+      remote_host->stream_id = h.stream_id;
+      remote_host->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+      remote_host->priority = 2130706431u;
+      std::snprintf(remote_host->foundation, sizeof(remote_host->foundation),
+                    "rhost1");
+      nice_address_init(&remote_host->addr);
+      assert(nice_address_set_from_string(&remote_host->addr, "127.0.0.1") ==
+             TRUE);
+      nice_address_set_port(&remote_host->addr, 45678);
+      GSList* rlist = g_slist_append(nullptr, remote_host);
+      assert(nice_agent_set_remote_candidates(h.nice, h.stream_id, 1, rlist) ==
+             1);
+      g_slist_free_full(rlist,
+                        reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+
+      assert(nice_agent_set_selected_pair(
+                 h.nice, h.stream_id, 1, local_foundation.c_str(), "rhost1") ==
+             TRUE);
+      return local_foundation;
+    };
+
+    // 2. peer-inband-mbb-bridge MUST NOT kick a healthy direct P2P session back
+    //    to Relay on a stale/in-flight PunchHello; and Controlled side must not
+    //    enter MBB relay fallback even when direct silence > 4s.
+    {
+      Harness h;
+      h.receiver->controlling_ = true;
+      select_direct_pair(h);
+      const int64_t now_ms = g_get_monotonic_time() / 1000;
+      h.receiver->on_direct_p2p_ = true;
+      h.receiver->on_direct_p2p_atomic_.store(true, std::memory_order_release);
+      h.receiver->last_p2p_rx_ms_ = now_ms - 1000;
+      h.receiver->last_direct_selected_ms_ = now_ms - 10000;
+      const uint64_t epoch_before = h.receiver->punch_epoch_;
+      const auto hello1 =
+          Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 1, 179990);
+      h.receiver->HandlePunchPacket(hello1.data(), hello1.size(),
+                                    /*standalone_transport=*/false, now_ms);
+      assert(!h.receiver->rebind_mbb_pending_);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->punch_epoch_ == epoch_before);
+      assert(h.receiver->on_direct_p2p_);
+
+      // Also verify control activity (SRTCP/keepalive) keeps direct P2P healthy
+      // even when media RX timestamp is old.
+      h.receiver->last_p2p_rx_ms_ = now_ms - 9000;
+      h.receiver->NoteInboundControlActivity();
+      const auto hello2 =
+          Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 1001, 179990);
+      h.receiver->HandlePunchPacket(hello2.data(), hello2.size(),
+                                    /*standalone_transport=*/false, now_ms + 50);
+      assert(!h.receiver->rebind_mbb_pending_);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->punch_epoch_ == epoch_before);
+
+      // Unhealthy direct P2P on Controlled peer must use standalone repunch,
+      // NOT nice_agent_set_relay_fallback / MBB relay bridge.
+      h.receiver->controlling_ = false;
+      h.receiver->last_p2p_rx_ms_ = now_ms - 9000;
+      h.receiver->last_direct_selected_ms_ = now_ms - 9000;
+      h.receiver->last_p2p_control_rx_ms_.store(0, std::memory_order_release);
+      const auto hello3 =
+          Harness::BuildPeerHello(h.inband_keys, h.inband_gen, 2001, 179990);
+      h.receiver->HandlePunchPacket(hello3.data(), hello3.size(),
+                                    /*standalone_transport=*/false,
+                                    now_ms + 3000);
+      assert(!h.receiver->rebind_mbb_pending_);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->punch_epoch_ == epoch_before + 1);
+      h.EndActiveRound(now_ms + 3000);
+    }
+
+    // 3. Controlled peer SetRelayFallbackMode(1/2) auto-degrade must NOT lock
+    //    relay_fallback_mode_ to non-zero; manual ForceRelay still locks/unlocks.
+    {
+      Harness h;
+      assert(!h.receiver->IsControlling());
+      assert(h.receiver->SetRelayFallbackMode(1, /*manual_force=*/false) == 0);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(!h.receiver->IsForceRelayLocked());
+
+      assert(h.receiver->SetRelayFallbackMode(2, /*manual_force=*/false) == 0);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(!h.receiver->IsForceRelayLocked());
+
+      assert(h.receiver->SetRelayFallbackMode(1, /*manual_force=*/true) == 0);
+      assert(h.receiver->IsForceRelayLocked());
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+
+      assert(h.receiver->SetRelayFallbackMode(0, /*manual_force=*/false) == 0);
+      assert(!h.receiver->IsForceRelayLocked());
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+    }
+
+    // 4. OnNiceSelectedPairStatic selecting a direct pair clears
+    //    relay_fallback_mode_ = 0 and records last_direct_selected_ms_.
+    {
+      Harness h;
+      const std::string local_foundation = select_direct_pair(h);
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      IceAgent::OnNiceSelectedPairStatic(h.nice, h.stream_id, 1,
+                                         local_foundation.c_str(), "rhost1",
+                                         h.receiver.get());
+      assert(h.receiver->on_direct_p2p_);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->last_direct_selected_ms_ > 0);
+    }
+
+    // 5. RestartP2pPunch falls back cleanly to nice_agent_recheck_direct when
+    //    !punch_remote_supported_, and protects active upgrade probes against
+    //    concurrent RelayUdp -> RelayTcpTls SetRelayFallbackMode(2).
+    {
+      Harness h;
+      h.receiver->controlling_ = true;
+      h.receiver->punch_remote_supported_.store(false,
+                                                std::memory_order_release);
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      assert(h.receiver->RestartP2pPunch(/*force=*/false) == 0);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+
+      // Re-enable punch_remote_supported_ and verify concurrent
+      // SetRelayFallbackMode(2) during active upgrade protection does not
+      // clobber relay_fallback_mode_ or kill the upgrade probe.
+      h.receiver->punch_remote_supported_.store(true,
+                                                std::memory_order_release);
+      const uint64_t epoch_before = h.receiver->punch_epoch_;
+      assert(h.receiver->RestartP2pPunch(/*force=*/false) == 0);
+      assert(h.receiver->punch_epoch_ == epoch_before + 1);
+      assert(h.receiver->upgrade_protection_until_ms_.load() > 0);
+      assert(h.receiver->SetRelayFallbackMode(2, /*manual_force=*/false) == 0);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->punch_source_ != nullptr);
+      h.EndActiveRound(g_get_monotonic_time() / 1000);
+    }
+
+    // 6. OnExternalNetworkChanged:
+    //    - Auto + degraded Relay -> notifies monitor, clears relay_fallback_mode_
+    //      and launches silent Make-Before-Break re-punch.
+    //    - ForceRelay -> keeps relay locked and NEVER auto-upgrades.
+    //    - Healthy direct P2P on surviving local IP -> refreshes candidates
+    //      only without disrupting direct path or triggering re-punch.
+    {
+      Harness h;
+      h.receiver->controlling_ = true;
+      int monitor_cb_count = 0;
+      h.receiver->SetNetworkChangedCallback([&]() { ++monitor_cb_count; });
+
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      const uint64_t epoch_before = h.receiver->punch_epoch_;
+      h.receiver->OnExternalNetworkChanged(/*has_active_network=*/true,
+                                           /*from_transport=*/false);
+      assert(monitor_cb_count == 1);
+      assert(h.receiver->relay_fallback_mode_.load() == 0);
+      assert(h.receiver->punch_epoch_ == epoch_before + 1);
+      h.EndActiveRound(g_get_monotonic_time() / 1000);
+
+      // ForceRelay locked: must NOT clear fallback or re-punch.
+      h.receiver->SetManualForceRelay(true);
+      h.receiver->relay_fallback_mode_.store(1, std::memory_order_release);
+      h.receiver->last_external_net_change_ms_ = 0;
+      const uint64_t epoch_force = h.receiver->punch_epoch_;
+      h.receiver->OnExternalNetworkChanged(/*has_active_network=*/true,
+                                           /*from_transport=*/true);
+      assert(h.receiver->relay_fallback_mode_.load() == 1);
+      assert(h.receiver->punch_epoch_ == epoch_force);
+
+      // Unlock ForceRelay and select healthy direct P2P on surviving 127.0.0.1:
+      // must NOT trigger re-punch or disrupt direct path.
+      h.receiver->SetManualForceRelay(false);
+      h.receiver->relay_fallback_mode_.store(0, std::memory_order_release);
+      select_direct_pair(h);
+      const int64_t now_ms = g_get_monotonic_time() / 1000;
+      h.receiver->on_direct_p2p_ = true;
+      h.receiver->on_direct_p2p_atomic_.store(true, std::memory_order_release);
+      h.receiver->last_p2p_rx_ms_ = now_ms - 500;
+      h.receiver->last_direct_selected_ms_ = now_ms - 500;
+      const uint64_t epoch_direct = h.receiver->punch_epoch_;
+      h.receiver->HandleNetworkChangeOnIceContext("127.0.0.1", now_ms,
+                                                  "test-healthy-direct");
+      assert(h.receiver->on_direct_p2p_);
+      assert(h.receiver->punch_epoch_ == epoch_direct);
+    }
+  }
 };
 
 }  // namespace minirtc
+
+namespace {
+
+void TestNetworkChangeMonitorDebounceAndLifecycle() {
+  using minirtc::NetworkChangeMonitor;
+
+  // 1. Debounce coalescing & fast clean shutdown.
+  {
+    NetworkChangeMonitor monitor(/*debounce_ms=*/60);
+    std::mutex mu;
+    std::condition_variable cv;
+    int callback_count = 0;
+    const bool started = monitor.Start([&]() {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        ++callback_count;
+      }
+      cv.notify_all();
+    });
+    assert(started);
+    assert(monitor.IsRunning());
+
+    // Burst of 5 raw events inside 25ms must coalesce into exactly 1 callback.
+    for (int i = 0; i < 5; ++i) {
+      monitor.NotifyRawEventForTesting();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      assert(cv.wait_for(lk, std::chrono::milliseconds(1500),
+                         [&]() { return callback_count >= 1; }));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      assert(callback_count == 1);
+    }
+
+    // Separate event after quiet window triggers a second callback.
+    monitor.NotifyRawEventForTesting();
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      assert(cv.wait_for(lk, std::chrono::milliseconds(1500),
+                         [&]() { return callback_count >= 2; }));
+    }
+
+    const auto stop_begin = std::chrono::steady_clock::now();
+    monitor.Stop();
+    monitor.Stop();  // Idempotent.
+    const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - stop_begin)
+                             .count();
+    assert(!monitor.IsRunning());
+    assert(stop_ms < 1000);
+  }
+
+  // 2. Environment disable switch prevents starting background watcher.
+  {
+#ifdef _WIN32
+    _putenv_s("MINIRTC_DISABLE_OS_NET_MONITOR", "1");
+#else
+    setenv("MINIRTC_DISABLE_OS_NET_MONITOR", "1", 1);
+#endif
+    NetworkChangeMonitor disabled_monitor(50);
+    assert(!disabled_monitor.Start([]() {}));
+    assert(!disabled_monitor.IsRunning());
+#ifdef _WIN32
+    _putenv_s("MINIRTC_DISABLE_OS_NET_MONITOR", "");
+#else
+    unsetenv("MINIRTC_DISABLE_OS_NET_MONITOR");
+#endif
+  }
+}
+
+}  // namespace
 
 int main() {
   TestSdpCapabilities();
@@ -1241,6 +1533,8 @@ int main() {
   TestNegotiationFastRetransmitAndNegotiationTimeout();
   TestHelloNegotiationTimeoutBreaksSilentDeadlock();
   minirtc::IceAgentTestPeer::RunMultiRoundAndReplayRegression();
+  minirtc::IceAgentTestPeer::RunV186ResilienceRegressions();
+  TestNetworkChangeMonitorDebounceAndLifecycle();
   std::cout << "udp_punch_fallback_test: ALL PASSED\n";
   return 0;
 }

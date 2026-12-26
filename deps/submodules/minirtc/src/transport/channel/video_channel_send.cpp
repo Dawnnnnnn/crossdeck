@@ -189,6 +189,14 @@ void VideoChannelSend::OnSentRtpPacket(
     return;
   }
 
+  if (ice_io_statistics_) {
+    // Wire bytes (including SRTP auth tag) are recorded by the transport on
+    // send; increment the video outbound RTP packet counter here to match
+    // Audio/Data sender accounting and keep silent-blackhole detection live on
+    // video-only outbound streams.
+    ice_io_statistics_->IncrementVideoOutboundRtpPacketCount();
+  }
+
   // The pacer callback has assigned the final sequence number and send-time
   // extension, and the media datagram has been sent successfully. Protect these
   // exact plaintext bytes when FEC is active and within kFecMaxMediaPacket,

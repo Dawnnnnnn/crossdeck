@@ -346,6 +346,15 @@ int MiniRtcRestartP2pPunch(MiniRtcPeerPtr* peer_ptr) {
   return peer_ptr->peer_connection->RestartP2pPunch();
 }
 
+int MiniRtcNotifyNetworkChanged(MiniRtcPeerPtr* peer_ptr,
+                                int has_active_network) {
+  if (!peer_ptr || !peer_ptr->peer_connection) {
+    return -1;
+  }
+  return peer_ptr->peer_connection->NotifyNetworkChanged(
+      has_active_network != 0);
+}
+
 int MiniRtcLeaveConnection(MiniRtcPeerPtr* peer_ptr,
                            const char* transmission_id) {
   if (!peer_ptr || !peer_ptr->peer_connection || !transmission_id || !*transmission_id) return -1;
