@@ -144,6 +144,7 @@ class NetworkChangeMonitor {
   }
 
   void StopDebounceThreadLocked() {
+    stopping_.store(true, std::memory_order_release);
     {
       std::lock_guard<std::mutex> dlock(debounce_mutex_);
       debounce_pending_ = false;
@@ -334,7 +335,8 @@ class NetworkChangeMonitor {
   }
 
   bool StartPlatformLocked() {
-    iphlpapi_mod_ = ::LoadLibraryW(L"iphlpapi.dll");
+    iphlpapi_mod_ = ::LoadLibraryExW(L"iphlpapi.dll", nullptr,
+                                     LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!iphlpapi_mod_) {
       return false;
     }
@@ -362,7 +364,7 @@ class NetworkChangeMonitor {
     if (notify_ip) {
       HANDLE handle = nullptr;
       if (notify_ip(AF_UNSPEC, &NetworkChangeMonitor::OnWindowsNetChanged, this,
-                    FALSE, &handle) == NO_ERROR &&
+                    FALSE, &handle) == static_cast<ULONG>(NO_ERROR) &&
           handle != nullptr) {
         ip_notify_handle_ = handle;
         registered_any = true;
@@ -371,7 +373,7 @@ class NetworkChangeMonitor {
     if (notify_route) {
       HANDLE handle = nullptr;
       if (notify_route(AF_UNSPEC, &NetworkChangeMonitor::OnWindowsNetChanged,
-                       this, FALSE, &handle) == NO_ERROR &&
+                       this, FALSE, &handle) == static_cast<ULONG>(NO_ERROR) &&
           handle != nullptr) {
         route_notify_handle_ = handle;
         registered_any = true;
@@ -634,7 +636,10 @@ class NetworkChangeMonitor {
 
 #else
   // Android / iOS: external MiniRtcNotifyNetworkChanged drives notifications.
-  bool StartPlatformLocked() { return false; }
+  bool StartPlatformLocked() {
+    (void)debounce_ms_;
+    return false;
+  }
   void StopPlatformLocked() {}
   void CleanupPlatformLocked() {}
 #endif

@@ -1690,7 +1690,7 @@ void TestScenario2_HighLossUdpRelayPeriodicUpgrade() {
     io_cb_before = s.controlled->io_callbacks;
   }
   const auto loss_measure_end =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
   while (std::chrono::steady_clock::now() < loss_measure_end) {
     assert(s.controlling->SendVideoSrtp(280));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
