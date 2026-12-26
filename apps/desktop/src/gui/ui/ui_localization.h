@@ -264,6 +264,27 @@ inline int ApplyMainWindowStrings(
           Text(localization::Literal("未开启", language)),
           Text(localization::Literal("仅本机 (127.0.0.1)", language)),
           Text(localization::Literal("本机与局域网", language))}));
+  strings.set_remote_shell_mode_label(
+      Text(localization::Literal("远程终端（CLI Shell）", language)));
+  strings.set_remote_shell_mode_hint(Text(localization::Literal(
+      "允许已鉴权的控制端通过加密通道打开本机原生终端（Bash / zsh / PowerShell），默认禁用。",
+      language)));
+  strings.set_remote_shell_mode_disabled(
+      Text(localization::Literal("禁用（默认）", language)));
+  strings.set_remote_shell_mode_prompt(
+      Text(localization::Literal("连接时确认", language)));
+  strings.set_remote_shell_mode_enabled(
+      Text(localization::Literal("允许", language)));
+  strings.set_remote_shell_allow_warning(Text(localization::Literal(
+      "允许模式将无需逐次确认即可向已鉴权控制端开放本机命令行权限，请仅在受信任环境开启。",
+      language)));
+  strings.set_remote_shell_active_sessions_label(
+      Text(localization::Literal("当前活跃远程终端会话", language)));
+  window->set_remote_shell_mode_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector{
+          Text(localization::Literal("禁用（默认）", language)),
+          Text(localization::Literal("连接时确认", language)),
+          Text(localization::Literal("允许", language))}));
   strings.set_settings(Text(localization::settings[language]));
   strings.set_about(Text(localization::about[language]));
   strings.set_sponsorship_title(Text(localization::sponsorship_title[language]));

@@ -235,6 +235,13 @@ export global UiStrings {
     in-out property <string> port-forward-mode-loopback: "Localhost only (127.0.0.1)";
     in-out property <string> port-forward-mode-lan: "Localhost and LAN";
     in-out property <string> port-forward-lan-warning: "LAN mode lets remote controllers reach other devices on your local network. Enable only when needed.";
+    in-out property <string> remote-shell-mode-label: "Remote terminal (CLI Shell)";
+    in-out property <string> remote-shell-mode-hint: "Allow authenticated controllers to open a native shell (Bash / zsh / PowerShell) on this device over an encrypted channel. Disabled by default.";
+    in-out property <string> remote-shell-mode-disabled: "Disabled (Default)";
+    in-out property <string> remote-shell-mode-prompt: "Confirm on connect";
+    in-out property <string> remote-shell-mode-enabled: "Allow";
+    in-out property <string> remote-shell-allow-warning: "Allow mode grants authenticated controllers command-line access without per-session confirmation. Enable only in trusted environments.";
+    in-out property <string> remote-shell-active-sessions-label: "Active remote shell sessions";
     in-out property <string> settings: "Settings";
     in-out property <string> about: "About";
     in-out property <string> sponsorship-title: "Sponsorship";
@@ -1345,6 +1352,15 @@ export component MainWindow inherits Window {
         UiStrings.port-forward-mode-lan,
     ];
     callback port-forward-mode-changed(int);
+    in-out property <int> remote-shell-mode: 0;
+    in property <[string]> remote-shell-mode-options: [
+        UiStrings.remote-shell-mode-disabled,
+        UiStrings.remote-shell-mode-prompt,
+        UiStrings.remote-shell-mode-enabled,
+    ];
+    callback remote-shell-mode-changed(int);
+    in property <int> active-remote-shell-count: 0;
+    in property <string> active-remote-shell-text: "";
     in-out property <bool> trusted-devices-only: false;
     in-out property <bool> trusted-devices-open: false;
     in property <[TrustedDeviceEntry]> trusted-devices;
@@ -3050,6 +3066,42 @@ export component MainWindow inherits Window {
                     color: WorkbenchStyle.muted-text;
                     font-size: 11px;
                     vertical-alignment: center;
+                }
+                if root.active-remote-shell-count > 0: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    FlatSurface {
+                        height: 18px;
+                        width: remote-shell-badge-content.preferred-width;
+                        border-radius: 9px;
+                        background: UiTheme.warning-fill(#fff1d4);
+                        outline-color: UiTheme.pick(#eab95f, #a27e42);
+                        accessible-role: text;
+                        accessible-label: root.active-remote-shell-text;
+                        remote-shell-badge-content := HorizontalLayout {
+                            alignment: center;
+                            padding-left: 7px;
+                            padding-right: 7px;
+                            spacing: 4px;
+                            Text {
+                                text: FontAwesomeIcons.terminal;
+                                font-family: "Font Awesome 6 Free";
+                                font-weight: 900;
+                                font-size: 10px;
+                                color: UiTheme.warning-text(#784308);
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            Text {
+                                text: root.active-remote-shell-text;
+                                font-size: 10px;
+                                font-weight: 600;
+                                color: UiTheme.warning-text(#784308);
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                    }
                 }
                 if root.update-available && (status-bar.show-version || root.update-download-state != UpdateDownloadState.idle): VerticalLayout {
                     alignment: center;
@@ -5016,7 +5068,7 @@ export component MainWindow inherits Window {
                                         SettingsHintToggleRow {
                                             label: UiStrings.allow-remote-update-label;
                                             checked <=> root.allow-remote-update;
-                                            divider: root.capture-all-audio-outputs-available || root.vb-cable-setup-visible;
+                                            divider: true;
                                             hover-changed(show, px, py) => {
                                                 root.update-toggle-hint(UiStrings.allow-remote-update-hint, show, px, py);
                                             }
@@ -5024,13 +5076,13 @@ export component MainWindow inherits Window {
                                         if root.capture-all-audio-outputs-available: SettingsHintToggleRow {
                                             label: UiStrings.capture-all-audio-outputs;
                                             checked <=> root.capture-all-audio-outputs;
-                                            divider: root.vb-cable-setup-visible;
+                                            divider: true;
                                             hover-changed(show, px, py) => {
                                                 root.update-toggle-hint(UiStrings.capture-all-audio-outputs-hint, show, px, py);
                                             }
                                         }
                                         if root.vb-cable-setup-visible: SettingsRow {
-                                            label: UiStrings.receive-microphone; divider: false;
+                                            label: UiStrings.receive-microphone; divider: true;
                                             label-reserve: cable-setup.width + 24px;
                                             cable-setup := SettingsButton {
                                                 x: parent.width - self.width - 12px; y: 4px;
@@ -5038,6 +5090,77 @@ export component MainWindow inherits Window {
                                                 text: root.vb-cable-action;
                                                 enabled: root.vb-cable-action-enabled;
                                                 clicked => { root.prepare-vb-cable(); }
+                                            }
+                                        }
+                                        SettingsHintArea {
+                                            hover-changed(show, px, py) => {
+                                                root.update-toggle-hint(UiStrings.remote-shell-mode-hint, show, px, py);
+                                            }
+                                            SettingsRow {
+                                                width: parent.width;
+                                                label: UiStrings.remote-shell-mode-label;
+                                                divider: root.remote-shell-mode == 2 || root.active-remote-shell-count > 0;
+                                                label-reserve: remote-shell-select.width + 28px;
+                                                remote-shell-select := SettingsSelect {
+                                                    x: parent.width - self.width - 12px; y: 4px; width: 196px;
+                                                    accessible-label: UiStrings.remote-shell-mode-label;
+                                                    accessible-description: UiStrings.remote-shell-mode-hint;
+                                                    model: root.remote-shell-mode-options;
+                                                    current-index <=> root.remote-shell-mode;
+                                                    selected(index) => { root.remote-shell-mode-changed(index); }
+                                                }
+                                            }
+                                        }
+                                        if root.remote-shell-mode == 2: Rectangle {
+                                            height: 52px;
+                                            Text {
+                                                x: 12px; width: parent.width - 24px; height: 48px;
+                                                color: UiTheme.warning-text(#805b12); font-size: 11px;
+                                                wrap: word-wrap; vertical-alignment: center;
+                                                text: UiStrings.remote-shell-allow-warning;
+                                            }
+                                            if root.active-remote-shell-count > 0: SurfaceSeparator {
+                                                x: 12px; y: parent.height - 1px; width: parent.width - 24px; height: 1px;
+                                                outline-color: UiSurface.separator;
+                                            }
+                                        }
+                                        if root.active-remote-shell-count > 0: SettingsRow {
+                                            label: UiStrings.remote-shell-active-sessions-label;
+                                            divider: false;
+                                            label-reserve: remote-shell-status-pill.width + 24px;
+                                            remote-shell-status-pill := FlatSurface {
+                                                x: parent.width - self.width - 12px;
+                                                y: (parent.height - self.height) / 2;
+                                                width: remote-shell-status-pill-row.preferred-width;
+                                                height: 22px;
+                                                border-radius: 11px;
+                                                background: UiTheme.warning-fill(#fff1d4);
+                                                outline-color: UiTheme.pick(#eab95f, #a27e42);
+                                                accessible-role: text;
+                                                accessible-label: root.active-remote-shell-text;
+                                                remote-shell-status-pill-row := HorizontalLayout {
+                                                    alignment: center;
+                                                    padding-left: 9px;
+                                                    padding-right: 9px;
+                                                    spacing: 5px;
+                                                    Text {
+                                                        text: FontAwesomeIcons.terminal;
+                                                        font-family: "Font Awesome 6 Free";
+                                                        font-weight: 900;
+                                                        font-size: 10px;
+                                                        color: UiTheme.warning-text(#784308);
+                                                        vertical-alignment: center;
+                                                        accessible-role: none;
+                                                    }
+                                                    Text {
+                                                        text: "" + root.active-remote-shell-count;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        color: UiTheme.warning-text(#784308);
+                                                        vertical-alignment: center;
+                                                        accessible-role: none;
+                                                    }
+                                                }
                                             }
                                         }
                                 }

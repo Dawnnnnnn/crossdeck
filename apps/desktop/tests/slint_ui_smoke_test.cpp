@@ -1017,6 +1017,21 @@ int main() {
   window->invoke_connection_submit_password("654321", true);
   assert(password_submitted);
 
+  assert(window->get_remote_shell_mode() == 0);
+  assert(window->get_remote_shell_mode_options()->row_count() == 3);
+  int remote_shell_changed = -1;
+  window->on_remote_shell_mode_changed(
+      [&](int mode) { remote_shell_changed = mode; });
+  window->invoke_remote_shell_mode_changed(1);
+  assert(remote_shell_changed == 1);
+  window->set_active_remote_shell_count(2);
+  window->set_active_remote_shell_text("Active shells: 2");
+  assert(window->get_active_remote_shell_count() == 2);
+  assert(std::string(window->get_active_remote_shell_text()) ==
+         "Active shells: 2");
+  window->set_active_remote_shell_count(0);
+  window->set_active_remote_shell_text("");
+
   stream->set_session_title("Remote host (123456789)");
   stream->set_custom_titlebar(true);
   stream->set_native_video_enabled(true);

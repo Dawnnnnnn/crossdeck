@@ -268,12 +268,22 @@ static crossdesk::platform::InstanceResult AcquireInstance(
 }
 
 static int ExitForExistingInstance(
-    crossdesk::platform::InstanceResult result, bool interactive_launch) {
-  if (interactive_launch &&
+    crossdesk::platform::InstanceResult result, bool interactive_launch,
+    crossdesk::platform::InstanceActivationRequest* connect_request = nullptr) {
+  const bool has_connect =
+      connect_request && connect_request->HasConnectRequest();
+  if ((interactive_launch || has_connect) &&
       result == crossdesk::platform::InstanceResult::kAlreadyRunning) {
     std::string error;
-    if (!crossdesk::platform::RequestInstanceActivation(error)) {
+    const bool handed_off =
+        has_connect
+            ? crossdesk::platform::RequestInstanceActivation(*connect_request,
+                                                             error)
+            : crossdesk::platform::RequestInstanceActivation(error);
+    if (connect_request) connect_request->ClearSensitive();
+    if (!handed_off) {
       std::cerr << error << '\n';
+      if (has_connect) return 1;
 #ifdef _WIN32
       MessageBoxW(nullptr,
                   L"CrossDeck is already running, but its window could not be "
@@ -282,6 +292,8 @@ static int ExitForExistingInstance(
                   L"CrossDeck", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
 #endif
     }
+  } else if (connect_request) {
+    connect_request->ClearSensitive();
   }
   return result == crossdesk::platform::InstanceResult::kAlreadyRunning ? 0 : 1;
 }
@@ -573,19 +585,38 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 #endif
+  crossdesk::platform::InstanceActivationRequest cli_connect;
+  std::string cli_connect_error;
+  const auto cli_connect_status = crossdesk::platform::ParseCliConnectArguments(
+      argc, argv, cli_connect, cli_connect_error);
+  if (cli_connect_status == crossdesk::platform::CliConnectParseStatus::kError) {
+    std::cerr << "CrossDeck CLI error: " << cli_connect_error << '\n';
+    return 2;
+  }
+
   using crossdesk::platform::InstanceRole;
   crossdesk::platform::SingleInstanceGuard launcher_instance;
   crossdesk::platform::SingleInstanceGuard client_instance;
-  const bool login_launch = HasArgument(argc, argv, "--autostart");
+  const bool has_cli_connect =
+      cli_connect_status == crossdesk::platform::CliConnectParseStatus::kOk &&
+      cli_connect.HasConnectRequest();
+  const bool login_launch =
+      !has_cli_connect && HasArgument(argc, argv, "--autostart");
   const bool child = HasArgument(argc, argv, "--child");
   if (!child) {
     const auto result = AcquireInstance(launcher_instance, InstanceRole::kLauncher);
     if (result != InstanceResult::kAcquired)
-      return ExitForExistingInstance(result, !login_launch);
+      return ExitForExistingInstance(result, !login_launch,
+                                     has_cli_connect ? &cli_connect : nullptr);
   }
   const auto result = AcquireInstance(client_instance, InstanceRole::kClient);
   if (result != InstanceResult::kAcquired)
-    return ExitForExistingInstance(result, !child && !login_launch);
+    return ExitForExistingInstance(result, !child && !login_launch,
+                                   has_cli_connect ? &cli_connect : nullptr);
+  if (has_cli_connect) {
+    crossdesk::platform::SetPendingLaunchActivationRequest(
+        std::move(cli_connect));
+  }
 
 #ifdef __linux__
   const int exit_code = crossdesk::RunWithLinuxDisplay(

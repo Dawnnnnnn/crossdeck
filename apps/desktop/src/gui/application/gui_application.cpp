@@ -2691,6 +2691,16 @@ struct GuiApplication::SlintUi {
   std::string confirming_update;
   std::map<std::string, StreamView> streams;
   std::unordered_set<std::string> pending_remote_app_picker_ids;
+  std::unordered_map<std::string, std::string> pending_cli_remote_app_names;
+#ifndef __OHOS__
+  struct PendingCliConnect {
+    platform::InstanceActivationRequest request;
+    std::chrono::steady_clock::time_point enqueued_at{};
+  };
+  std::deque<PendingCliConnect> pending_cli_connects;
+#endif
+  uint64_t last_remote_shell_revision = UINT64_MAX;
+  int last_remote_shell_lang = -1;
   bool releasing_input = false;
   bool gallery_video_focused = false;
   bool gallery_previous_mouse_control = false;
@@ -2886,6 +2896,12 @@ struct GuiApplication::SlintUi {
 #endif
 
   ~SlintUi() {
+#ifndef __OHOS__
+    for (auto& pending : pending_cli_connects) {
+      pending.request.ClearSensitive();
+    }
+    pending_cli_connects.clear();
+#endif
 #if defined(__APPLE__)
     SetMacMouseCoalescingDisabled(false);
 #endif
@@ -3113,6 +3129,14 @@ int GuiApplication::Run(bool login_launch) {
   InitializeLan();
 #ifndef __OHOS__
   ui_->activation_receiver = std::move(activation_receiver);
+  {
+    platform::InstanceActivationRequest launch_request;
+    if (platform::TakePendingLaunchActivationRequest(launch_request) &&
+        launch_request.HasConnectRequest()) {
+      login_launch = false;
+      EnqueueCliConnectRequest(std::move(launch_request));
+    }
+  }
 #endif
   // Configure the initial geometry before the native window becomes visible.
   // Subsequent ticks only acknowledge that placement and its resolved DPI.
@@ -3196,6 +3220,7 @@ bool GuiApplication::InitializeSettings() {
           path_manager_->GetConfigPath() / "port_forwarding.json"))
     LOG_WARN("Could not load saved port forwarding rules");
   SyncHostPortForwardPolicy(/*announce_capabilities=*/false);
+  SyncHostRemoteShellPolicy(/*announce_capabilities=*/false);
   localization_language_index_ =
       localization::detail::ClampLanguageIndex(language_button_value_);
   localization_language_ =
@@ -3971,6 +3996,7 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
 #endif
   main->set_lock_on_disconnect_enabled(config_center_->IsLockOnDisconnect());
   main->set_port_forward_mode(config_center_->GetPortForwardMode());
+  main->set_remote_shell_mode(config_center_->GetRemoteShellMode());
   main->set_trusted_devices_only(config_center_->IsTrustedDevicesOnly());
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   main->set_privacy_setting_available(true);
@@ -4339,6 +4365,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       const auto port_number = lan::ParsePort(std::string(port));
       lan_->Configure(std::string(address), port_number);
       SyncHostPortForwardPolicy(/*announce_capabilities=*/false);
+      SyncHostRemoteShellPolicy(/*announce_capabilities=*/false);
       const auto normalized_port = UiText(std::to_string(port_number));
       main->set_lan_listener_ip(address);
       main->set_lan_listener_ipv6(std::string(address).find(':') !=
@@ -4576,6 +4603,34 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     });
     main->set_settings_save_error("");
     SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
+  });
+  main->on_remote_shell_mode_changed([this, main](int mode) {
+    const int previous = config_center_->GetRemoteShellMode();
+    const int clamped = ConfigCenter::NormalizeRemoteShellMode(mode);
+    if (config_center_->SetRemoteShellMode(clamped) != 0) {
+      main->set_remote_shell_mode(previous);
+      main->set_settings_save_error(UiText(
+          localization::Literal("保存失败，请重试", localization_language_index_)));
+      return;
+    }
+    if (!PublishSharedIdentity(true)) {
+      config_center_->SetRemoteShellMode(previous);
+      ui_->ForEachMainWindow([&](auto& window) {
+        window->set_remote_shell_mode(previous);
+      });
+      SyncHostRemoteShellPolicy(/*announce_capabilities=*/true);
+      main->set_settings_save_error(UiText(
+          localization::Literal("保存失败，请重试", localization_language_index_)));
+      return;
+    }
+    ui_->ForEachMainWindow([&](auto& window) {
+      window->set_remote_shell_mode(clamped);
+    });
+    main->set_settings_save_error("");
+    if (clamped == ConfigCenter::kRemoteShellModeDisabled) {
+      DisconnectAllRemoteShellSessions("policy_disabled");
+    }
+    SyncHostRemoteShellPolicy(/*announce_capabilities=*/true);
   });
   const auto connect = [this, main](slint::SharedString id) {
     ConnectFromUi(std::string(id), main->get_connect_view_only(), false, false, false);
@@ -6859,7 +6914,11 @@ void GuiApplication::UpdateTickInterval() {
   const bool active = exit_ || visible(ui_->main) ||
       (ui_->wall && visible(*ui_->wall)) ||
       !ui_->streams.empty() || !ui_->file_browsers.empty() ||
-      !ui_->batch_operations.empty() || show_connection_status_window_ ||
+      !ui_->batch_operations.empty() ||
+#ifndef __OHOS__
+      !ui_->pending_cli_connects.empty() ||
+#endif
+      show_connection_status_window_ ||
       ui_->home_remote_update.open ||
       !session_cleanup_tasks_.empty() || !controller_cleanup_tasks_.empty() ||
       connection_peer_cleanup_.valid() || HasActiveSession();
@@ -7105,8 +7164,19 @@ void GuiApplication::Tick() {
   ProcessAutomationRequests();
 #ifndef __OHOS__
   std::string activation_token;
-  bool activation_requested =
-      ui_->activation_receiver && ui_->activation_receiver->TakeRequest(&activation_token);
+  bool activation_requested = false;
+  if (ui_->activation_receiver) {
+    platform::InstanceActivationRequest activation_request;
+    while (ui_->activation_receiver->TakeRequest(activation_request)) {
+      activation_requested = true;
+      if (!activation_request.activation_token.empty()) {
+        activation_token = activation_request.activation_token;
+      }
+      if (activation_request.HasConnectRequest()) {
+        EnqueueCliConnectRequest(std::move(activation_request));
+      }
+    }
+  }
 #ifdef __APPLE__
   if (ui_->tray) {
     // Winit has finished ordering pre-existing windows by the first Slint tick.
@@ -7118,6 +7188,7 @@ void GuiApplication::Tick() {
   }
 #endif
   if (activation_requested) ShowMainWindow(activation_token);
+  ProcessPendingCliConnects();
 #endif
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
   if (ui_->main_activation_attempts > 0) {
@@ -8442,6 +8513,28 @@ void GuiApplication::SyncMainWindow(bool force) {
     main->set_release_date(UiText(release_date_));
     main->set_settings_session_active(HasActiveSession() || server_switching_);
   });
+  const uint64_t remote_shell_rev = RemoteShellStatusRevision();
+  if (force || remote_shell_rev != ui_->last_remote_shell_revision ||
+      localization_language_index_ != ui_->last_remote_shell_lang) {
+    ui_->last_remote_shell_revision = remote_shell_rev;
+    ui_->last_remote_shell_lang = localization_language_index_;
+    const int active_shells = static_cast<int>(ActiveRemoteShellSessionCount());
+    std::string active_shells_text;
+    if (active_shells > 0) {
+      active_shells_text = localization::Literal(
+          "活跃远程终端：{0}", localization_language_index_);
+      if (const auto pos = active_shells_text.find("{0}");
+          pos != std::string::npos) {
+        active_shells_text.replace(pos, 3, std::to_string(active_shells));
+      } else {
+        active_shells_text += " " + std::to_string(active_shells);
+      }
+    }
+    ui_->ForEachMainWindow([&](auto& main) {
+      main->set_active_remote_shell_count(active_shells);
+      main->set_active_remote_shell_text(UiText(active_shells_text));
+    });
+  }
   if (show_offline_warning_window_) {
     ui_->main->set_offline_warning(UiText(offline_warning_text_));
     show_offline_warning_window_ = false;
@@ -9548,6 +9641,7 @@ void GuiApplication::SyncStreamWindows() {
     }
     it->second.SaveSize(*config_center_);
     ui_->pending_remote_app_picker_ids.erase(it->first);
+    ui_->pending_cli_remote_app_names.erase(it->first);
     it = ui_->streams.erase(it);
   }
   for (const auto& [id, session] : open) {
@@ -11630,6 +11724,35 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
       items.push_back(std::move(item));
     }
     ui::UpdateModelRows(*view.remote_app_model, std::move(items));
+  }
+
+  if (ra_supported && !ra.active && !ra.windows.empty()) {
+    if (const auto target_it = ui_->pending_cli_remote_app_names.find(id);
+        target_it != ui_->pending_cli_remote_app_names.end()) {
+      auto to_lower_ascii = [](std::string text) {
+        for (char& ch : text) {
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        return text;
+      };
+      const std::string needle = to_lower_ascii(target_it->second);
+      uint64_t matched_window_id = 0;
+      for (const auto& w : ra.windows) {
+        const std::string app_lower = to_lower_ascii(w.app_name);
+        const std::string title_lower = to_lower_ascii(w.title);
+        if (app_lower == needle || title_lower == needle ||
+            app_lower.find(needle) != std::string::npos ||
+            title_lower.find(needle) != std::string::npos) {
+          matched_window_id = w.window_id;
+          break;
+        }
+      }
+      ui_->pending_cli_remote_app_names.erase(target_it);
+      if (matched_window_id != 0) {
+        stream->set_remote_app_picker_open(false);
+        SelectRemoteAppWindow(id, matched_window_id, 0);
+      }
+    }
   }
 
   if (ra.active) {
@@ -15054,6 +15177,20 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
   if (auto* other_pf = ui_->FindWindow(!gallery_window))
     (*other_pf)->set_port_forward_mode(port_forward_mode);
   SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
+  const int remote_shell_mode =
+      ConfigCenter::NormalizeRemoteShellMode(main->get_remote_shell_mode());
+  if (config_center_->SetRemoteShellMode(remote_shell_mode) != 0) {
+    if (wall_changed) previous_wall.Save(shared_wall_path);
+    main->set_settings_save_error(UiText(
+        localization::Literal("保存失败，请重试", localization_language_index_)));
+    return false;
+  }
+  if (auto* other_rs = ui_->FindWindow(!gallery_window))
+    (*other_rs)->set_remote_shell_mode(remote_shell_mode);
+  if (remote_shell_mode == ConfigCenter::kRemoteShellModeDisabled) {
+    DisconnectAllRemoteShellSessions("policy_disabled");
+  }
+  SyncHostRemoteShellPolicy(/*announce_capabilities=*/true);
   if (config_center_->SetPrivacyLocalUnlock(main->get_privacy_local_unlock_allowed()) != 0) {
     if (wall_changed) previous_wall.Save(shared_wall_path);
     main->set_settings_save_error(UiText(
@@ -15437,6 +15574,7 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
   enable_daemon_ = config_center_->IsEnableDaemon();
   SyncPrivacyScreenSettings();
   SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
+  SyncHostRemoteShellPolicy(/*announce_capabilities=*/true);
   const bool current_mute_local_audio = config_center_->IsMuteLocalAudio();
   if (!last_local_mute_audio_initialized_) {
     last_local_mute_audio_setting_ = current_mute_local_audio;
@@ -15584,6 +15722,218 @@ void GuiApplication::ConnectFromUi(const std::string& input, bool view_only,
              .port_forward = port_forward,
              .remote_app = remote_app});
 }
+
+#ifndef __OHOS__
+void GuiApplication::EnqueueCliConnectRequest(
+    platform::InstanceActivationRequest request) {
+  if (!ui_ || !request.HasConnectRequest()) {
+    request.ClearSensitive();
+    return;
+  }
+  if (ui_->pending_cli_connects.size() >=
+      platform::kMaxQueuedActivationRequests) {
+    ui_->pending_cli_connects.front().request.ClearSensitive();
+    ui_->pending_cli_connects.pop_front();
+  }
+  ui_->pending_cli_connects.push_back(
+      SlintUi::PendingCliConnect{std::move(request),
+                                 std::chrono::steady_clock::now()});
+}
+
+void GuiApplication::ProcessPendingCliConnects() {
+  if (!ui_ || ui_->pending_cli_connects.empty() || exit_) return;
+  const auto now = std::chrono::steady_clock::now();
+
+  while (!ui_->pending_cli_connects.empty()) {
+    auto& front = ui_->pending_cli_connects.front();
+    if (server_switching_) {
+      if (now - front.enqueued_at < 20s) return;
+      LOG_WARN("Timed out waiting for server switch before CLI connect");
+      front.request.ClearSensitive();
+      ui_->pending_cli_connects.pop_front();
+      continue;
+    }
+
+    std::string compact_id;
+    const bool is_device_id = platform::IsNineDigitDeviceIdTarget(
+        front.request.connect_target, &compact_id);
+
+    if (is_device_id) {
+      if (IdConnectionsAllowed() &&
+          (!HasRegistration() || !signal_connected_.load())) {
+        if (now - front.enqueued_at < 20s) return;
+        LOG_WARN("Timed out waiting for signaling login before CLI connect to {}",
+                 compact_id);
+        ui_->main->set_connection_input_error(UiText(
+            localization::signal_disconnected[localization_language_index_]));
+        front.request.ClearSensitive();
+        ui_->pending_cli_connects.pop_front();
+        continue;
+      }
+    } else {
+      const bool ip_enabled = config_center_ && config_center_->IsIpDirectEnabled();
+      if (ip_enabled &&
+          (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))) {
+        if (now - front.enqueued_at < 15s) return;
+        LOG_WARN("Timed out waiting for LAN readiness before CLI connect");
+        front.request.ClearSensitive();
+        ui_->pending_cli_connects.pop_front();
+        continue;
+      }
+    }
+
+    platform::InstanceActivationRequest request = std::move(front.request);
+    ui_->pending_cli_connects.pop_front();
+    DispatchCliConnectRequest(std::move(request));
+  }
+}
+
+void GuiApplication::DispatchCliConnectRequest(
+    platform::InstanceActivationRequest request) {
+  if (!ui_ || !request.HasConnectRequest()) {
+    request.ClearSensitive();
+    return;
+  }
+
+  const bool remote_app =
+      request.remote_app_mode || !request.remote_app.empty();
+  const bool effective_view_only = request.view_only &&
+                                   !request.file_transfer &&
+                                   !request.port_forward && !remote_app;
+
+  std::string compact_id;
+  if (platform::IsNineDigitDeviceIdTarget(request.connect_target, &compact_id)) {
+    LOG_INFO(
+        "Dispatching CLI connect to device {} (view_only={}, file_transfer={}, "
+        "port_forward={}, remote_app={})",
+        compact_id, effective_view_only, request.file_transfer,
+        request.port_forward, remote_app);
+    if (!IdConnectionsAllowed()) {
+      ui_->main->set_connection_input_error(UiText(
+          localization::ip_only_id_disabled[localization_language_index_]));
+      request.ClearSensitive();
+      return;
+    }
+    ui_->main->set_connection_input_error("");
+    if (remote_app && !request.remote_app.empty()) {
+      ui_->pending_cli_remote_app_names[compact_id] = request.remote_app;
+    }
+
+    auto existing = FindRemoteSession(compact_id);
+    if ((existing && !existing->closing_ && existing->connection_established_) ||
+        request.connect_password.empty()) {
+      ConnectFromUi(compact_id, effective_view_only, request.file_transfer,
+                    request.port_forward, remote_app);
+    } else {
+      if (existing && !existing->closing_ && effective_view_only &&
+          !existing->view_only_) {
+        SetSessionViewOnly(existing, true);
+      }
+      ConnectTo(compact_id, request.connect_password.c_str(),
+                /*remember_password=*/false, /*bypass_presence_check=*/false,
+                {.view_only = effective_view_only,
+                 .load_saved_password = false,
+                 .file_transfer = request.file_transfer,
+                 .port_forward = request.port_forward,
+                 .remote_app = remote_app});
+    }
+    request.ClearSensitive();
+    return;
+  }
+
+  std::string host;
+  unsigned port = 52888;
+  try {
+    const auto parsed = lan::ParseEndpoint(request.connect_target, 52888);
+    host = parsed.first;
+    port = parsed.second;
+  } catch (const std::exception& error) {
+    LOG_WARN("Invalid CLI direct connect target: {}", error.what());
+    ui_->main->set_connection_input_error(UiText(error.what()));
+    request.ClearSensitive();
+    return;
+  }
+
+  LOG_INFO(
+      "Dispatching CLI direct connect to {}:{} (view_only={}, file_transfer={}, "
+      "port_forward={}, remote_app={})",
+      host, port, effective_view_only, request.file_transfer,
+      request.port_forward, remote_app);
+
+  if (!LanAvailable()) {
+    ui_->main->set_lan_message(
+        UiText(lan_error_.empty() ? "Busy" : lan_error_));
+    request.ClearSensitive();
+    return;
+  }
+
+  ui_->main->set_connection_input_error("");
+  if (auto existing = FindActiveSessionForDevice("", host, port);
+      existing && !existing->closing_ && existing->connection_established_) {
+    if (request.port_forward) {
+      if (!existing->stream_window_open_ && existing->view_only_)
+        SetSessionViewOnly(existing, false);
+      existing->disconnect_when_transfers_finish_ = false;
+      OpenPortForwardingOrPrompt(existing);
+    } else if (request.file_transfer) {
+      if (!existing->stream_window_open_ && existing->view_only_)
+        SetSessionViewOnly(existing, false);
+      existing->disconnect_when_transfers_finish_ = false;
+      OpenFileManagerOrPrompt(existing);
+    } else if (remote_app) {
+      if (existing->view_only_) SetSessionViewOnly(existing, false);
+      existing->disconnect_when_transfers_finish_ = false;
+      if (!request.remote_app.empty()) {
+        ui_->pending_cli_remote_app_names[existing->remote_id_] =
+            request.remote_app;
+      }
+      ui_->pending_remote_app_picker_ids.insert(existing->remote_id_);
+      PromoteSessionToDesktop(existing);
+    } else {
+      if (effective_view_only && !existing->view_only_)
+        SetSessionViewOnly(existing, true);
+      PromoteSessionToDesktop(existing);
+    }
+    request.ClearSensitive();
+    return;
+  }
+
+  const std::string endpoint = lan::FormatEndpoint(host, port);
+  if (request.connect_password.empty()) {
+    if (remote_app) {
+      ui_->main->invoke_request_lan_remote_app(UiText(endpoint), "", false);
+    } else if (request.port_forward) {
+      ui_->main->invoke_request_lan_port_forward(UiText(endpoint), "", false);
+    } else {
+      ui_->main->invoke_request_lan_connection(UiText(endpoint), "", false,
+                                               effective_view_only,
+                                               request.file_transfer);
+    }
+  } else {
+    try {
+      ConnectLan(host, port, request.connect_password,
+                 /*remember_password=*/false,
+                 {.background = false,
+                  .view_only = effective_view_only,
+                  .file_transfer = request.file_transfer,
+                  .port_forward = request.port_forward,
+                  .remote_app = remote_app});
+      if (lan_connecting_) {
+        ui_->main->set_lan_key_change("");
+        if (remote_app && !request.remote_app.empty()) {
+          ui_->pending_cli_remote_app_names[lan_connecting_->key] =
+              request.remote_app;
+        }
+      }
+    } catch (const std::exception& error) {
+      lan_error_ = error.what();
+    }
+    ui_->main->set_lan_connecting(lan_connecting_ != nullptr);
+    ui_->main->set_lan_message(UiText(lan_error_));
+  }
+  request.ClearSensitive();
+}
+#endif
 
 void GuiApplication::SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only) {
   if (controlled_remote_id_ == session->remote_id_ || ui_->gallery_control_id == session->remote_id_ ||
@@ -21166,12 +21516,22 @@ void GuiApplication::Cleanup() {
   if (ui_) ui_->video_scheduler.Stop();
 #endif
   if (ui_) {
+#ifndef __OHOS__
+    for (auto& pending : ui_->pending_cli_connects) {
+      pending.request.ClearSensitive();
+    }
+    ui_->pending_cli_connects.clear();
+#endif
+    ui_->pending_cli_remote_app_names.clear();
     ui_->gamepad_poll_timer.stop();
     ui_->cursor_share_timer.stop();
 #if _WIN32
     ui_->SetViewerTimerPeriodActive(false);
 #endif
   }
+#ifndef __OHOS__
+  platform::ClearPendingLaunchActivationRequest();
+#endif
   ReleaseAllGamepadState(/*emit_disconnect=*/true);
   if (gamepad_capture_) {
     gamepad_capture_->SetStateCallback({});

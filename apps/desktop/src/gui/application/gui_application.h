@@ -34,6 +34,11 @@ namespace crossdesk {
 
 class UpdateChecker;
 class UnattendedPower;
+#ifndef __OHOS__
+namespace platform {
+struct InstanceActivationRequest;
+}
+#endif
 namespace updater {
 class Controller;
 struct RemoteUpdateSnapshot;
@@ -382,6 +387,11 @@ private:
   void ConnectFromUi(const std::string &remote_id, bool view_only,
                      bool file_transfer = false, bool port_forward = false,
                      bool remote_app = false);
+#ifndef __OHOS__
+  void EnqueueCliConnectRequest(platform::InstanceActivationRequest request);
+  void ProcessPendingCliConnects();
+  void DispatchCliConnectRequest(platform::InstanceActivationRequest request);
+#endif
   void SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only);
   void DisconnectSession(const std::string &remote_id,
                          bool preserve_remote_update_reconnect = false);
