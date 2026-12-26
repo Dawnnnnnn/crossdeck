@@ -62,7 +62,8 @@ final class RemoteNetworkStatistics {
             connectionModeKey = json.optString("connectionModeKey", "");
             isDirect = json.has("isDirect")
                     ? json.optBoolean("isDirect", false)
-                    : (connectionModeKey.isEmpty() ? mode == 0 : isDirectModeKey(connectionModeKey));
+                    : (connectionModeKey.isEmpty() || "unknown".equals(connectionModeKey)
+                            ? mode == 0 : isDirectModeKey(connectionModeKey));
 
             localNatType = json.optString("localNatType", "");
             remoteNatType = json.optString("remoteNatType", "");
@@ -95,9 +96,41 @@ final class RemoteNetworkStatistics {
             return isDirect;
         }
 
+        boolean isRelayConnection() {
+            if (!connectionModeKey.isEmpty() && !"unknown".equals(connectionModeKey)) {
+                return switch (connectionModeKey) {
+                    case "relay_udp", "relay_tcp", "relay_tls", "relay_peer", "relay_unknown", "relay" -> true;
+                    default -> false;
+                };
+            }
+            return mode == 1;
+        }
+
+        String transportBadge() {
+            if (isDirectConnection()) return "P2P";
+            if (isRelayConnection()) return "Relay";
+            return "";
+        }
+
+        String shortModeTag() {
+            if (!connectionModeKey.isEmpty()) {
+                String tag = switch (connectionModeKey) {
+                    case "lan_direct", "virtual_lan_direct" -> "LAN";
+                    case "ipv6_direct", "ipv6_direct_tcp" -> "IPv6";
+                    case "public_direct", "public_direct_ip", "public_direct_tcp" -> "P2P";
+                    case "relay_udp", "relay_tcp", "relay_tls", "relay_peer", "relay_unknown", "relay" -> "Relay";
+                    default -> "";
+                };
+                if (!tag.isEmpty()) return tag;
+            }
+            if (mode == 0) return "P2P";
+            if (mode == 1) return "Relay";
+            return "";
+        }
+
         String modeLabel() {
             if (!connectionModeKey.isEmpty()) {
-                return switch (connectionModeKey) {
+                String labeled = switch (connectionModeKey) {
                     case "lan_direct" -> L10n.tr("LAN 直连");
                     case "virtual_lan_direct" -> L10n.tr("虚拟内网直连");
                     case "ipv6_direct" -> L10n.tr("IPv6 直连");
@@ -110,14 +143,15 @@ final class RemoteNetworkStatistics {
                     case "relay_tls" -> L10n.tr("TLS 中继");
                     case "relay_peer" -> L10n.tr("中继 (对端)");
                     case "relay_unknown", "relay" -> L10n.tr("中继");
-                    case "unknown" -> L10n.tr("未知");
-                    default -> "—";
+                    default -> "";
                 };
+                if (!labeled.isEmpty()) return labeled;
             }
             if (mode == 0) return L10n.tr("P2P 直连");
             if (mode == 1) {
                 return L10n.tr("TURN 中继") + (relayProtocol.isEmpty() ? "" : " (" + relayProtocol + ")");
             }
+            if ("unknown".equals(connectionModeKey)) return L10n.tr("未知");
             return "—";
         }
 
@@ -273,6 +307,18 @@ final class RemoteNetworkStatistics {
 
         boolean isDirect() {
             return report != null && report.isDirectConnection();
+        }
+
+        boolean isRelay() {
+            return report != null && report.isRelayConnection();
+        }
+
+        String transportBadge() {
+            return report == null ? "" : report.transportBadge();
+        }
+
+        String shortModeTag() {
+            return report == null ? "" : report.shortModeTag();
         }
 
         String resolution() {

@@ -128,7 +128,7 @@ final class SessionControls extends FrameLayout {
     private boolean hideOrbFullscreen, miniHudEnabled;
     private ScrollView menuScroll;
     private int activeTab = 0; // 0=操控, 1=画面, 2=工具, 3=安全与音频
-    private boolean advancedInputExpanded, customVideoExpanded, networkProExpanded;
+    private boolean advancedInputExpanded, customVideoExpanded, networkProExpanded = true;
     private boolean updatingUi;
 
     private final ViewTreeObserver.OnGlobalLayoutListener legacyKeyboardLayout = this::legacyKeyboardLayout;
@@ -142,7 +142,7 @@ final class SessionControls extends FrameLayout {
 
     // Top status header inside control center.
     private View headerStatusDot;
-    private TextView headerStatusText;
+    private TextView headerModeBadge, headerStatusText;
     private TextView[] tabButtons;
     private LinearLayout[] tabPanels;
 
@@ -241,7 +241,9 @@ final class SessionControls extends FrameLayout {
     private LinearLayout[] trafficRows;
     private static final int CONNECTION_MODE = 5, LOCAL_ENDPOINT = 6, REMOTE_ENDPOINT = 7, ENCRYPTION = 8;
     private TextView[] networkDetails;
-    private TextView netSummaryMode, netSummaryRtt, netSummaryFps;
+    private LinearLayout netModeCard;
+    private TextView netModeBadge, netModeDetail;
+    private TextView netSummaryMode, netSummaryRtt, netSummaryFps, netSummaryRes;
     private LinearLayout netProBody;
     private TextView netProChevron;
     private LinearLayout p2pDiagSection, natRow, punchRow, portMapRow, degradeRow, routeSection;
@@ -1130,18 +1132,51 @@ final class SessionControls extends FrameLayout {
         if (!show) return;
         miniHudDot.setBackground(ui.background(qualityDotColor(), 4));
         String rttStr = RemoteNetworkStatistics.latency(network.rtt);
-        String text = rttStr + " · " + network.fps + "fps";
+        String tag = network.shortModeTag();
+        String text = (tag.isEmpty() ? "" : tag + " · ") + rttStr + " · " + network.fps + "fps";
         if (!android.text.TextUtils.equals(miniHudText.getText(), text)) miniHudText.setText(text);
     }
 
     private void updateHeaderStatus() {
         if (headerStatusText == null || headerStatusDot == null) return;
         headerStatusDot.setBackground(ui.background(qualityDotColor(), 4));
+        boolean direct = network.isDirect();
+        String badge = network.transportBadge();
+        if (headerModeBadge != null) {
+            if (badge.isEmpty()) {
+                headerModeBadge.setVisibility(GONE);
+            } else {
+                headerModeBadge.setVisibility(VISIBLE);
+                if (!android.text.TextUtils.equals(headerModeBadge.getText(), badge)) {
+                    headerModeBadge.setText(badge);
+                }
+                GradientDrawable badgeBg = ui.background(direct ? ui.successSurface : ui.warningSurface, 6);
+                badgeBg.setStroke(Math.max(1, ui.dp(0.5f)), direct ? ui.green : ui.warning);
+                headerModeBadge.setBackground(badgeBg);
+                headerModeBadge.setTextColor(direct ? ui.green : ui.warning);
+            }
+        }
         String mode = network.mode();
-        if ("—".equals(mode)) mode = L10n.tr("已连接");
+        if ("—".equals(mode) || (badge.isEmpty() && L10n.tr("未知").equals(mode))) {
+            mode = L10n.tr("已连接");
+        }
         String summary = mode + " · " + RemoteNetworkStatistics.latency(network.rtt) + " · " + network.fps + "fps";
         if (!android.text.TextUtils.equals(headerStatusText.getText(), summary)) {
             headerStatusText.setText(summary);
+        }
+        if (headerStatusText.getParent() instanceof View capsule) {
+            String desc = L10n.tr("网络状态") + "，" + (badge.isEmpty() ? "" : badge + " ") + summary;
+            if (!android.text.TextUtils.equals(capsule.getContentDescription(), desc)) {
+                capsule.setContentDescription(desc);
+            }
+        }
+        if (encryptionBadge != null) {
+            boolean srtp = network.report != null && network.report.srtp;
+            String encText = srtp ? "🔒 " + L10n.tr("SRTP 端到端媒体加密已启用") : L10n.tr("安全传输链路");
+            if (!android.text.TextUtils.equals(encryptionBadge.getText(), encText)) {
+                encryptionBadge.setText(encText);
+            }
+            encryptionBadge.setTextColor(srtp ? ui.green : ui.secondary);
         }
     }
 
@@ -1254,6 +1289,7 @@ final class SessionControls extends FrameLayout {
 
     private void clearMenuRefs() {
         headerStatusDot = null;
+        headerModeBadge = null;
         headerStatusText = null;
         tabButtons = null;
         tabPanels = null;
@@ -1309,7 +1345,9 @@ final class SessionControls extends FrameLayout {
         trafficCells = null;
         trafficRows = null;
         networkDetails = null;
-        netSummaryMode = netSummaryRtt = netSummaryFps = null;
+        netModeCard = null;
+        netModeBadge = netModeDetail = null;
+        netSummaryMode = netSummaryRtt = netSummaryFps = netSummaryRes = null;
         netProBody = null;
         netProChevron = null;
         p2pDiagSection = natRow = punchRow = portMapRow = degradeRow = routeSection = null;
@@ -1390,16 +1428,25 @@ final class SessionControls extends FrameLayout {
         LinearLayout.LayoutParams dotLp = ui.size(8, 8);
         dotLp.rightMargin = ui.dp(6);
         statusCapsule.addView(headerStatusDot, dotLp);
+        headerModeBadge = ui.text("", 10, true);
+        headerModeBadge.setSingleLine();
+        headerModeBadge.setPadding(ui.dp(6), ui.dp(2), ui.dp(6), ui.dp(2));
+        headerModeBadge.setVisibility(GONE);
+        LinearLayout.LayoutParams badgeLp = ui.size(-2, -2);
+        badgeLp.rightMargin = ui.dp(6);
+        statusCapsule.addView(headerModeBadge, badgeLp);
         headerStatusText = ui.text(L10n.tr("已连接"), 12, true);
+        headerStatusText.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         headerStatusText.setSingleLine();
         headerStatusText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headerStatusText.setAutoSizeTextTypeUniformWithConfiguration(9, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         headerStatusText.setFontFeatureSettings("tnum");
-        statusCapsule.addView(headerStatusText, new LinearLayout.LayoutParams(0, -2, 1));
+        statusCapsule.addView(headerStatusText, new LinearLayout.LayoutParams(0, ui.dp(22), 1));
         TextView arrow = ui.text("›", 15, false);
         arrow.setTextColor(ui.secondary);
         arrow.setPadding(ui.dp(4), 0, 0, 0);
         statusCapsule.addView(arrow);
-        header.addView(statusCapsule, new LinearLayout.LayoutParams(0, ui.dp(34), 1));
+        header.addView(statusCapsule, new LinearLayout.LayoutParams(0, ui.dp(36), 1));
 
         // Right-side compact red disconnect power icon.
         FrameLayout disconnectBtn = new FrameLayout(getContext());
@@ -1602,6 +1649,7 @@ final class SessionControls extends FrameLayout {
             advancedInputChevron.setText(advancedInputExpanded ? "▾" : "▸");
             advancedInputBody.setVisibility(advancedInputExpanded ? VISIBLE : GONE);
             refreshGamepadStatus();
+            requestLayout();
         });
 
         swTouchLoupe = switchRow(advancedInputBody, L10n.tr("精准触控放大镜"), checked -> {
@@ -1765,6 +1813,7 @@ final class SessionControls extends FrameLayout {
             customVideoExpanded = !customVideoExpanded;
             customVideoChevron.setText(customVideoExpanded ? "▾" : "▸");
             customVideoBody.setVisibility(customVideoExpanded ? VISIBLE : GONE);
+            requestLayout();
         });
 
         videoFeedback = ui.text("", 12, false);
@@ -2828,15 +2877,43 @@ final class SessionControls extends FrameLayout {
 
     private void networkPage(LinearLayout body) {
         endpointsExpanded = false;
-        // Compact top 3-metric summary card.
+        // Prominent full-width connection type banner (P2P / LAN / IPv6 vs Relay).
+        netModeCard = subCard();
+        LinearLayout modeHeader = ui.row();
+        TextView modeHeading = ui.text(L10n.tr("连接方式"), 11, false);
+        modeHeading.setTextColor(ui.secondary);
+        modeHeader.addView(modeHeading, new LinearLayout.LayoutParams(0, -2, 1));
+        netModeBadge = ui.text("", 10, true);
+        netModeBadge.setSingleLine();
+        netModeBadge.setPadding(ui.dp(8), ui.dp(2), ui.dp(8), ui.dp(2));
+        netModeBadge.setVisibility(GONE);
+        modeHeader.addView(netModeBadge);
+        netModeCard.addView(modeHeader);
+        ui.gap(netModeCard, 4);
+        netSummaryMode = ui.text("—", 16, true);
+        netSummaryMode.setMaxLines(2);
+        netSummaryMode.setFontFeatureSettings("tnum");
+        netModeCard.addView(netSummaryMode);
+        netModeDetail = ui.text("", 11, false);
+        netModeDetail.setTextColor(ui.secondary);
+        netModeDetail.setFontFeatureSettings("tnum");
+        netModeDetail.setMaxLines(2);
+        netModeDetail.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        netModeDetail.setPadding(0, ui.dp(4), 0, 0);
+        netModeDetail.setVisibility(GONE);
+        netModeCard.addView(netModeDetail);
+        body.addView(netModeCard);
+        ui.gap(body, 8);
+
+        // Compact 3-metric summary row: Latency / FPS / Resolution.
         LinearLayout summaryRow = ui.row();
-        netSummaryMode = summaryTile(summaryRow, L10n.tr("连接方式"), false);
-        netSummaryRtt = summaryTile(summaryRow, L10n.tr("延迟"), true);
-        netSummaryFps = summaryTile(summaryRow, L10n.tr("帧率 / 分辨率"), true);
+        netSummaryRtt = summaryTile(summaryRow, L10n.tr("延迟"), false);
+        netSummaryFps = summaryTile(summaryRow, L10n.tr("帧率"), true);
+        netSummaryRes = summaryTile(summaryRow, L10n.tr("分辨率"), true);
         body.addView(summaryRow);
         ui.gap(body, 10);
 
-        // Collapsible pro diagnostics & manual route switching.
+        // Collapsible pro diagnostics & manual route switching (expanded by default).
         LinearLayout proCard = subCard();
         LinearLayout proHeader = ui.row();
         proHeader.setClickable(true);
@@ -2853,6 +2930,7 @@ final class SessionControls extends FrameLayout {
             networkProExpanded = !networkProExpanded;
             netProChevron.setText(networkProExpanded ? "▾" : "▸");
             netProBody.setVisibility(networkProExpanded ? VISIBLE : GONE);
+            requestLayout();
         });
 
         trafficCells = new TextView[4][3];
@@ -2903,7 +2981,7 @@ final class SessionControls extends FrameLayout {
                 row.addView(value);
             }
             if (i == CONNECTION_MODE) {
-                row.setOnClickListener(v -> { endpointsExpanded = !endpointsExpanded; renderNetwork(); });
+                row.setOnClickListener(v -> { endpointsExpanded = !endpointsExpanded; renderNetwork(); requestLayout(); });
             }
             networkDetails[i] = value;
             LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
@@ -2981,15 +3059,19 @@ final class SessionControls extends FrameLayout {
     private TextView summaryTile(LinearLayout row, String label, boolean leftMargin) {
         LinearLayout card = subCard();
         card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(ui.dp(8), ui.dp(9), ui.dp(8), ui.dp(9));
         TextView k = ui.text(label, 10, false);
         k.setTextColor(ui.secondary);
-        card.addView(k);
+        k.setGravity(Gravity.CENTER);
+        k.setSingleLine();
+        card.addView(k, new LinearLayout.LayoutParams(-1, -2));
         ui.gap(card, 4);
         TextView v = ui.text("—", 13, true);
+        v.setGravity(Gravity.CENTER);
         v.setSingleLine();
         v.setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         v.setFontFeatureSettings("tnum");
-        card.addView(v);
+        card.addView(v, new LinearLayout.LayoutParams(-1, ui.dp(20)));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
         if (leftMargin) lp.leftMargin = ui.dp(7);
         row.addView(card, lp);
@@ -3035,11 +3117,45 @@ final class SessionControls extends FrameLayout {
     }
 
     private void renderNetwork() {
+        boolean isDirect = network.isDirect();
+        boolean isRelay = network.isRelay();
         if (netSummaryMode != null) {
             netSummaryMode.setText(network.mode());
-            netSummaryMode.setTextColor(network.isDirect() ? ui.blue : ui.ink);
+            netSummaryMode.setTextColor(isDirect ? ui.green : isRelay ? ui.warning : ui.ink);
+            if (netModeCard != null) {
+                GradientDrawable bg = ui.background(
+                        isDirect ? ui.successSurface : isRelay ? ui.warningSurface : (ui.dark ? ui.control : 0xFFF3F4F7), 14);
+                if (isDirect) bg.setStroke(ui.dp(1), ui.green);
+                else if (isRelay) bg.setStroke(ui.dp(1), ui.warning);
+                netModeCard.setBackground(bg);
+            }
+            if (netModeBadge != null) {
+                String badge = network.transportBadge();
+                if (badge.isEmpty()) {
+                    netModeBadge.setVisibility(GONE);
+                } else {
+                    netModeBadge.setVisibility(VISIBLE);
+                    netModeBadge.setText(badge);
+                    netModeBadge.setTextColor(Color.WHITE);
+                    netModeBadge.setBackground(ui.background(isDirect ? 0xFF248A3D : 0xFFB86200, 8));
+                }
+            }
+            if (netModeDetail != null) {
+                RemoteNetworkStatistics.Report rep = network.report;
+                String detail = "";
+                if (isDirect && rep != null && !rep.localEndpoint.isEmpty() && !rep.remoteEndpoint.isEmpty()) {
+                    detail = rep.localEndpoint + " ↔ " + rep.remoteEndpoint;
+                } else if (isRelay && rep != null && !rep.punchSummary().isEmpty()) {
+                    detail = rep.punchSummary();
+                } else if (rep != null && rep.srtp) {
+                    detail = L10n.tr("SRTP 已启用");
+                }
+                netModeDetail.setText(detail);
+                netModeDetail.setVisibility(detail.isEmpty() ? GONE : VISIBLE);
+            }
             netSummaryRtt.setText(RemoteNetworkStatistics.latency(network.rtt));
             netSummaryFps.setText(network.fps + " FPS");
+            if (netSummaryRes != null) netSummaryRes.setText(network.resolution());
         }
         if (trafficCells == null) return;
         String[] names = {L10n.tr("视频"), L10n.tr("音频"), L10n.tr("数据"), L10n.tr("合计")};
@@ -3079,7 +3195,7 @@ final class SessionControls extends FrameLayout {
                 networkDetails[i].setText(values[i]);
             }
         }
-        networkDetails[CONNECTION_MODE].setTextColor(direct ? ui.blue : ui.ink);
+        networkDetails[CONNECTION_MODE].setTextColor(isDirect ? ui.blue : isRelay ? ui.warning : ui.ink);
         networkDetails[ENCRYPTION].setTextColor(network.report != null && network.report.srtp ? ui.green : ui.secondary);
         encryptionLock.setVisibility(network.report != null && network.report.srtp ? VISIBLE : GONE);
         encryptionOpen.setVisibility(network.report != null && !network.report.srtp ? VISIBLE : GONE);

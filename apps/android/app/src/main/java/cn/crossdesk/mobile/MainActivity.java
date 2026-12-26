@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.UiModeManager;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -47,6 +48,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private AppUpdateInstaller appUpdateInstaller;
     private View settingsUpdateDot, aboutUpdateDot, settingsUpdateButton, aboutUpdateRow;
     private TextView aboutUpdateLabel, gamepadSettingsCount;
+    private View settingsInlineUpdateDot;
+    private TextView settingsUpdateVersionLabel, settingsInlineUpdateBadge, settingsUpdateAvailableLink,
+            settingsUpdateStatusLabel, settingsCheckUpdateBtn, settingsDownloadUpdateBtn, settingsCancelDownloadBtn;
+    private ProgressBar settingsUpdateProgress;
     private LinearLayout homeReconnectBanner;
     private TextView homeReconnectText;
     private boolean navigatingBack;
@@ -549,15 +554,19 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             else motion=navigatingBack||nextPage.equals("home")?PageHost.Motion.POP:PageHost.Motion.PUSH;
         }
         if(root!=null)hideKeyboard();
-        boolean leavingAbout = page.equals("about") && !nextPage.equals("about");
+        boolean wasUpdatePage = page.equals("about") || page.equals("settings");
+        boolean nextUpdatePage = nextPage.equals("about") || nextPage.equals("settings");
         page=nextPage;
-        if(leavingAbout)appUpdateInstaller.stop();
+        if(wasUpdatePage && !nextUpdatePage)appUpdateInstaller.stop();
         syncKeyboardCapture();
         // Remote controls own the IME inset. Android 11–14 otherwise also resize
         // the content, unlike Android 15's enforced edge-to-edge layout.
         if(Build.VERSION.SDK_INT>=30&&Build.VERSION.SDK_INT<35)getWindow().setDecorFitsSystemWindows(!sessionPage);
         signalBadge=null;identitySummary=null;announcementBadge=null;announcementView=null;announcementRefresh=null;
         settingsUpdateDot=null;aboutUpdateDot=null;settingsUpdateButton=null;aboutUpdateRow=null;aboutUpdateLabel=null;
+        settingsInlineUpdateDot=null;settingsUpdateVersionLabel=null;settingsInlineUpdateBadge=null;
+        settingsUpdateAvailableLink=null;settingsUpdateStatusLabel=null;settingsCheckUpdateBtn=null;
+        settingsDownloadUpdateBtn=null;settingsCancelDownloadBtn=null;settingsUpdateProgress=null;
         gamepadSettingsCount=null;homeReconnectBanner=null;homeReconnectText=null;
         previewSwitch=null;clearPreviewsButton=null;previewCleanupError=null;previewCards.clear();
         recentGrid=null;recentSearchBar=null;recentSearchInput=null;recentSearchClear=null;recentGroupPills=null;recentGroupScroll=null;
@@ -745,8 +754,38 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     }
     private LinearLayout linkRow(LinearLayout parent,String title,String detail){
         LinearLayout item=row();item.setPadding(dp(16),dp(14),dp(12),dp(14));item.setMinimumHeight(dp(48));
-        item.addView(text(title,16,false),new LinearLayout.LayoutParams(0,-2,1));TextView value=text(detail,15,false);value.setTextColor(ui.secondary);item.addView(value);
+        LinearLayout.LayoutParams titleLp=new LinearLayout.LayoutParams(0,-2,1);titleLp.setMarginEnd(dp(12));
+        item.addView(text(title,16,false),titleLp);
+        TextView value=text(detail,15,false);value.setTextColor(ui.secondary);value.setMaxLines(1);value.setEllipsize(TextUtils.TruncateAt.END);item.addView(value);
         TextView chevron=text(" ›",23,false);chevron.setTextColor(ui.mutedIcon);item.addView(chevron);item.setContentDescription(title+(detail.isEmpty()?"":"，"+detail));item.setClickable(true);item.setFocusable(true);parent.addView(item);
+        return item;
+    }
+    private LinearLayout subtitleLink(LinearLayout parent, String title, String subtitle, Runnable action) {
+        LinearLayout item = row();
+        item.setPadding(dp(16), dp(14), dp(12), dp(14));
+        item.setMinimumHeight(dp(56));
+        LinearLayout labels = column();
+        labels.addView(text(title, 16, false));
+        if (!subtitle.isEmpty()) {
+            ui.gap(labels, 4);
+            TextView sub = text(subtitle, 13, false);
+            sub.setTextColor(ui.secondary);
+            sub.setLineSpacing(dp(2), 1);
+            labels.addView(sub);
+        }
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(0, -2, 1);
+        labelLp.setMarginEnd(dp(12));
+        item.addView(labels, labelLp);
+        TextView chevron = text("›", 23, false);
+        chevron.setTextColor(ui.mutedIcon);
+        chevron.setGravity(Gravity.CENTER);
+        chevron.setMinWidth(dp(16));
+        item.addView(chevron);
+        item.setContentDescription(title + (subtitle.isEmpty() ? "" : "，" + subtitle));
+        item.setClickable(true);
+        item.setFocusable(true);
+        item.setOnClickListener(v -> action.run());
+        parent.addView(item);
         return item;
     }
     private boolean isTablet(){
@@ -2471,7 +2510,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private void showProfileSelector(LinearLayout content, JSONObject device) {
         JSONArray recent = history.list(serverKey());
         if (recent.length() == 0) return;
-        LinearLayout section = section(content, L10n.tr("会话设置"));
+        LinearLayout section = section(content, L10n.tr("会话设置"), MobileUi.SETTINGS_CARD_RADIUS);
         String global = L10n.tr("全局默认设置");
         String label = device == null ? global : RecentConnections.displayName(device);
         section.addView(ui.action(label, ui.blue, () -> {
@@ -2491,6 +2530,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                         if (index == 0) advancedSettings(false); else deviceSettings(devices.get(index));
                     }).show();
         }));
+        ui.gap(content, 12);
     }
 
     private void deviceSettings(JSONObject device) {
@@ -2500,8 +2540,13 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         SharedPreferences profile = history.deviceProfile(serverKey(), settingsDeviceId);
         Switch custom = new Switch(this);
         custom.setText(L10n.tr("使用设备专属设置"));
+        custom.setTextSize(16);
+        custom.setTextColor(ui.ink);
+        custom.setSwitchPadding(dp(12));
+        custom.setPadding(dp(16), dp(10), dp(16), dp(10));
+        custom.setMinimumHeight(dp(48));
         custom.setChecked(profile.getBoolean("enabled", false));
-        section(content, "").addView(custom);
+        section(content, "", MobileUi.SETTINGS_CARD_RADIUS).addView(custom, ui.size(-1, -2));
         if (custom.isChecked()) sessionSettings(content, profile);
         custom.setOnCheckedChangeListener((button, enabled) -> {
             SharedPreferences.Editor edit = profile.edit().clear();
@@ -2768,13 +2813,17 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         LinearLayout customToggle = row();
         customToggle.setClickable(true);
         customToggle.setFocusable(true);
+        customToggle.setMinimumHeight(dp(34));
+        customToggle.setPadding(0, dp(4), 0, dp(4));
         TextView customLabel = text(L10n.tr("自定义视频参数"), 13, true);
         customLabel.setTextColor(ui.blue);
         TextView customChevron = text(startCustomOpen ? "▾" : "▸", 14, false);
         customChevron.setTextColor(ui.blue);
-        customToggle.addView(customLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams customLabelLp = new LinearLayout.LayoutParams(0, -2, 1);
+        customLabelLp.setMarginEnd(dp(8));
+        customToggle.addView(customLabel, customLabelLp);
         customToggle.addView(customChevron);
-        picPad.addView(customToggle, ui.size(-1, 34));
+        picPad.addView(customToggle, ui.size(-1, -2));
         LinearLayout customBody = column();
         customBody.setVisibility(startCustomOpen ? View.VISIBLE : View.GONE);
         customToggle.setOnClickListener(v -> {
@@ -2861,8 +2910,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         VirtualMousePreference vmPref = new VirtualMousePreference(preferences);
         LinearLayout vmRow = row();
         vmRow.setGravity(Gravity.CENTER_VERTICAL);
+        vmRow.setMinimumHeight(dp(48));
         vmRow.setPadding(dp(16), dp(10), dp(16), dp(10));
-        vmRow.addView(text(L10n.tr("显示虚拟鼠标条"), 16, false), new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams vmLabelLp = new LinearLayout.LayoutParams(0, -2, 1);
+        vmLabelLp.setMarginEnd(dp(12));
+        vmRow.addView(text(L10n.tr("显示虚拟鼠标条"), 16, false), vmLabelLp);
         Switch vmSwitch = new Switch(this);
         vmSwitch.setContentDescription(L10n.tr("显示虚拟鼠标条"));
         vmSwitch.setChecked(vmPref.visible());
@@ -2876,8 +2928,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         link(privacyAbout, L10n.tr("隐私与授权"), preferences.getBoolean("networkConsent", false) ? L10n.tr("已授权") : L10n.tr("未授权"), this::privacyPage);
         ui.divider(privacyAbout);
         LinearLayout preview = row();
+        preview.setMinimumHeight(dp(48));
         preview.setPadding(dp(16), dp(10), dp(16), dp(10));
-        preview.addView(text(L10n.tr("保存远程画面预览"), 16, false), new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams previewLabelLp = new LinearLayout.LayoutParams(0, -2, 1);
+        previewLabelLp.setMarginEnd(dp(12));
+        preview.addView(text(L10n.tr("保存远程画面预览"), 16, false), previewLabelLp);
         previewSwitch = new Switch(this);
         previewSwitch.setContentDescription(L10n.tr("保存远程画面预览"));
         preview.addView(previewSwitch);
@@ -2899,6 +2954,82 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         privacyAbout.addView(previewCleanupError);
         renderPreviews();
         ui.divider(privacyAbout);
+
+        // 在线升级（检查更新 / 应用内下载安装）
+        LinearLayout updateBlock = column();
+        updateBlock.setPadding(dp(16), dp(12), dp(16), dp(14));
+        LinearLayout updateHeader = row();
+        LinearLayout.LayoutParams updateTitleLp = new LinearLayout.LayoutParams(0, -2, 1);
+        updateTitleLp.setMarginEnd(dp(8));
+        updateHeader.addView(text(L10n.tr("检查更新"), 16, false), updateTitleLp);
+        settingsInlineUpdateDot = updateDot();
+        LinearLayout.LayoutParams inlineDotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        inlineDotLp.setMarginEnd(dp(6));
+        updateHeader.addView(settingsInlineUpdateDot, inlineDotLp);
+        settingsInlineUpdateBadge = text(L10n.tr("新版本"), 10, true);
+        settingsInlineUpdateBadge.setTextColor(Color.WHITE);
+        settingsInlineUpdateBadge.setBackground(ui.background(ui.primaryFill, 8));
+        settingsInlineUpdateBadge.setPadding(dp(7), dp(2), dp(7), dp(2));
+        settingsInlineUpdateBadge.setSingleLine();
+        updateHeader.addView(settingsInlineUpdateBadge);
+        updateBlock.addView(updateHeader);
+
+        String appVersion = applicationVersion();
+        settingsUpdateVersionLabel = text(appVersion.isEmpty() ? "" : L10n.format("当前版本：v{0}", appVersion), 13, false);
+        settingsUpdateVersionLabel.setTextColor(ui.secondary);
+        settingsUpdateVersionLabel.setFontFeatureSettings("tnum");
+        settingsUpdateVersionLabel.setPadding(0, dp(4), 0, 0);
+        settingsUpdateVersionLabel.setVisibility(appVersion.isEmpty() ? View.GONE : View.VISIBLE);
+        updateBlock.addView(settingsUpdateVersionLabel);
+
+        settingsUpdateAvailableLink = ui.action("", ui.blue,
+                () -> openExternalUrl("https://github.com/Dawnnnnnn/crossdeck/releases"));
+        settingsUpdateAvailableLink.setTextSize(13);
+        settingsUpdateAvailableLink.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        settingsUpdateAvailableLink.setMinHeight(dp(28));
+        settingsUpdateAvailableLink.setPadding(0, dp(6), 0, dp(2));
+        updateBlock.addView(settingsUpdateAvailableLink, ui.size(-1, -2));
+
+        settingsUpdateStatusLabel = text("", 12, false);
+        settingsUpdateStatusLabel.setLineSpacing(dp(2), 1);
+        settingsUpdateStatusLabel.setPadding(0, dp(6), 0, 0);
+        updateBlock.addView(settingsUpdateStatusLabel);
+
+        settingsUpdateProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        settingsUpdateProgress.setMax(100);
+        LinearLayout.LayoutParams progLp = new LinearLayout.LayoutParams(-1, dp(12));
+        progLp.topMargin = dp(8);
+        updateBlock.addView(settingsUpdateProgress, progLp);
+
+        settingsDownloadUpdateBtn = ui.action(L10n.tr("下载并安装更新"), Color.WHITE, this::downloadAppUpdate);
+        settingsDownloadUpdateBtn.setTextSize(14);
+        settingsDownloadUpdateBtn.setMinHeight(dp(40));
+        settingsDownloadUpdateBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        settingsDownloadUpdateBtn.setBackground(ui.background(ui.primaryFill, 10));
+        LinearLayout.LayoutParams dlBtnLp = new LinearLayout.LayoutParams(-1, -2);
+        dlBtnLp.topMargin = dp(10);
+        updateBlock.addView(settingsDownloadUpdateBtn, dlBtnLp);
+
+        settingsCancelDownloadBtn = ui.action(L10n.tr("取消"), ui.blue, appUpdateInstaller::cancelDownload);
+        settingsCancelDownloadBtn.setTextSize(14);
+        settingsCancelDownloadBtn.setMinHeight(dp(40));
+        settingsCancelDownloadBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        settingsCancelDownloadBtn.setBackground(ui.background(ui.accentSurface, 10));
+        LinearLayout.LayoutParams cancelBtnLp = new LinearLayout.LayoutParams(-1, -2);
+        cancelBtnLp.topMargin = dp(8);
+        updateBlock.addView(settingsCancelDownloadBtn, cancelBtnLp);
+
+        settingsCheckUpdateBtn = ui.action(L10n.tr("检查更新"), ui.blue, this::checkAppUpdates);
+        settingsCheckUpdateBtn.setTextSize(14);
+        settingsCheckUpdateBtn.setMinHeight(dp(40));
+        settingsCheckUpdateBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        settingsCheckUpdateBtn.setBackground(ui.background(ui.accentSurface, 10));
+        LinearLayout.LayoutParams checkBtnLp = new LinearLayout.LayoutParams(-1, -2);
+        checkBtnLp.topMargin = dp(10);
+        updateBlock.addView(settingsCheckUpdateBtn, checkBtnLp);
+        privacyAbout.addView(updateBlock);
+
+        ui.divider(privacyAbout);
         LinearLayout aboutLink = link(privacyAbout, L10n.tr("关于"), L10n.tr("新版本"), this::about);
         aboutUpdateRow = aboutLink;
         aboutUpdateLabel = (TextView) aboutLink.getChildAt(1);
@@ -2909,10 +3040,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         aboutLink.addView(aboutUpdateDot, 2, dotPosition);
         renderAppUpdates();
 
-        // 二级入口：高级设置
+        // 二级入口：高级设置（主副标题双行布局，避免右侧长说明挤压标题换行错位）
         ui.gap(content, 16);
         LinearLayout advCard = section(content, "", MobileUi.SETTINGS_CARD_RADIUS);
-        link(advCard, L10n.tr("高级设置"), L10n.tr("编码器、服务器、外设与设备配置"), () -> advancedSettings(false));
+        subtitleLink(advCard, L10n.tr("高级设置"), L10n.tr("编码器、服务器、外设与设备配置"), () -> advancedSettings(false));
     }
 
     private void advancedSettings(boolean serverExpanded) {
@@ -3028,6 +3159,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         arrow.setText("›");
         arrow.setGravity(Gravity.CENTER);
         arrow.setMinWidth(dp(16));
+        LinearLayout.LayoutParams arrowLp = (LinearLayout.LayoutParams) arrow.getLayoutParams();
+        if (arrowLp != null) {
+            arrowLp.setMarginStart(dp(4));
+            arrow.setLayoutParams(arrowLp);
+        }
 
         LinearLayout fields = column();
         fields.setId(R.id.server_fields);
@@ -3075,8 +3211,12 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         Switch sessionProxy = new Switch(this);
         sessionProxy.setId(R.id.session_proxy);
         sessionProxy.setText(L10n.tr("远控数据也使用代理"));
+        sessionProxy.setTextSize(16);
+        sessionProxy.setTextColor(ui.ink);
+        sessionProxy.setSwitchPadding(dp(12));
+        sessionProxy.setMinimumHeight(dp(48));
         sessionProxy.setChecked(preferences.getBoolean(NativeSession.SESSION_PROXY_PREFERENCE, false));
-        form.addView(sessionProxy);
+        form.addView(sessionProxy, ui.size(-1, -2));
         Runnable saveAndCollapse = () -> {
             if (!saveNetworkSettings(toggle.isChecked(), address, number, proxy, sessionProxy.isChecked())) return;
             hideKeyboard();
@@ -3108,8 +3248,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                                   java.util.function.Consumer<Boolean> update) {
         LinearLayout item = row();
         item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setMinimumHeight(dp(48));
         item.setPadding(dp(16), dp(10), dp(16), dp(10));
-        item.addView(text(label, 16, false), new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(0, -2, 1);
+        labelLp.setMarginEnd(dp(12));
+        item.addView(text(label, 16, false), labelLp);
         Switch toggle = new Switch(this);
         toggle.setContentDescription(label);
         toggle.setChecked(preferences.getBoolean(preference, defaultValue));
@@ -3243,6 +3386,15 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     void downloadAppUpdate(){
         if(foreground&&hasNetworkConsent())appUpdateInstaller.start(appUpdates.updatePackage);
     }
+    private void openExternalUrl(String url) {
+        Uri uri = Uri.parse(url);
+        if (!"https".equals(uri.getScheme()) && !"http".equals(uri.getScheme())) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (ActivityNotFoundException error) {
+            toast(L10n.tr("未找到可打开链接的浏览器"));
+        }
+    }
     private void renderAppUpdates(){
         boolean available=appUpdates.updateAvailable();
         if(settingsUpdateDot!=null)settingsUpdateDot.setVisibility(available?View.VISIBLE:View.GONE);
@@ -3250,6 +3402,60 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if(aboutUpdateLabel!=null)aboutUpdateLabel.setVisibility(available?View.VISIBLE:View.GONE);
         if(settingsUpdateButton!=null)settingsUpdateButton.setContentDescription(available?L10n.tr("设置，有新版本"):L10n.tr("设置"));
         if(aboutUpdateRow!=null)aboutUpdateRow.setContentDescription(available?L10n.tr("关于，有新版本"):L10n.tr("关于"));
+        if(settingsCheckUpdateBtn!=null){
+            boolean consent=hasNetworkConsent();
+            boolean downloading=appUpdateInstaller.status==AppUpdateInstaller.Status.DOWNLOADING;
+            boolean busy=downloading||appUpdateInstaller.status==AppUpdateInstaller.Status.INSTALLING;
+            boolean canDownload=consent&&!busy&&appUpdates.updatePackage!=null;
+            if(settingsInlineUpdateDot!=null)settingsInlineUpdateDot.setVisibility(available?View.VISIBLE:View.GONE);
+            if(settingsInlineUpdateBadge!=null)settingsInlineUpdateBadge.setVisibility(available?View.VISIBLE:View.GONE);
+            if(settingsUpdateAvailableLink!=null){
+                settingsUpdateAvailableLink.setText(available?L10n.format("新版本可用：v{0}",appUpdates.availableVersion):"");
+                settingsUpdateAvailableLink.setVisibility(available?View.VISIBLE:View.GONE);
+            }
+            if(settingsUpdateProgress!=null){
+                settingsUpdateProgress.setVisibility(downloading?View.VISIBLE:View.GONE);
+                settingsUpdateProgress.setProgress(appUpdateInstaller.progress);
+            }
+            if(settingsDownloadUpdateBtn!=null){
+                settingsDownloadUpdateBtn.setVisibility(canDownload?View.VISIBLE:View.GONE);
+            }
+            if(settingsCancelDownloadBtn!=null){
+                settingsCancelDownloadBtn.setVisibility(downloading?View.VISIBLE:View.GONE);
+            }
+            settingsCheckUpdateBtn.setVisibility(!downloading&&!canDownload?View.VISIBLE:View.GONE);
+            boolean checkEnabled=!busy&&appUpdates.status!=AppUpdateChecker.Status.CHECKING;
+            settingsCheckUpdateBtn.setEnabled(checkEnabled);
+            settingsCheckUpdateBtn.setAlpha(checkEnabled?1f:.5f);
+            if(settingsUpdateStatusLabel!=null){
+                String checkStatus=switch(appUpdates.status){
+                    case CHECKING -> L10n.tr("正在检查更新…");
+                    case UP_TO_DATE -> L10n.tr("当前已是最新版本");
+                    case FAILED -> L10n.tr("检查失败，请稍后重试");
+                    default -> "";
+                };
+                String updateMessage=!consent?L10n.tr("完成隐私授权后可检查更新"):switch(appUpdateInstaller.status){
+                    case DOWNLOADING -> appUpdateInstaller.progress<100
+                            ? L10n.tr("正在下载更新…")+" "+appUpdateInstaller.progress+"%"
+                            : L10n.tr("正在准备安装…");
+                    case INSTALLING -> L10n.tr("正在准备安装…");
+                    case DOWNLOAD_FAILED -> L10n.tr("下载失败，请重试");
+                    case INVALID_PACKAGE -> L10n.tr("更新包校验失败。请从官网下载安装。");
+                    case INSTALL_FAILED -> L10n.tr("更新未完成，可重试或手动安装。");
+                    case IDLE -> checkStatus;
+                };
+                settingsUpdateStatusLabel.setText(updateMessage);
+                settingsUpdateStatusLabel.setVisibility(updateMessage.isEmpty()?View.GONE:View.VISIBLE);
+                boolean error=switch(appUpdateInstaller.status){
+                    case DOWNLOAD_FAILED, INVALID_PACKAGE, INSTALL_FAILED -> true;
+                    case IDLE -> appUpdates.status==AppUpdateChecker.Status.FAILED;
+                    default -> false;
+                };
+                boolean upToDate=consent&&appUpdateInstaller.status==AppUpdateInstaller.Status.IDLE
+                        &&appUpdates.status==AppUpdateChecker.Status.UP_TO_DATE;
+                settingsUpdateStatusLabel.setTextColor(consent&&error?ui.red:upToDate?ui.green:ui.secondary);
+            }
+        }
         if(aboutPages!=null&&page.equals("about"))aboutPages.renderUpdates();
     }
     private AboutPages aboutPages(){
