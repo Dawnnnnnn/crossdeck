@@ -3827,8 +3827,6 @@ int IceAgent::RestartP2pPunch(bool force) {
           probe_epoch);
       relay_fallback_mode_.store(0, std::memory_order_release);
     }
-    nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
-    ResetDirectRecheckIfSupported(agent_, stream_id_);
     if (!udp_stun_endpoints_.empty() &&
         !aux_probe_cancelled_.load(std::memory_order_acquire) &&
         !direct_policy_.enabled() && !ice_config_.proxy &&
@@ -3838,6 +3836,8 @@ int IceAgent::RestartP2pPunch(bool force) {
                                  g_get_monotonic_time() / 1000, probe_epoch);
       return;
     }
+    nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
+    ResetDirectRecheckIfSupported(agent_, stream_id_);
     LaunchRepunchWithCurrentSnapshots(force ? "manual-restart"
                                             : "periodic-upgrade");
   });
