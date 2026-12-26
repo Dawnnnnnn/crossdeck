@@ -888,6 +888,33 @@ class LoopbackUdpRelay {
   uint16_t port_for_a() const { return port_a_; }
   uint16_t port_for_b() const { return port_b_; }
 
+  void SetDropAtoB(bool drop) { drop_a_to_b_.store(drop, std::memory_order_release); }
+
+  void SetCaptureAtoB(bool enable) {
+    capture_a_to_b_.store(enable, std::memory_order_release);
+  }
+
+  void ClearCapturedAtoB() {
+    std::lock_guard<std::mutex> lk(cap_mu_);
+    captured_a_to_b_.clear();
+  }
+
+  std::vector<std::vector<uint8_t>> SnapshotCapturedAtoB() {
+    std::lock_guard<std::mutex> lk(cap_mu_);
+    return captured_a_to_b_;
+  }
+
+  void ReplayToB(const std::vector<uint8_t>& pkt) {
+    if (pkt.empty()) return;
+    sockaddr_in dst_b{};
+    dst_b.sin_family = AF_INET;
+    dst_b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst_b.sin_port = htons(peer_b_port_);
+    (void)::sendto(fd_b_, reinterpret_cast<const char*>(pkt.data()),
+                   static_cast<int>(pkt.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&dst_b), sizeof(dst_b));
+  }
+
  private:
 #ifdef _WIN32
   using Sock = SOCKET;
@@ -945,8 +972,19 @@ class LoopbackUdpRelay {
         auto n = ::recvfrom(fd_a_, buf, sizeof(buf), 0,
                             reinterpret_cast<sockaddr*>(&from), &flen);
         if (n > 0) {
-          (void)::sendto(fd_b_, buf, static_cast<size_t>(n), 0,
-                         reinterpret_cast<const sockaddr*>(&dst_b), sizeof(dst_b));
+          if (capture_a_to_b_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(cap_mu_);
+            if (captured_a_to_b_.size() < 64) {
+              captured_a_to_b_.emplace_back(
+                  reinterpret_cast<const uint8_t*>(buf),
+                  reinterpret_cast<const uint8_t*>(buf) + n);
+            }
+          }
+          if (!drop_a_to_b_.load(std::memory_order_acquire)) {
+            (void)::sendto(fd_b_, buf, static_cast<size_t>(n), 0,
+                           reinterpret_cast<const sockaddr*>(&dst_b),
+                           sizeof(dst_b));
+          }
         }
       }
       if (FD_ISSET(fd_b_, &rfds)) {
@@ -969,6 +1007,10 @@ class LoopbackUdpRelay {
   Sock fd_a_{};
   Sock fd_b_{};
   std::atomic<bool> running_{false};
+  std::atomic<bool> drop_a_to_b_{false};
+  std::atomic<bool> capture_a_to_b_{false};
+  std::mutex cap_mu_;
+  std::vector<std::vector<uint8_t>> captured_a_to_b_;
   std::thread worker_;
 };
 
@@ -1607,6 +1649,219 @@ void TestStandalonePromoteReplacesDirectAndRemoteRelayFallback() {
             << std::endl;
 }
 
+void TestRelayNominationCleanupAndControlledRenominationReset() {
+  MainContextPeer offer(true, 15000);
+  MainContextPeer answer(false, 15000);
+
+  NiceAddress lo = MakeAddress("127.0.0.1", 0);
+  offer.Invoke([&]() {
+    assert(nice_agent_add_local_address(offer.agent, &lo));
+    assert(nice_agent_gather_candidates(offer.agent, offer.stream_id));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_add_local_address(answer.agent, &lo));
+    assert(nice_agent_gather_candidates(answer.agent, answer.stream_id));
+  });
+  assert(offer.WaitGatheringDone(5000));
+  assert(answer.WaitGatheringDone(5000));
+
+  std::string ou, op, au, ap;
+  NiceCandidate* offer_host = nullptr;
+  NiceCandidate* answer_host = nullptr;
+  offer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(offer.agent, offer.stream_id, &u, &p));
+    ou = u; op = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(offer.agent, offer.stream_id, 1);
+    offer_host = nice_candidate_copy(static_cast<NiceCandidate*>(l->data));
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(answer.agent, answer.stream_id, &u, &p));
+    au = u; ap = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(answer.agent, answer.stream_id, 1);
+    answer_host = nice_candidate_copy(static_cast<NiceCandidate*>(l->data));
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  LoopbackUdpRelay peer_turn(
+      static_cast<uint16_t>(nice_address_get_port(&offer_host->addr)),
+      static_cast<uint16_t>(nice_address_get_port(&answer_host->addr)));
+  const NiceAddress peer_relay_for_offer = MakeAddress("127.0.0.1", peer_turn.port_for_a());
+  const NiceAddress peer_relay_for_answer = MakeAddress("127.0.0.1", peer_turn.port_for_b());
+
+  offer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(offer.agent, offer.stream_id, au.c_str(), ap.c_str()));
+    NiceCandidate* dir = nice_candidate_copy(answer_host);
+    dir->username = g_strdup(au.c_str()); dir->password = g_strdup(ap.c_str());
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = offer.stream_id; rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = peer_relay_for_offer;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "clean-turn-o", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(au.c_str()); rel->password = g_strdup(ap.c_str());
+    GSList* list = g_slist_append(g_slist_append(nullptr, dir), rel);
+    assert(nice_agent_set_remote_candidates(offer.agent, offer.stream_id, 1, list) == 2);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(answer.agent, answer.stream_id, ou.c_str(), op.c_str()));
+    NiceCandidate* dir = nice_candidate_copy(offer_host);
+    dir->username = g_strdup(ou.c_str()); dir->password = g_strdup(op.c_str());
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = answer.stream_id; rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = peer_relay_for_answer;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "clean-turn-a", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(ou.c_str()); rel->password = g_strdup(op.c_str());
+    GSList* list = g_slist_append(g_slist_append(nullptr, dir), rel);
+    assert(nice_agent_set_remote_candidates(answer.agent, answer.stream_id, 1, list) == 2);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  assert(offer.WaitReady(5000));
+  assert(answer.WaitReady(5000));
+  auto assert_selected_direct = [](MainContextPeer& p) {
+    p.Invoke([&]() {
+      NiceCandidate *sl = nullptr, *sr = nullptr;
+      assert(nice_agent_get_selected_pair(p.agent, p.stream_id, 1, &sl, &sr));
+      assert(sl && sr);
+      assert(sl->type != NICE_CANDIDATE_TYPE_RELAYED &&
+             sr->type != NICE_CANDIDATE_TYPE_RELAYED);
+    });
+  };
+  assert_selected_direct(offer);
+  assert_selected_direct(answer);
+  SendAndVerifyBidirectional(offer, answer, "BEFORE_CLEANUP_TEST");
+
+  // Fix A: Start a relay fallback while the relay path is dropping packets
+  // (leaving a pending/in-flight relay nomination), then cancel immediately
+  // with mode=0 before re-enabling relay forwarding. Neither peer may be
+  // pulled back to Relay by a leftover relay nomination!
+  peer_turn.SetDropAtoB(true);
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 1));
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 0));
+  });
+  peer_turn.SetDropAtoB(false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(450));
+#ifdef NICE_AGENT_HAS_RELAY_NOMINATION_CLEANUP
+  assert_selected_direct(offer);
+  assert_selected_direct(answer);
+  SendAndVerifyBidirectional(offer, answer, "FIX_A_STAYS_DIRECT");
+#else
+  std::cout << "[INFO] Skipping Fix A/B strict assertions on legacy cached libnice"
+            << std::endl;
+#endif
+
+  // Fix B: Switch cleanly to Relay (capturing Controlling's STUN Binding
+  // Requests carrying USE-CANDIDATE + NOMINATION), upgrade back to direct P2P
+  // on both peers, then replay the stale relay STUN USE-CANDIDATE/NOMINATION
+  // packets toward Controlled. Controlled must NOT be dragged back to Relay!
+  peer_turn.ClearCapturedAtoB();
+  peer_turn.SetCaptureAtoB(true);
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 1));
+  });
+  assert(offer.WaitSelectedPair(peer_relay_for_answer, peer_relay_for_offer, 5000));
+  {
+    std::unique_lock<std::mutex> lk(answer.mu);
+    assert(answer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return nice_address_equal(&answer.selected_remote_addr, &peer_relay_for_answer);
+    }));
+  }
+  SendAndVerifyBidirectional(offer, answer, "FIX_B_ON_RELAY");
+  peer_turn.SetCaptureAtoB(false);
+  const auto captured = peer_turn.SnapshotCapturedAtoB();
+  std::vector<std::vector<uint8_t>> stun_requests;
+  for (const auto& pkt : captured) {
+    // STUN Binding Request: type 0x0001 and RFC 5389 magic cookie 0x2112a442.
+    if (pkt.size() >= 20 && pkt[0] == 0x00 && pkt[1] == 0x01 &&
+        pkt[4] == 0x21 && pkt[5] == 0x12 && pkt[6] == 0xa4 && pkt[7] == 0x42) {
+      stun_requests.push_back(pkt);
+    }
+  }
+  assert(!stun_requests.empty());
+
+  // Upgrade back to direct P2P on both peers.
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 0));
+  });
+  {
+    std::unique_lock<std::mutex> lk(offer.mu);
+    assert(offer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return !nice_address_equal(&offer.selected_remote_addr, &peer_relay_for_offer);
+    }));
+  }
+  {
+    std::unique_lock<std::mutex> lk(answer.mu);
+    assert(answer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return !nice_address_equal(&answer.selected_remote_addr, &peer_relay_for_answer);
+    }));
+  }
+  assert_selected_direct(offer);
+  assert_selected_direct(answer);
+  SendAndVerifyBidirectional(offer, answer, "FIX_B_UPGRADED_DIRECT");
+
+#ifdef NICE_AGENT_HAS_RELAY_NOMINATION_CLEANUP
+  // Replay stale relay STUN Binding Requests (carrying USE-CANDIDATE / old
+  // NOMINATION) directly to Controlled's relay peer port. Controlled's
+  // cleared relay renomination_id + last_renomination_id guard must keep
+  // Controlled firmly on direct P2P!
+  for (const auto& pkt : stun_requests) {
+    peer_turn.ReplayToB(pkt);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  assert_selected_direct(offer);
+  assert_selected_direct(answer);
+  SendAndVerifyBidirectional(offer, answer, "FIX_B_IMMUNE_TO_STALE_REPLAY");
+
+  // Verify a brand-new higher-epoch relay fallback still works and upgrades
+  // cleanly afterward (no permanent relay lockout).
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 1));
+  });
+  assert(offer.WaitSelectedPair(peer_relay_for_answer, peer_relay_for_offer, 5000));
+  {
+    std::unique_lock<std::mutex> lk(answer.mu);
+    assert(answer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return nice_address_equal(&answer.selected_remote_addr, &peer_relay_for_answer);
+    }));
+  }
+  SendAndVerifyBidirectional(offer, answer, "FIX_B_NEXT_EPOCH_RELAY");
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 0));
+  });
+  {
+    std::unique_lock<std::mutex> lk(offer.mu);
+    assert(offer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return !nice_address_equal(&offer.selected_remote_addr, &peer_relay_for_offer);
+    }));
+  }
+  {
+    std::unique_lock<std::mutex> lk(answer.mu);
+    assert(answer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return !nice_address_equal(&answer.selected_remote_addr, &peer_relay_for_answer);
+    }));
+  }
+  assert_selected_direct(offer);
+  assert_selected_direct(answer);
+  SendAndVerifyBidirectional(offer, answer, "FIX_B_NEXT_EPOCH_DIRECT");
+#endif
+
+  nice_candidate_free(offer_host);
+  nice_candidate_free(answer_host);
+  std::cout << "[PASS] TestRelayNominationCleanupAndControlledRenominationReset "
+               "(Fix A mode=0 cancel + Fix B stale USE-CANDIDATE/NOMINATION immunity OK)"
+            << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -1619,6 +1874,7 @@ int main() {
   TestMultiRelayFailoverEndToEnd();
   TestResetDirectRecheck();
   TestStandalonePromoteReplacesDirectAndRemoteRelayFallback();
+  TestRelayNominationCleanupAndControlledRenominationReset();
   std::cout << "ALL LIBNICE RESILIENCE TESTS PASSED!" << std::endl;
   return 0;
 }

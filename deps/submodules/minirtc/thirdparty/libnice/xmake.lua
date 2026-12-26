@@ -66,8 +66,8 @@ package("libnice")
         "72608cdda6b7c2a39eff4cbc49254e8c6df5bed1e5d5d62e19b4078b4fb3bbeb")
     add_configs("tcp_punch_revision", {description = "TCP simultaneous open P2P injection and 16-IP multi-egress peer whitelist", default = "72608cdda6b7", type = "string", readonly = true})
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "nat_resilience_0.1.24.patch"),
-        "dcbe45301dde96ad280d9d469ffe68f021e8217f477529379fb1b951dd0fed03")
-    add_configs("nat_resilience_revision", {description = "UDP ICMP error immunity, bounded initial relay nomination, multi-relay failover, direct recheck reset and better-pair re-nomination", default = "dcbe45301dde", type = "string", readonly = true})
+        "4d842e44d0feb8b39802b3c95f1794fdd73184ffd7266e80197c85b5a15ce617")
+    add_configs("nat_resilience_revision", {description = "UDP ICMP error immunity, bounded initial relay nomination, multi-relay failover, direct recheck reset, better-pair re-nomination and relay nomination cleanup", default = "4d842e44d0fe", type = "string", readonly = true})
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "top1_nat_mastery_0.1.24.patch"),
         "1534d4c3747efc60ca50d7c0d54455885ff396d28ac0561ec6118170efc2fd26")
     add_configs("top1_nat_mastery_revision", {description = "TTL-limited punch probe send and make-before-break hotplug local interface refresh", default = "1534d4c3747e", type = "string", readonly = true})
