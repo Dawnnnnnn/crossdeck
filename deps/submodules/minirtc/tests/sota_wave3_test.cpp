@@ -30,9 +30,12 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2175,6 +2178,37 @@ void TestAndroidMediaCodecPolicyWatchdogAndLockOrder() {
                 std::string::npos);
     EXPECT_TRUE(mc_cpp.find("has_async_output = runnable && !state_->async_outputs.empty()") !=
                 std::string::npos);
+    // Strict lock separation between NDK codec lifecycle/NDK ops and leaf cb_mutex:
+    // OnAsync* callbacks must never acquire codec_lifecycle_mutex or surface_mutex,
+    // and pending.emplace() must precede AMediaCodec_queueInputBuffer().
+    EXPECT_TRUE(mc_cpp.find("std::shared_mutex codec_lifecycle_mutex;") !=
+                std::string::npos);
+    EXPECT_TRUE(mc_cpp.find("std::mutex cb_mutex;") != std::string::npos);
+    EXPECT_TRUE(mc_cpp.find("AsyncOutputItem::Kind::FormatChanged") !=
+                std::string::npos);
+    const size_t async_in_pos = mc_cpp.find("void OnAsyncInputAvailable(");
+    const size_t drain_one_pos = mc_cpp.find("std::function<void()> DrainOne(");
+    EXPECT_TRUE(async_in_pos != std::string::npos &&
+                drain_one_pos != std::string::npos &&
+                async_in_pos < drain_one_pos);
+    if (async_in_pos != std::string::npos &&
+        drain_one_pos != std::string::npos && async_in_pos < drain_one_pos) {
+      const std::string async_cbs =
+          mc_cpp.substr(async_in_pos, drain_one_pos - async_in_pos);
+      EXPECT_TRUE(async_cbs.find("cb_mutex") != std::string::npos);
+      EXPECT_TRUE(async_cbs.find("codec_lifecycle_mutex") == std::string::npos);
+      EXPECT_TRUE(async_cbs.find("surface_mutex") == std::string::npos);
+    }
+    const size_t decode_pos = mc_cpp.find("AndroidMediaCodec::Decode(");
+    EXPECT_TRUE(decode_pos != std::string::npos);
+    if (decode_pos != std::string::npos) {
+      const std::string decode_body = mc_cpp.substr(decode_pos);
+      const size_t emplace_pos = decode_body.find("s.pending.emplace(");
+      const size_t queue_pos =
+          decode_body.find("AMediaCodec_queueInputBuffer(");
+      EXPECT_TRUE(emplace_pos != std::string::npos &&
+                  queue_pos != std::string::npos && emplace_pos < queue_pos);
+    }
     EXPECT_TRUE(dec_cpp.find("Result::TryAgain") != std::string::npos);
     EXPECT_TRUE(dec_cpp.find("StopAndTryDegrade(") != std::string::npos);
   }
@@ -2416,6 +2450,384 @@ void TestAndroidMediaCodecPolicyWatchdogAndLockOrder() {
       park_drainer.join();
       EXPECT_EQ(iters_while_parked, 1);
       EXPECT_TRUE(!failed_state->async_outputs.empty());
+    }
+
+    // 8f. Exact Frame 1 -> Frame 2..100 continuous decode & render regression
+    //     under AOSP's single-threaded ALooper (which dispatches back-to-back
+    //     OnAsyncInputAvailable/FormatChanged/OutputAvailable AND services
+    //     synchronous PostAndAwaitResponse for QueueInputBuffer,
+    //     SetOutputSurface, ReleaseOutputBuffer, and Stop).
+    //     Holding cb_mutex across any NDK call deadlocks on Frame 1-2; strict
+    //     separation of codec_lifecycle_mutex + surface_mutex + leaf cb_mutex
+    //     sustains all 100 frames + direct_surface reconfigure + clean Stop.
+    {
+      struct AospSingleLooper {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> q;
+        bool quit = false;
+        std::thread th;
+        AospSingleLooper() : th([this]() { Run(); }) {}
+        ~AospSingleLooper() { Stop(); }
+        void Post(std::function<void()> fn) {
+          {
+            std::lock_guard<std::mutex> l(mu);
+            if (quit) return;
+            q.push_back(std::move(fn));
+          }
+          cv.notify_one();
+        }
+        int PostAndAwait(std::function<int()> fn) {
+          std::promise<int> p;
+          auto fut = p.get_future();
+          Post([&p, fn = std::move(fn)]() mutable { p.set_value(fn()); });
+          return fut.get();
+        }
+        void Stop() {
+          {
+            std::lock_guard<std::mutex> l(mu);
+            quit = true;
+          }
+          cv.notify_all();
+          if (th.joinable()) th.join();
+        }
+        void Run() {
+          for (;;) {
+            std::function<void()> task;
+            {
+              std::unique_lock<std::mutex> l(mu);
+              cv.wait(l, [&] { return quit || !q.empty(); });
+              if (q.empty() && quit) return;
+              task = std::move(q.front());
+              q.pop_front();
+            }
+            if (task) task();
+          }
+        }
+      };
+
+      struct SimOutEvent {
+        bool is_format = false;
+        int index = -1;
+        int64_t pts = 0;
+        int width = 0;
+        int height = 0;
+      };
+
+      struct SimDecState {
+        std::shared_mutex lifecycle_mu;
+        std::mutex surface_mu;
+        std::mutex cb_mu;
+        std::condition_variable input_cv;
+        std::unique_ptr<AospSingleLooper> looper;
+        bool started = false;
+        bool stopping = false;
+        bool failed = false;
+        int active_surface_id = 0;
+        int cur_w = 960;
+        int cur_h = 540;
+        std::deque<int> async_inputs;
+        std::deque<SimOutEvent> async_outputs;
+        std::map<int64_t, int> pending;  // pts -> frame_seq
+        std::shared_ptr<LeafWakeSignal> wake;
+
+        void Start(int surface_id, int w, int h) {
+          cur_w = w;
+          cur_h = h;
+          active_surface_id = surface_id;
+          looper = std::make_unique<AospSingleLooper>();
+          looper->PostAndAwait([this]() {
+            started = true;
+            // Fire 4 back-to-back input buffers on ALooper right at start,
+            // matching AOSP Codec2 startup that triggered v1.8.2 deadlock.
+            for (int idx = 0; idx < 4; ++idx) {
+              looper->Post([this, idx]() {
+                std::lock_guard<std::mutex> l(cb_mu);
+                if (stopping || failed) return;
+                async_inputs.push_back(idx);
+                input_cv.notify_one();
+              });
+            }
+            return 0;
+          });
+        }
+
+        void Stop() {
+          {
+            std::lock_guard<std::mutex> l(cb_mu);
+            stopping = true;
+            input_cv.notify_all();
+          }
+          {
+            std::unique_lock<std::shared_mutex> ll(lifecycle_mu);
+            if (looper) {
+              if (started) {
+                looper->PostAndAwait([this]() {
+                  started = false;
+                  return 0;
+                });
+              }
+              looper->Stop();
+              looper.reset();
+            }
+          }
+          std::lock_guard<std::mutex> l(cb_mu);
+          pending.clear();
+          async_inputs.clear();
+          async_outputs.clear();
+        }
+        ~SimDecState() { Stop(); }
+      };
+
+      const auto t_start = std::chrono::steady_clock::now();
+      auto wake = std::make_shared<LeafWakeSignal>();
+      std::mutex state_owner_mu;
+      auto active = std::make_shared<SimDecState>();
+      active->wake = wake;
+      active->Start(/*surface_id=*/0, 960, 540);
+
+      std::atomic<int> remembered_surface{0};
+      std::atomic<int> rendered_frames{0};
+      std::atomic<int> rendered_1080p{0};
+      std::atomic<int> pts_misses{0};
+
+      // Separate renderer thread mirroring LatestFrameWorker -> SurfaceBuffer::Render.
+      struct RenderJob {
+        std::shared_ptr<SimDecState> st;
+        int idx;
+        int w;
+        int h;
+      };
+      std::mutex rq_mu;
+      std::condition_variable rq_cv;
+      std::deque<RenderJob> rq;
+      bool rq_stop = false;
+      std::thread render_th([&]() {
+        for (;;) {
+          RenderJob job{};
+          {
+            std::unique_lock<std::mutex> l(rq_mu);
+            rq_cv.wait(l, [&] { return rq_stop || !rq.empty(); });
+            if (rq.empty() && rq_stop) return;
+            job = std::move(rq.front());
+            rq.pop_front();
+          }
+          std::shared_lock<std::shared_mutex> ll(job.st->lifecycle_mu);
+          if (!job.st->looper || !job.st->started) continue;
+          int bound_surface = 0;
+          {
+            std::lock_guard<std::mutex> sl(job.st->surface_mu);
+            if (job.st->active_surface_id != 42) {
+              // Synchronous PostAndAwait to ALooper WITHOUT cb_mu held!
+              const int rc = job.st->looper->PostAndAwait([&]() { return 0; });
+              if (rc != 0) continue;
+              job.st->active_surface_id = 42;
+              bound_surface = 42;
+            }
+            const int rc = job.st->looper->PostAndAwait([&]() { return 0; });
+            if (rc == 0) {
+              rendered_frames.fetch_add(1, std::memory_order_release);
+              if (job.w == 1920 && job.h == 1080) {
+                rendered_1080p.fetch_add(1, std::memory_order_relaxed);
+              }
+            }
+          }
+          if (bound_surface != 0) {
+            remembered_surface.store(bound_surface, std::memory_order_release);
+          }
+        }
+      });
+
+      // DrainLoop thread mirroring AndroidMediaCodec::DrainLoop + DrainOne.
+      std::thread drain_th([&]() {
+        for (;;) {
+          const uint64_t aseq = wake->async_seq.load(std::memory_order_acquire);
+          const uint64_t iseq = wake->input_seq.load(std::memory_order_acquire);
+          std::shared_ptr<SimDecState> st;
+          {
+            std::lock_guard<std::mutex> l(state_owner_mu);
+            if (wake->stopping) return;
+            st = active;
+          }
+          if (st) {
+            for (int k = 0; k < 32; ++k) {
+              std::shared_lock<std::shared_mutex> ll(st->lifecycle_mu);
+              if (!st->looper || !st->started) break;
+              SimOutEvent ev{};
+              bool has_ev = false;
+              int out_w = 0, out_h = 0;
+              {
+                std::lock_guard<std::mutex> l(st->cb_mu);
+                if (st->stopping || st->failed || st->async_outputs.empty()) {
+                  break;
+                }
+                ev = st->async_outputs.front();
+                st->async_outputs.pop_front();
+                has_ev = true;
+                if (ev.is_format) {
+                  st->cur_w = ev.width;
+                  st->cur_h = ev.height;
+                } else {
+                  auto it = st->pending.find(ev.pts);
+                  if (it == st->pending.end()) {
+                    pts_misses.fetch_add(1, std::memory_order_relaxed);
+                    has_ev = false;
+                  } else {
+                    st->pending.erase(it);
+                    out_w = st->cur_w;
+                    out_h = st->cur_h;
+                  }
+                }
+              }
+              if (!has_ev) {
+                st->looper->PostAndAwait([]() { return 0; });
+                continue;
+              }
+              if (ev.is_format) continue;
+              ll.unlock();
+              {
+                std::lock_guard<std::mutex> rl(rq_mu);
+                rq.push_back({st, ev.index, out_w, out_h});
+              }
+              rq_cv.notify_one();
+            }
+          }
+          bool more = false;
+          {
+            std::lock_guard<std::mutex> l(state_owner_mu);
+            if (active) {
+              std::lock_guard<std::mutex> cl(active->cb_mu);
+              more = !active->stopping && !active->failed &&
+                     !active->async_outputs.empty();
+            }
+          }
+          if (more) continue;
+          std::unique_lock<std::mutex> wl(wake->mutex);
+          wake->cv.wait_for(wl, std::chrono::milliseconds(5), [&] {
+            return wake->stopping ||
+                   aseq != wake->async_seq.load(std::memory_order_acquire) ||
+                   iseq != wake->input_seq.load(std::memory_order_acquire);
+          });
+          if (wake->stopping) return;
+        }
+      });
+
+      // Feed 100 consecutive frames: frames 1..10 at 960x540 (direct_surface=false),
+      // reconfigure after frame 10 to 1920x1080 with direct_surface=true, then
+      // feed frames 11..100 continuously.
+      for (int frame_no = 1; frame_no <= 100; ++frame_no) {
+        if (frame_no == 11) {
+          // Wait for Frames 1..10 to render and bind surface_id=42 before
+          // reconfiguring directly onto that Surface.
+          const auto wait_end =
+              std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          while ((remembered_surface.load(std::memory_order_acquire) != 42 ||
+                  rendered_frames.load(std::memory_order_acquire) < 10) &&
+                 std::chrono::steady_clock::now() < wait_end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          EXPECT_EQ(remembered_surface.load(), 42);
+          EXPECT_EQ(rendered_frames.load(), 10);
+          std::shared_ptr<SimDecState> old_st;
+          {
+            std::lock_guard<std::mutex> l(state_owner_mu);
+            old_st = std::move(active);
+          }
+          if (old_st) old_st->Stop();
+          auto next_st = std::make_shared<SimDecState>();
+          next_st->wake = wake;
+          next_st->Start(/*surface_id=*/42, 1920, 1080);
+          {
+            std::lock_guard<std::mutex> l(state_owner_mu);
+            active = std::move(next_st);
+          }
+        }
+
+        std::shared_ptr<SimDecState> st;
+        {
+          std::lock_guard<std::mutex> l(state_owner_mu);
+          st = active;
+        }
+        int idx = -1;
+        {
+          std::unique_lock<std::mutex> cl(st->cb_mu);
+          EXPECT_TRUE(st->input_cv.wait_for(
+              cl, std::chrono::seconds(2),
+              [&] { return !st->async_inputs.empty() || st->stopping; }));
+          idx = st->async_inputs.front();
+          st->async_inputs.pop_front();
+        }
+        std::shared_lock<std::shared_mutex> ll(st->lifecycle_mu);
+        EXPECT_TRUE(st->looper != nullptr && st->started);
+        const int64_t pts = frame_no * 16667;
+        // Register pending BEFORE PostAndAwait(QueueInputBuffer) so an immediate
+        // async output event can never miss PTS lookup!
+        {
+          std::lock_guard<std::mutex> cl(st->cb_mu);
+          st->pending.emplace(pts, frame_no);
+        }
+        const int w = (frame_no <= 10) ? 960 : 1920;
+        const int h = (frame_no <= 10) ? 540 : 1080;
+        const int qrc = st->looper->PostAndAwait([st_raw = st.get(), idx, pts,
+                                                  frame_no, w, h]() {
+          // Emit FormatChanged (FIFO before Buffer) on first frame of each codec.
+          if (frame_no == 1 || frame_no == 11) {
+            {
+              std::lock_guard<std::mutex> cl(st_raw->cb_mu);
+              if (!st_raw->stopping) {
+                st_raw->async_outputs.push_back({true, -1, 0, w, h});
+              }
+            }
+            st_raw->wake->NotifyAsync();
+          }
+          // Emit OutputAvailable & recycle InputAvailable on the ALooper thread
+          // (even synchronously inside PostAndAwait to stress pending-before-queue!).
+          {
+            std::lock_guard<std::mutex> cl(st_raw->cb_mu);
+            if (!st_raw->stopping) {
+              st_raw->async_outputs.push_back({false, idx, pts, w, h});
+              st_raw->async_inputs.push_back(idx);
+              st_raw->input_cv.notify_one();
+            }
+          }
+          st_raw->wake->NotifyAsync();
+          return 0;
+        });
+        EXPECT_EQ(qrc, 0);
+        wake->NotifyInput();
+      }
+
+      const auto drain_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      while (rendered_frames.load(std::memory_order_acquire) < 100 &&
+             std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      EXPECT_EQ(rendered_frames.load(), 100);
+      EXPECT_EQ(rendered_1080p.load(), 90);
+      EXPECT_EQ(pts_misses.load(), 0);
+
+      // Clean shutdown without hanging DrainLoop or RenderThread.
+      std::shared_ptr<SimDecState> final_st;
+      {
+        std::lock_guard<std::mutex> l(state_owner_mu);
+        final_st = std::move(active);
+      }
+      wake->RequestStop();
+      drain_th.join();
+      {
+        std::lock_guard<std::mutex> l(rq_mu);
+        rq_stop = true;
+      }
+      rq_cv.notify_all();
+      render_th.join();
+      if (final_st) final_st->Stop();
+
+      const auto elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t_start)
+              .count();
+      EXPECT_LT(elapsed, 3000);
     }
   }
 }
