@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -28,7 +29,14 @@
 #include "runtime/privacy_session_policy.h"
 #include "runtime/remote_app_runtime.h"
 #include "runtime/trusted_devices.h"
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <Aclapi.h>
+#include <sddl.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #include "platform/macos/macos_vault_core.h"
@@ -1712,6 +1720,793 @@ bool TestWindowsCredentialCacheAndMissingPathStatus() {
   return ok;
 }
 
+bool TestWindowsPrivateFileLegacyAclPolicyAndDiagnostics() {
+  using namespace crossdesk::private_file;
+  namespace fs = std::filesystem;
+  bool ok = true;
+
+  auto make_protected_parent = []() {
+    WindowsSecuritySnapshot dir{};
+    dir.is_directory = true;
+    dir.is_reparse_point = false;
+    dir.number_of_links = 1;
+    dir.owner = WindowsOwnerKind::kCurrentUser;
+    dir.has_dacl = true;
+    dir.dacl_protected = true;
+    dir.aces = {
+        {WindowsAceType::kAccessAllowed, WindowsTrusteeKind::kCurrentUser,
+         kWindowsFileAllAccess,
+         static_cast<uint8_t>(windows_ace_flags::kObjectInherit |
+                              windows_ace_flags::kContainerInherit)},
+    };
+    return dir;
+  };
+
+  auto make_legacy_inherited_file = []() {
+    WindowsSecuritySnapshot file{};
+    file.is_directory = false;
+    file.is_reparse_point = false;
+    file.number_of_links = 1;
+    file.owner = WindowsOwnerKind::kBuiltinAdministrators;
+    file.has_dacl = true;
+    file.dacl_protected = false;
+    file.aces = {
+        {WindowsAceType::kAccessAllowed, WindowsTrusteeKind::kCurrentUser,
+         kWindowsFileAllAccess, windows_ace_flags::kInherited},
+    };
+    return file;
+  };
+
+  // 1. Valid legacy v1.7.13-39 -> v1.8.2 upgrade combination:
+  //    protected current-user-owned parent + Administrators-owned single-link
+  //    regular file inheriting current-user full-control ACE (INHERITED_ACE).
+  {
+    const auto parent = make_protected_parent();
+    const auto legacy_file = make_legacy_inherited_file();
+    const auto eval =
+        EvaluateWindowsPrivatePathPolicy(legacy_file, false, parent);
+    ok &= Expect(eval.allowed() && eval.needs_hardening() &&
+                     eval.verdict ==
+                         WindowsPrivatePathVerdict::
+                             kLegacyInheritedFromProtectedParent,
+                 "Issue #5 legacy admin-owned inherited file in protected current-user dir must be allowed and flagged for hardening");
+
+    // Parent directory with split FA (this folder) + OICI|IO GA (child objects)
+    // is also a valid protected current-user-only parent directory.
+    auto split_parent = make_protected_parent();
+    split_parent.aces = {
+        {WindowsAceType::kAccessAllowed, WindowsTrusteeKind::kCurrentUser,
+         kWindowsFileAllAccess, 0},
+        {WindowsAceType::kAccessAllowed, WindowsTrusteeKind::kCurrentUser,
+         kWindowsGenericAll,
+         static_cast<uint8_t>(windows_ace_flags::kObjectInherit |
+                              windows_ace_flags::kContainerInherit |
+                              windows_ace_flags::kInheritOnly)},
+    };
+    const auto eval_split =
+        EvaluateWindowsPrivatePathPolicy(legacy_file, false, split_parent);
+    ok &= Expect(eval_split.allowed() && eval_split.needs_hardening(),
+                 "protected current-user parent with split FA + OICI|IO GA ACEs must allow legacy transition");
+
+    // Existing protected Administrators-owned legacy file/dir stays accepted.
+    auto legacy_protected_file = legacy_file;
+    legacy_protected_file.dacl_protected = true;
+    legacy_protected_file.aces[0].flags = 0;
+    const auto eval_prot_file =
+        EvaluateWindowsPrivatePathPolicy(legacy_protected_file, false);
+    ok &= Expect(eval_prot_file.allowed() && !eval_prot_file.needs_hardening() &&
+                     eval_prot_file.verdict ==
+                         WindowsPrivatePathVerdict::kLegacyProtectedAdminOwner,
+                 "existing protected Administrators-owned file must remain accepted");
+
+    auto legacy_protected_dir = parent;
+    legacy_protected_dir.owner = WindowsOwnerKind::kBuiltinAdministrators;
+    const auto eval_prot_dir =
+        EvaluateWindowsPrivatePathPolicy(legacy_protected_dir, true);
+    ok &= Expect(eval_prot_dir.allowed() &&
+                     eval_prot_dir.verdict ==
+                         WindowsPrivatePathVerdict::kLegacyProtectedAdminOwner,
+                 "existing protected Administrators-owned directory must remain accepted");
+
+    // Post-hardening strict current-user file passes without needing hardening.
+    auto strict_file = legacy_protected_file;
+    strict_file.owner = WindowsOwnerKind::kCurrentUser;
+    const auto eval_strict =
+        EvaluateWindowsPrivatePathPolicy(strict_file, false);
+    ok &= Expect(eval_strict.allowed() && !eval_strict.needs_hardening() &&
+                     eval_strict.verdict ==
+                         WindowsPrivatePathVerdict::kStrictCurrentUser,
+                 "hardened current-user protected file must satisfy strict policy without re-hardening");
+  }
+
+  // 2. Unprotected or untrusted parent directory must be strictly rejected
+  //    and NEVER treated as missing.
+  {
+    const auto legacy_file = make_legacy_inherited_file();
+
+    // 2a. Missing parent snapshot.
+    const auto no_parent =
+        EvaluateWindowsPrivatePathPolicy(legacy_file, false, std::nullopt);
+    ok &= Expect(!no_parent.allowed() &&
+                     no_parent.verdict ==
+                         WindowsPrivatePathVerdict::kRejectInsecureParent &&
+                     no_parent.error_category() ==
+                         ErrorCategory::kPermissionOrOwnership,
+                 "legacy admin-owned inherited file without verified parent must be rejected");
+
+    // 2b. Unprotected parent (missing SE_DACL_PROTECTED).
+    auto unprotected_parent = make_protected_parent();
+    unprotected_parent.dacl_protected = false;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   unprotected_parent)
+                      .allowed(),
+                 "unprotected parent directory (no SE_DACL_PROTECTED) must be rejected");
+
+    // 2c. Parent owned by another user or Administrators.
+    auto foreign_owner_parent = make_protected_parent();
+    foreign_owner_parent.owner = WindowsOwnerKind::kOther;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   foreign_owner_parent)
+                      .allowed(),
+                 "parent directory owned by another user must be rejected");
+
+    auto admin_owner_parent = make_protected_parent();
+    admin_owner_parent.owner = WindowsOwnerKind::kBuiltinAdministrators;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   admin_owner_parent)
+                      .allowed(),
+                 "parent directory owned by Administrators must be rejected for inherited transition");
+
+    // 2d. Parent with shared Users/Everyone ACE, DENY ACE, NULL/empty DACL,
+    //     inherited ACE, reparse point, or non-directory type.
+    auto shared_parent = make_protected_parent();
+    shared_parent.aces.push_back(
+        {WindowsAceType::kAccessAllowed, WindowsTrusteeKind::kOther,
+         kWindowsFileAllAccess, 0});
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   shared_parent)
+                      .allowed(),
+                 "parent directory granting Users/Everyone access must be rejected");
+
+    auto deny_parent = make_protected_parent();
+    deny_parent.aces.push_back(
+        {WindowsAceType::kAccessDenied, WindowsTrusteeKind::kCurrentUser,
+         kWindowsFileAllAccess, 0});
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   deny_parent)
+                      .allowed(),
+                 "parent directory containing DENY ACE must be rejected");
+
+    auto null_dacl_parent = make_protected_parent();
+    null_dacl_parent.has_dacl = false;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   null_dacl_parent)
+                      .allowed(),
+                 "parent directory with NULL DACL must be rejected");
+
+    auto inherited_ace_parent = make_protected_parent();
+    inherited_ace_parent.aces[0].flags |= windows_ace_flags::kInherited;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   inherited_ace_parent)
+                      .allowed(),
+                 "parent directory containing inherited ACE must be rejected");
+
+    auto reparse_parent = make_protected_parent();
+    reparse_parent.is_reparse_point = true;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   reparse_parent)
+                      .allowed(),
+                 "reparse-point/junction parent directory must be rejected");
+
+    auto readonly_parent = make_protected_parent();
+    readonly_parent.aces[0].access_mask = 0x00120089u;  // FILE_GENERIC_READ only
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(legacy_file, false,
+                                                   readonly_parent)
+                      .allowed(),
+                 "parent directory without full current-user control must be rejected");
+
+    // Unprotected admin-owned directory itself must NEVER be allowed.
+    auto unprotected_admin_dir = make_protected_parent();
+    unprotected_admin_dir.owner = WindowsOwnerKind::kBuiltinAdministrators;
+    unprotected_admin_dir.dacl_protected = false;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(unprotected_admin_dir, true)
+                      .allowed(),
+                 "unprotected Administrators-owned directory must be strictly rejected");
+  }
+
+  // 3. Unsafe file attributes / ACLs must be strictly rejected even inside a
+  //    protected current-user parent directory.
+  {
+    const auto parent = make_protected_parent();
+
+    // 3a. Shared group / other user ACE on file.
+    auto shared_file = make_legacy_inherited_file();
+    shared_file.aces.push_back(
+        {WindowsAceType::kAccessAllowed, WindowsTrusteeKind::kOther,
+         0x00120089u, windows_ace_flags::kInherited});
+    const auto eval_shared =
+        EvaluateWindowsPrivatePathPolicy(shared_file, false, parent);
+    ok &= Expect(!eval_shared.allowed() &&
+                     eval_shared.verdict ==
+                         WindowsPrivatePathVerdict::kRejectUnsafeAcl &&
+                     eval_shared.error_category() ==
+                         ErrorCategory::kPermissionOrOwnership,
+                 "file with foreign/Users/Everyone ACE must be rejected");
+
+    // 3b. DENY ACE or unknown ACE type on file.
+    auto deny_file = make_legacy_inherited_file();
+    deny_file.aces.push_back(
+        {WindowsAceType::kAccessDenied, WindowsTrusteeKind::kCurrentUser,
+         kWindowsFileAllAccess, 0});
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(deny_file, false, parent)
+                      .allowed(),
+                 "file containing DENY ACE must be rejected");
+
+    auto unknown_ace_file = make_legacy_inherited_file();
+    unknown_ace_file.aces.push_back(
+        {WindowsAceType::kOther, WindowsTrusteeKind::kCurrentUser,
+         kWindowsFileAllAccess, 0});
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(unknown_ace_file, false, parent)
+                      .allowed(),
+                 "file containing unknown ACE type must be rejected");
+
+    // 3c. Disallowed ACE flags (OBJECT_INHERIT, CONTAINER_INHERIT,
+    //     NO_PROPAGATE_INHERIT, INHERIT_ONLY) and contradictory protected+inherited.
+    for (uint8_t bad_flag : {windows_ace_flags::kObjectInherit,
+                             windows_ace_flags::kContainerInherit,
+                             windows_ace_flags::kNoPropagateInherit,
+                             windows_ace_flags::kInheritOnly}) {
+      auto bad_flag_file = make_legacy_inherited_file();
+      bad_flag_file.aces[0].flags =
+          static_cast<uint8_t>(windows_ace_flags::kInherited | bad_flag);
+      const auto eval_flag =
+          EvaluateWindowsPrivatePathPolicy(bad_flag_file, false, parent);
+      ok &= Expect(!eval_flag.allowed() &&
+                       eval_flag.verdict ==
+                           WindowsPrivatePathVerdict::kRejectUnsafeAcl,
+                   "file with OBJECT_INHERIT/CONTAINER_INHERIT/NO_PROPAGATE/INHERIT_ONLY ACE flag must be rejected");
+    }
+    auto contradictory_file = make_legacy_inherited_file();
+    contradictory_file.dacl_protected = true;
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(contradictory_file, false,
+                                                   parent)
+                      .allowed(),
+                 "contradictory protected DACL with INHERITED_ACE must be rejected");
+
+    // 3d. NULL DACL and empty DACL.
+    auto null_dacl_file = make_legacy_inherited_file();
+    null_dacl_file.has_dacl = false;
+    const auto eval_null_dacl =
+        EvaluateWindowsPrivatePathPolicy(null_dacl_file, false, parent);
+    ok &= Expect(!eval_null_dacl.allowed() &&
+                     eval_null_dacl.verdict ==
+                         WindowsPrivatePathVerdict::kRejectNullOrEmptyDacl,
+                 "file with NULL DACL must be rejected");
+
+    auto empty_dacl_file = make_legacy_inherited_file();
+    empty_dacl_file.aces.clear();
+    ok &= Expect(!EvaluateWindowsPrivatePathPolicy(empty_dacl_file, false, parent)
+                      .allowed(),
+                 "file with empty DACL must be rejected");
+
+    // 3e. Reparse point / symlink, unexpected directory type, multiple hard links,
+    //     and untrusted owner.
+    auto reparse_file = make_legacy_inherited_file();
+    reparse_file.is_reparse_point = true;
+    const auto eval_reparse =
+        EvaluateWindowsPrivatePathPolicy(reparse_file, false, parent);
+    ok &= Expect(!eval_reparse.allowed() &&
+                     eval_reparse.verdict ==
+                         WindowsPrivatePathVerdict::kRejectReparsePoint &&
+                     eval_reparse.error_category() ==
+                         ErrorCategory::kReparsePointOrType,
+                 "reparse-point file must be rejected with kReparsePointOrType");
+
+    auto dir_as_file = make_legacy_inherited_file();
+    dir_as_file.is_directory = true;
+    const auto eval_dir_as_file =
+        EvaluateWindowsPrivatePathPolicy(dir_as_file, false, parent);
+    ok &= Expect(!eval_dir_as_file.allowed() &&
+                     eval_dir_as_file.verdict ==
+                         WindowsPrivatePathVerdict::kRejectUnexpectedType &&
+                     eval_dir_as_file.error_category() ==
+                         ErrorCategory::kReparsePointOrType,
+                 "directory opened as private file must be rejected with kReparsePointOrType");
+
+    auto hardlink_file = make_legacy_inherited_file();
+    hardlink_file.number_of_links = 2;
+    const auto eval_hardlink =
+        EvaluateWindowsPrivatePathPolicy(hardlink_file, false, parent);
+    ok &= Expect(!eval_hardlink.allowed() &&
+                     eval_hardlink.verdict ==
+                         WindowsPrivatePathVerdict::kRejectMultipleLinks &&
+                     eval_hardlink.error_category() == ErrorCategory::kHardLink,
+                 "file with nNumberOfLinks > 1 must be rejected with kHardLink");
+
+    auto foreign_file = make_legacy_inherited_file();
+    foreign_file.owner = WindowsOwnerKind::kOther;
+    const auto eval_foreign =
+        EvaluateWindowsPrivatePathPolicy(foreign_file, false, parent);
+    ok &= Expect(!eval_foreign.allowed() &&
+                     eval_foreign.verdict ==
+                         WindowsPrivatePathVerdict::kRejectUntrustedOwner,
+                 "file owned by foreign user must be rejected");
+  }
+
+  // 4. End-to-end upgrade hardening & fail-closed cache pipeline simulation
+  //    (verifies hardening rewrite to strict current-user + SE_DACL_PROTECTED,
+  //     cleanup of legacy v2/v1, and strict non-missing rejection on bad ACL).
+  {
+    struct VirtualFile {
+      WindowsSecuritySnapshot security;
+      std::string payload;
+    };
+    const auto parent = make_protected_parent();
+    const auto enoent_ec =
+        std::make_error_code(std::errc::no_such_file_or_directory);
+
+    auto run_upgrade = [&](std::unordered_map<std::string, VirtualFile>& store,
+                           const WindowsSecuritySnapshot& dir_security,
+                           bool& hardened_rewritten,
+                           CredentialLoadFailureKind& failure_kind,
+                           std::string& failure_summary) -> bool {
+      hardened_rewritten = false;
+      failure_kind = CredentialLoadFailureKind::kOther;
+      failure_summary.clear();
+
+      auto stat_fn = [&](const fs::path& p,
+                         std::error_code& ec) -> fs::file_status {
+        const auto it = store.find(p.filename().string());
+        if (it == store.end()) {
+          ec = enoent_ec;
+          return fs::file_status(fs::file_type::not_found);
+        }
+        ec.clear();
+        return fs::file_status(it->second.security.is_reparse_point
+                                   ? fs::file_type::symlink
+                                   : (it->second.security.is_directory
+                                          ? fs::file_type::directory
+                                          : fs::file_type::regular));
+      };
+      auto read_fn = [&](const fs::path& p,
+                         bool* needs_hardening) -> std::string {
+        const auto it = store.find(p.filename().string());
+        if (it == store.end()) {
+          throw std::system_error(enoent_ec, "Cannot open private path");
+        }
+        auto eval = EvaluateWindowsPrivatePathPolicy(it->second.security, false,
+                                                     std::nullopt);
+        if (eval.verdict == WindowsPrivatePathVerdict::kRejectInsecureParent) {
+          eval = EvaluateWindowsPrivatePathPolicy(it->second.security, false,
+                                                  dir_security);
+        }
+        if (!eval.allowed()) {
+          throw PrivateFileError(eval.error_category(), eval.reason());
+        }
+        if (needs_hardening) {
+          *needs_hardening = eval.needs_hardening();
+        }
+        return it->second.payload;
+      };
+
+      const fs::path cache_dir("sim_cache");
+      try {
+        std::string raw;
+        bool acl_needs_hardening = false;
+        if (ReadPrivateCacheIfPresent(cache_dir / "secure_cache_v3.enc", raw,
+                                      &acl_needs_hardening, stat_fn, read_fn)) {
+          const bool is_dpapi = raw.rfind("DPAPI:V3:", 0) == 0;
+          const bool is_plain_v3 = raw.rfind("V3:", 0) == 0;
+          if (is_dpapi || is_plain_v3) {
+            if (acl_needs_hardening || !is_dpapi) {
+              WindowsSecuritySnapshot strict{};
+              strict.is_directory = false;
+              strict.is_reparse_point = false;
+              strict.number_of_links = 1;
+              strict.owner = WindowsOwnerKind::kCurrentUser;
+              strict.has_dacl = true;
+              strict.dacl_protected = true;
+              strict.aces = {{WindowsAceType::kAccessAllowed,
+                              WindowsTrusteeKind::kCurrentUser,
+                              kWindowsFileAllAccess, 0}};
+              store["secure_cache_v3.enc"] = {
+                  strict, is_dpapi ? raw : ("DPAPI:" + raw)};
+              store.erase("secure_cache_v2.enc");
+              store.erase("secure_cache.enc");
+              hardened_rewritten = true;
+            }
+            return true;
+          }
+        }
+        if (HasAnyExistingCacheFile(cache_dir, stat_fn)) {
+          throw CacheDataError(
+              "Existing Windows credential cache is corrupted or cannot be decrypted; existing data was kept");
+        }
+        return false;
+      } catch (const std::exception& e) {
+        failure_kind = ClassifyCredentialLoadException(e);
+        failure_summary = FormatCredentialLoadFailureSummary(e);
+        return false;
+      }
+    };
+
+    // 4a. Valid v1.7.13-39 upgrade: reads legacy v3, hardens in place, removes v2/v1.
+    std::unordered_map<std::string, VirtualFile> legacy_store;
+    const std::string secret_marker = "987654321@SuperSecretPwd";
+    legacy_store["secure_cache_v3.enc"] = {make_legacy_inherited_file(),
+                                           "V3:" + secret_marker};
+    legacy_store["secure_cache_v2.enc"] = {make_legacy_inherited_file(),
+                                           "V2:" + secret_marker};
+    legacy_store["secure_cache.enc"] = {make_legacy_inherited_file(),
+                                        "V1:" + secret_marker};
+    bool rewritten = false;
+    CredentialLoadFailureKind kind = CredentialLoadFailureKind::kOther;
+    std::string summary;
+    ok &= Expect(run_upgrade(legacy_store, parent, rewritten, kind, summary) &&
+                     rewritten,
+                 "legacy v3 in protected parent must load and trigger atomic hardening rewrite");
+    ok &= Expect(legacy_store.count("secure_cache_v3.enc") == 1 &&
+                     legacy_store.count("secure_cache_v2.enc") == 0 &&
+                     legacy_store.count("secure_cache.enc") == 0,
+                 "hardening rewrite must preserve v3 and clean up legacy v2/v1 files");
+    const auto post_eval = EvaluateWindowsPrivatePathPolicy(
+        legacy_store["secure_cache_v3.enc"].security, false);
+    ok &= Expect(post_eval.verdict ==
+                         WindowsPrivatePathVerdict::kStrictCurrentUser &&
+                     !post_eval.needs_hardening(),
+                 "rewritten v3 file must satisfy strict current-user + SE_DACL_PROTECTED policy");
+
+    // Subsequent launch does not re-trigger hardening.
+    bool second_rewrite = true;
+    ok &= Expect(
+        run_upgrade(legacy_store, parent, second_rewrite, kind, summary) &&
+            !second_rewrite,
+        "subsequent load after hardening must pass strictly without rewriting again");
+
+    // 4b. Unprotected parent: strictly rejected with kPermissionOrOwnership,
+    //     original files preserved untouched (never treated as missing).
+    std::unordered_map<std::string, VirtualFile> bad_parent_store;
+    bad_parent_store["secure_cache_v3.enc"] = {make_legacy_inherited_file(),
+                                               "V3:" + secret_marker};
+    auto unprotected_parent = parent;
+    unprotected_parent.dacl_protected = false;
+    ok &= Expect(!run_upgrade(bad_parent_store, unprotected_parent, rewritten,
+                              kind, summary) &&
+                     !rewritten &&
+                     kind == CredentialLoadFailureKind::kPermissionOrOwnership &&
+                     summary.find("permission_or_ownership_rejected") !=
+                         std::string::npos &&
+                     summary.find(secret_marker) == std::string::npos,
+                 "unprotected parent must fail with permission_or_ownership_rejected without leaking secrets");
+    ok &= Expect(bad_parent_store.count("secure_cache_v3.enc") == 1 &&
+                     bad_parent_store["secure_cache_v3.enc"].payload ==
+                         "V3:" + secret_marker,
+                 "rejected legacy cache file must remain intact and never be overwritten");
+
+    // 4c. Corrupted ciphertext/payload produces distinct kCacheDataCorrupted
+    //     classification separate from ACL/ownership denial, without leaking secrets.
+    std::unordered_map<std::string, VirtualFile> corrupt_store;
+    auto strict_security = make_legacy_inherited_file();
+    strict_security.owner = WindowsOwnerKind::kCurrentUser;
+    strict_security.dacl_protected = true;
+    strict_security.aces[0].flags = 0;
+    corrupt_store["secure_cache_v3.enc"] = {strict_security,
+                                            "CORRUPT:" + secret_marker};
+    CredentialLoadFailureKind corrupt_kind = CredentialLoadFailureKind::kOther;
+    std::string corrupt_summary;
+    ok &= Expect(!run_upgrade(corrupt_store, parent, rewritten, corrupt_kind,
+                              corrupt_summary) &&
+                     corrupt_kind ==
+                         CredentialLoadFailureKind::kCacheDataCorrupted &&
+                     corrupt_kind != kind &&
+                     corrupt_summary.find("cache_data_corrupted") !=
+                         std::string::npos &&
+                     corrupt_summary.find(secret_marker) == std::string::npos,
+                 "corrupt cache payload must produce distinct cache_data_corrupted classification without leaking secrets");
+  }
+
+  // 5. Explicit error-classification diagnostics matrix across all categories.
+  {
+    const PrivateFileError perm_err(
+        ErrorCategory::kPermissionOrOwnership,
+        "private file security check rejected untrusted owner");
+    const PrivateFileError reparse_err(
+        ErrorCategory::kReparsePointOrType,
+        "private path security check rejected reparse point or symlink");
+    const PrivateFileError link_err(
+        ErrorCategory::kHardLink,
+        "private file security check rejected file with multiple hard links");
+    const CacheDataError data_err(
+        "Existing Windows credential cache is corrupted or cannot be decrypted");
+    const std::system_error io_err(
+        std::make_error_code(std::errc::permission_denied),
+        "Cannot open private path");
+
+    ok &= Expect(ClassifyCredentialLoadException(perm_err) ==
+                         CredentialLoadFailureKind::kPermissionOrOwnership &&
+                     ClassifyCredentialLoadException(reparse_err) ==
+                         CredentialLoadFailureKind::kReparsePointOrType &&
+                     ClassifyCredentialLoadException(link_err) ==
+                         CredentialLoadFailureKind::kHardLink &&
+                     ClassifyCredentialLoadException(data_err) ==
+                         CredentialLoadFailureKind::kCacheDataCorrupted &&
+                     ClassifyCredentialLoadException(io_err) ==
+                         CredentialLoadFailureKind::kSystemIo,
+                 "ClassifyCredentialLoadException must map every failure class distinctly");
+    ok &= Expect(
+        FormatCredentialLoadFailureSummary(perm_err).find(
+            "[permission_or_ownership_rejected]:") == 0 &&
+            FormatCredentialLoadFailureSummary(reparse_err).find(
+                "[reparse_point_or_type_rejected]:") == 0 &&
+            FormatCredentialLoadFailureSummary(link_err).find(
+                "[hard_link_rejected]:") == 0 &&
+            FormatCredentialLoadFailureSummary(data_err).find(
+                "[cache_data_corrupted]:") == 0 &&
+            FormatCredentialLoadFailureSummary(io_err).find(
+                "[system_io_error]:") == 0,
+        "FormatCredentialLoadFailureSummary must emit distinct machine-parseable category tags");
+  }
+
+  // 6. Real filesystem integration tests for private_file::Read / Write.
+#if defined(_WIN32)
+  {
+    std::error_code ec;
+    const fs::path root =
+        fs::temp_directory_path() / "crossdeck-win-legacy-acl-test";
+    fs::remove_all(root, ec);
+    EnsureDirectory(root, true);
+    const fs::path cache_dir = root / "cache";
+    EnsureDirectory(cache_dir, true);
+
+    // Retrieve current user SID string for real Win32 DACL construction.
+    HANDLE raw_token = nullptr;
+    ok &= Expect(
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token) != FALSE,
+        "Windows test must open process token");
+    std::unique_ptr<void, decltype(&CloseHandle)> token(raw_token, CloseHandle);
+    DWORD token_size = 0;
+    GetTokenInformation(token.get(), TokenUser, nullptr, 0, &token_size);
+    std::vector<unsigned char> token_buf(token_size);
+    ok &= Expect(GetTokenInformation(token.get(), TokenUser, token_buf.data(),
+                                     token_size, &token_size) != FALSE,
+                 "Windows test must query TokenUser");
+    PSID user_sid = reinterpret_cast<TOKEN_USER*>(token_buf.data())->User.Sid;
+    LPWSTR raw_sid_str = nullptr;
+    ok &= Expect(ConvertSidToStringSidW(user_sid, &raw_sid_str) != FALSE,
+                 "Windows test must format user SID");
+    std::unique_ptr<void, decltype(&LocalFree)> sid_str_guard(raw_sid_str,
+                                                              LocalFree);
+    const std::wstring user_sid_str(raw_sid_str);
+
+    // 6a. Hardlink rejection (nNumberOfLinks > 1).
+    {
+      const fs::path target = cache_dir / "hardlink_src.enc";
+      const fs::path alias = cache_dir / "hardlink_alias.enc";
+      Write(target, "single-link-payload");
+      if (CreateHardLinkW(alias.c_str(), target.c_str(), nullptr) != FALSE) {
+        bool threw_hardlink = false;
+        try {
+          (void)Read(target);
+        } catch (const PrivateFileError& err) {
+          threw_hardlink = (err.category() == ErrorCategory::kHardLink);
+        }
+        ok &= Expect(threw_hardlink,
+                     "Windows real hardlink (nNumberOfLinks > 1) must be rejected with kHardLink");
+        fs::remove(alias, ec);
+      }
+      fs::remove(target, ec);
+    }
+
+    // 6b. Shared Everyone ACE and NULL DACL rejection on real file.
+    {
+      const fs::path shared_file = cache_dir / "shared_ace.enc";
+      Write(shared_file, "keep-me-intact");
+      const std::wstring shared_sddl =
+          L"D:P(A;;FA;;;" + user_sid_str + L")(A;;FR;;;WD)";
+      PSECURITY_DESCRIPTOR raw_sd = nullptr;
+      if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+              shared_sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr) != FALSE) {
+        std::unique_ptr<void, decltype(&LocalFree)> sd_guard(raw_sd, LocalFree);
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL dacl = nullptr;
+        if (GetSecurityDescriptorDacl(raw_sd, &present, &dacl, &defaulted) !=
+                FALSE &&
+            present != FALSE) {
+          std::wstring shared_path = shared_file.wstring();
+          SetNamedSecurityInfoW(
+              shared_path.data(), SE_FILE_OBJECT,
+              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+              nullptr, nullptr, dacl, nullptr);
+          bool threw_perm = false;
+          try {
+            (void)Read(shared_file);
+          } catch (const PrivateFileError& err) {
+            threw_perm =
+                (err.category() == ErrorCategory::kPermissionOrOwnership);
+          }
+          ok &= Expect(threw_perm && fs::exists(shared_file, ec),
+                       "Windows file with Everyone ACE must be rejected with kPermissionOrOwnership and preserved");
+        }
+      }
+      // Also test NULL DACL rejection.
+      std::wstring shared_null_path = shared_file.wstring();
+      if (SetNamedSecurityInfoW(
+              shared_null_path.data(), SE_FILE_OBJECT,
+              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+              nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+        bool threw_null_dacl = false;
+        try {
+          (void)Read(shared_file);
+        } catch (const PrivateFileError& err) {
+          threw_null_dacl =
+              (err.category() == ErrorCategory::kPermissionOrOwnership);
+        }
+        ok &= Expect(threw_null_dacl,
+                     "Windows file with NULL DACL must be rejected with kPermissionOrOwnership");
+      }
+      fs::remove(shared_file, ec);
+    }
+
+    // 6c. Real Issue #5 legacy upgrade ACL test (when running elevated so
+    //     SetNamedSecurityInfoW can assign BUILTIN\Administrators as owner).
+    {
+      BYTE admin_sid_buf[SECURITY_MAX_SID_SIZE]{};
+      DWORD admin_sid_size = sizeof(admin_sid_buf);
+      if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid_buf,
+                             &admin_sid_size) != FALSE) {
+        const fs::path v3_file = cache_dir / "secure_cache_v3.enc";
+        const fs::path v2_file = cache_dir / "secure_cache_v2.enc";
+        const fs::path v1_file = cache_dir / "secure_cache.enc";
+        {
+          std::ofstream f3(v3_file, std::ios::binary);
+          f3 << "LEGACY-V3-DATA";
+          std::ofstream f2(v2_file, std::ios::binary);
+          f2 << "LEGACY-V2-DATA";
+          std::ofstream f1(v1_file, std::ios::binary);
+          f1 << "LEGACY-V1-DATA";
+        }
+        // Set Administrators owner + unprotected DACL inheriting protected
+        // current-user parent ACE (reproducing v1.7.13-39 elevated _wfopen).
+        ACL empty_acl{};
+        InitializeAcl(&empty_acl, sizeof(empty_acl), ACL_REVISION);
+        std::wstring v3_path_buf = v3_file.wstring();
+        const DWORD set_err = SetNamedSecurityInfoW(
+            v3_path_buf.data(), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                UNPROTECTED_DACL_SECURITY_INFORMATION,
+            admin_sid_buf, nullptr, &empty_acl, nullptr);
+        if (set_err == ERROR_SUCCESS) {
+          bool needs_hardening = false;
+          const std::string loaded = Read(v3_file, &needs_hardening);
+          ok &= Expect(loaded == "LEGACY-V3-DATA" && needs_hardening,
+                       "Windows real legacy Administrators-owned inherited file in protected parent must read and flag needs_hardening");
+
+          // Verify unprotected parent rejects the exact same legacy file even
+          // when the file's own DACL only contains the current user's inherited ACE.
+          const fs::path unprotected_dir = root / "unprotected_cache";
+          fs::create_directories(unprotected_dir, ec);
+          const fs::path bad_v3 = unprotected_dir / "secure_cache_v3.enc";
+          {
+            std::ofstream fb(bad_v3, std::ios::binary);
+            fb << "UNPROTECTED-PARENT-DATA";
+          }
+          // root is protected current-user-only, so setting UNPROTECTED DACL on
+          // unprotected_dir makes unprotected_dir inherit only current-user FA
+          // while lacking SE_DACL_PROTECTED itself.
+          std::wstring unprot_dir_buf = unprotected_dir.wstring();
+          std::wstring bad_v3_buf = bad_v3.wstring();
+          if (SetNamedSecurityInfoW(
+                  unprot_dir_buf.data(), SE_FILE_OBJECT,
+                  DACL_SECURITY_INFORMATION |
+                      UNPROTECTED_DACL_SECURITY_INFORMATION,
+                  nullptr, nullptr, &empty_acl, nullptr) == ERROR_SUCCESS &&
+              SetNamedSecurityInfoW(
+                  bad_v3_buf.data(), SE_FILE_OBJECT,
+                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+                      UNPROTECTED_DACL_SECURITY_INFORMATION,
+                  admin_sid_buf, nullptr, &empty_acl, nullptr) == ERROR_SUCCESS) {
+            bool rejected_unprot = false;
+            try {
+              (void)Read(bad_v3);
+            } catch (const PrivateFileError& err) {
+              rejected_unprot =
+                  (err.category() == ErrorCategory::kPermissionOrOwnership);
+            }
+            ok &= Expect(rejected_unprot && fs::exists(bad_v3, ec),
+                         "Windows real legacy file in unprotected parent must be rejected with kPermissionOrOwnership");
+          }
+
+          // Now harden v3_file in place via private_file::Write and remove v2/v1.
+          Write(v3_file, "HARDENED-V3-DATA");
+          fs::remove(v2_file, ec);
+          fs::remove(v1_file, ec);
+
+          bool after_hardening = true;
+          const std::string reloaded = Read(v3_file, &after_hardening);
+          ok &= Expect(reloaded == "HARDENED-V3-DATA" && !after_hardening &&
+                           !fs::exists(v2_file, ec) && !fs::exists(v1_file, ec),
+                       "Windows hardened rewrite must clear needs_hardening and remove legacy v2/v1");
+
+          // Inspect real Win32 security descriptor of rewritten v3_file.
+          PSID new_owner = nullptr;
+          PSECURITY_DESCRIPTOR new_sd = nullptr;
+          if (GetNamedSecurityInfoW(
+                  v3_file.c_str(), SE_FILE_OBJECT,
+                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                  &new_owner, nullptr, nullptr, nullptr,
+                  &new_sd) == ERROR_SUCCESS &&
+              new_sd != nullptr) {
+            std::unique_ptr<void, decltype(&LocalFree)> new_sd_guard(new_sd,
+                                                                     LocalFree);
+            SECURITY_DESCRIPTOR_CONTROL ctrl{};
+            DWORD rev = 0;
+            const bool ctrl_ok =
+                GetSecurityDescriptorControl(new_sd, &ctrl, &rev) != FALSE;
+            ok &= Expect(new_owner != nullptr &&
+                             EqualSid(new_owner, user_sid) != FALSE && ctrl_ok &&
+                             (ctrl & SE_DACL_PROTECTED) != 0,
+                         "Windows hardened v3 file must be owned by current user with SE_DACL_PROTECTED");
+          } else {
+            ok &= Expect(false, "GetNamedSecurityInfoW must succeed on hardened v3 file");
+          }
+        }
+      }
+    }
+
+    fs::remove_all(root, ec);
+  }
+#else
+  {
+    std::error_code ec;
+    const fs::path root =
+        fs::temp_directory_path() / "crossdeck-posix-private-file-diag-test";
+    fs::remove_all(root, ec);
+    EnsureDirectory(root, true);
+
+    const fs::path good_file = root / "secure_cache_v3.enc";
+    Write(good_file, "posix-strict-data");
+    bool needs_hardening = true;
+    ok &= Expect(Read(good_file, &needs_hardening) == "posix-strict-data" &&
+                     !needs_hardening,
+                 "POSIX private_file Write/Read roundtrip must succeed with needs_hardening=false");
+
+    // Permissive mode 0644 -> kPermissionOrOwnership.
+    ok &= Expect(chmod(good_file.c_str(), 0644) == 0, "chmod 0644 for test");
+    bool caught_perm = false;
+    try {
+      (void)Read(good_file);
+    } catch (const PrivateFileError& err) {
+      caught_perm =
+          (err.category() == ErrorCategory::kPermissionOrOwnership &&
+           ClassifyCredentialLoadException(err) ==
+               CredentialLoadFailureKind::kPermissionOrOwnership);
+    }
+    ok &= Expect(caught_perm,
+                 "POSIX 0644 private file must throw PrivateFileError(kPermissionOrOwnership)");
+
+    // Symlink -> kReparsePointOrType.
+    const fs::path link_file = root / "symlink_cache.enc";
+    fs::create_symlink(good_file, link_file, ec);
+    bool caught_symlink = false;
+    try {
+      (void)Read(link_file);
+    } catch (const PrivateFileError& err) {
+      caught_symlink =
+          (err.category() == ErrorCategory::kReparsePointOrType &&
+           ClassifyCredentialLoadException(err) ==
+               CredentialLoadFailureKind::kReparsePointOrType);
+    }
+    ok &= Expect(caught_symlink,
+                 "POSIX symlink private file must throw PrivateFileError(kReparsePointOrType)");
+
+    fs::remove_all(root, ec);
+  }
+#endif
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1726,6 +2521,7 @@ int main() {
   ok &= TestGalleryWindowStateResizableMainWindow();
   ok &= TestRemoteAppRuntimeSecurityPolicy();
   ok &= TestWindowsCredentialCacheAndMissingPathStatus();
+  ok &= TestWindowsPrivateFileLegacyAclPolicyAndDiagnostics();
 #if !defined(_WIN32)
   ok &= TestMacOsVaultHardeningAndIssue5Recovery();
 #endif

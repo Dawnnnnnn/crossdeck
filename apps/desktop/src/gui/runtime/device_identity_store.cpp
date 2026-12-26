@@ -71,13 +71,17 @@ void Validate(const nlohmann::json& document) {
   Require(document.is_object() && document.at("version") == 1);
 }
 
-std::optional<nlohmann::json> ReadLocked(const std::filesystem::path& directory) {
+std::optional<nlohmann::json> ReadLocked(const std::filesystem::path& directory,
+                                         bool* needs_hardening = nullptr) {
+  if (needs_hardening) {
+    *needs_hardening = false;
+  }
   const auto path = directory / "identity.json";
   if (private_file::IsPathMissingOrThrow(
           path, "Cannot inspect device identity store")) {
     return std::nullopt;
   }
-  PrivateText text{private_file::Read(path)};
+  PrivateText text{private_file::Read(path, needs_hardening)};
   auto saved = nlohmann::json::parse(text.value, nullptr, false);
   Require(!saved.is_discarded());
   Validate(saved);
@@ -95,14 +99,15 @@ void Update(const std::filesystem::path& directory,
             const std::function<void(nlohmann::json&, bool)>& update) {
   private_file::EnsureDirectory(directory, true);
   StoreLock lock(directory / "identity.json.lock");
-  auto previous = ReadLocked(directory);
+  bool identity_needs_hardening = false;
+  auto previous = ReadLocked(directory, &identity_needs_hardening);
   auto saved = previous ? std::move(*previous) : nlohmann::json{{"version", 1}};
   PrivateText before{saved.dump()};
   update(saved, previous.has_value());
   Validate(saved);
   PrivateText after{saved.dump()};
   Require(after.value.size() <= 64 * 1024);
-  if (!previous || before.value != after.value)
+  if (!previous || before.value != after.value || identity_needs_hardening)
     private_file::Write(directory / "identity.json", after.value);
 }
 

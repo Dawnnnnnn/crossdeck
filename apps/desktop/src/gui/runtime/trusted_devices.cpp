@@ -64,8 +64,9 @@ TrustedDevices::TrustedDevices(const std::filesystem::path& directory,
   Require(exists || !require_existing,
           "Trusted device list is missing while restrictions are enabled; restore the original configuration");
   PrivateText legacy_key;
+  bool devices_needs_hardening = false;
   if (exists) {
-    PrivateText text{private_file::Read(path_)};
+    PrivateText text{private_file::Read(path_, &devices_needs_hardening)};
     auto saved = nlohmann::json::parse(text.value, nullptr, false);
     Require(!saved.is_discarded());
     const bool legacy = saved.at("version") == 1;
@@ -134,7 +135,7 @@ TrustedDevices::TrustedDevices(const std::filesystem::path& directory,
   public_key_ = Hex(public_key.data(), public_key.size());
   // The identity update is durable before removing the legacy secret. If this
   // write fails, reopening can safely retry with the same key and device list.
-  if (!exists || !legacy_key.value.empty()) Save(devices_);
+  if (!exists || !legacy_key.value.empty() || devices_needs_hardening) Save(devices_);
   if (!exists) {
     device_identity_store::Update(directory, [](nlohmann::json& identity, bool present) {
       Require(present && identity.contains("trust_private_key"),

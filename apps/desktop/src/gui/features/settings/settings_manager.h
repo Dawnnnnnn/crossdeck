@@ -90,7 +90,8 @@ private:
   bool BindLocked(const std::string& key, const std::string& identity, bool reuse);
   std::string IdentityLocked(const std::string& key) const;
   ServerIdentities identities_;
-  bool ReadV3Locked(bool* upgraded_from_legacy = nullptr);
+  bool ReadV3Locked(bool* upgraded_from_legacy = nullptr,
+                    bool* acl_needs_hardening = nullptr);
   bool ReadV2Locked();
   void ActivateIdentity(const char *identity, bool self_hosted);
 

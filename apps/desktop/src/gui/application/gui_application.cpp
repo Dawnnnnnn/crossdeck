@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "common/build_flavor.h"
+#include "common/private_file.h"
 #include "config_center/function_shortcuts.h"
 #include "config_center/video_quality_preset.h"
 #include "crossdesk_ui.h"
@@ -3147,13 +3148,33 @@ void GuiApplication::InitializeLogger() { InitLogger(exec_log_path_); }
 bool GuiApplication::InitializeSettings() {
   try {
     settings_.Load();
+  } catch (const private_file::PrivateFileError& error) {
+    LOG_ERROR(
+        "Cannot read device identities in '{}' {}. Existing credentials were preserved.",
+        cache_path_, private_file::FormatCredentialLoadFailureSummary(error));
+    return false;
+  } catch (const private_file::CacheDataError& error) {
+    LOG_ERROR(
+        "Cannot decode device identities in '{}' {}. Existing credentials were preserved.",
+        cache_path_, private_file::FormatCredentialLoadFailureSummary(error));
+    return false;
   } catch (const std::system_error& error) {
-    LOG_ERROR("Cannot initialize device identities in '{}': {} ({})",
-              cache_path_, error.what(), error.code().value());
+    LOG_ERROR(
+        "Cannot initialize device identities in '{}' [{}]: {} ({}). Existing credentials were preserved.",
+        cache_path_,
+        private_file::CredentialLoadFailureKindName(
+            private_file::CredentialLoadFailureKind::kSystemIo),
+        error.what(), error.code().value());
+    return false;
+  } catch (const std::exception& error) {
+    LOG_ERROR(
+        "Cannot read or initialize device identities in '{}' {}. Existing credentials were preserved.",
+        cache_path_, private_file::FormatCredentialLoadFailureSummary(error));
     return false;
   } catch (...) {
-    LOG_ERROR("Cannot read or initialize device identities in '{}'. Existing credentials were preserved.",
-              cache_path_);
+    LOG_ERROR(
+        "Cannot read or initialize device identities in '{}' [unknown_error]. Existing credentials were preserved.",
+        cache_path_);
     return false;
   }
   settings_.UpgradeHistory();

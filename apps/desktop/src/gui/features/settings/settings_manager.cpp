@@ -60,8 +60,10 @@ bool ProtectCachePayloadWindows(const void *data, size_t size,
 }
 
 bool UnprotectCachePayloadWindows(const std::string &raw, void *out,
-                                  size_t expected_size, bool *was_dpapi) {
+                                  size_t expected_size, bool *was_dpapi,
+                                  const char **failure_reason = nullptr) {
   if (was_dpapi) *was_dpapi = false;
+  if (failure_reason) *failure_reason = nullptr;
   if (raw.size() > sizeof(kDpapiCacheMagic) &&
       std::memcmp(raw.data(), kDpapiCacheMagic, sizeof(kDpapiCacheMagic)) == 0) {
     if (was_dpapi) *was_dpapi = true;
@@ -72,11 +74,14 @@ bool UnprotectCachePayloadWindows(const std::string &raw, void *out,
     DATA_BLOB output{};
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
                             CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+      if (failure_reason) *failure_reason = "DPAPI decryption failed";
       return false;
     }
     const bool ok = output.cbData == expected_size;
     if (ok) {
       std::memcpy(out, output.pbData, expected_size);
+    } else if (failure_reason) {
+      *failure_reason = "decrypted cache payload size mismatch";
     }
     SecureZeroMemory(output.pbData, output.cbData);
     LocalFree(output.pbData);
@@ -86,17 +91,21 @@ bool UnprotectCachePayloadWindows(const std::string &raw, void *out,
     std::memcpy(out, raw.data(), expected_size);
     return true;
   }
+  if (failure_reason) *failure_reason = "unexpected cache payload size";
   return false;
 }
 
 bool ReadWindowsPrivateCache(const std::filesystem::path &path,
-                             std::string &content) {
+                             std::string &content,
+                             bool *needs_hardening = nullptr) {
   return private_file::ReadPrivateCacheIfPresent(
-      path, content,
+      path, content, needs_hardening,
       [](const std::filesystem::path &p, std::error_code &ec) {
         return std::filesystem::symlink_status(p, ec);
       },
-      [](const std::filesystem::path &p) { return private_file::Read(p); });
+      [](const std::filesystem::path &p, bool *hardening) {
+        return private_file::Read(p, hardening);
+      });
 }
 
 bool WriteWindowsProtectedCache(const std::filesystem::path &target,
@@ -336,23 +345,36 @@ void SettingsManager::LoadIdentitiesLocked(bool read_only) {
   const auto path = PathFromUtf8(owner_.cache_path_) / ServerIdentities::kFile;
   if (private_file::IsPathMissingOrThrow(path, "Cannot inspect server identity table")) {
     if (ServerIdentities::Migrated(cache_v2_.self_hosted_id))
-      throw std::runtime_error("Missing server identity table");
+      throw private_file::CacheDataError("Missing server identity table");
     identities_ = {};
     identities_.unassigned = cache_v2_.self_hosted_id;
     if (!identities_.unassigned.empty() && !ServerIdentities::Valid(identities_.unassigned))
-      throw std::runtime_error("Invalid legacy identity");
+      throw private_file::CacheDataError("Invalid legacy identity");
     if (read_only) return;
     private_file::EnsureDirectory(path.parent_path(), true);
     private_file::Write(path, identities_.Encode().dump());
   } else {
-    auto loaded = ServerIdentities::Decode(
-        nlohmann::json::parse(private_file::Read(path), nullptr, false));
-    for (const auto& [key, identity] : loaded.entries) {
-      const auto server = SignalServer::Parse(key, 0);
-      if (!server || server->Key() != key)
-        throw std::runtime_error("Invalid identity endpoint");
+    bool needs_hardening = false;
+    const std::string raw = private_file::Read(path, &needs_hardening);
+    ServerIdentities loaded;
+    try {
+      loaded = ServerIdentities::Decode(
+          nlohmann::json::parse(raw, nullptr, false));
+      for (const auto& [key, identity] : loaded.entries) {
+        const auto server = SignalServer::Parse(key, 0);
+        if (!server || server->Key() != key)
+          throw std::runtime_error("Invalid identity endpoint");
+      }
+    } catch (const std::exception& error) {
+      throw private_file::CacheDataError(
+          std::string("Corrupted server identity table: ") + error.what());
     }
     identities_ = std::move(loaded);
+    if (!read_only && needs_hardening) {
+      private_file::EnsureDirectory(path.parent_path(), true);
+      private_file::Write(path, identities_.Encode().dump());
+      LOG_INFO("Hardened legacy private file permissions for server identity table");
+    }
   }
 }
 
@@ -488,24 +510,32 @@ int SettingsManager::SaveLocked(bool publish) {
   return !publish || owner_.PublishSharedIdentity() ? 0 : -1;
 }
 
-bool SettingsManager::ReadV3Locked(bool *upgraded_from_legacy) {
+bool SettingsManager::ReadV3Locked(bool *upgraded_from_legacy,
+                                   bool *acl_needs_hardening) {
   if (upgraded_from_legacy) *upgraded_from_legacy = false;
+  if (acl_needs_hardening) *acl_needs_hardening = false;
   CacheV3 loaded{};
 #if defined(_WIN32)
   std::string raw;
+  bool legacy_acl = false;
   const auto path = PathFromUtf8(owner_.cache_path_) / "secure_cache_v3.enc";
-  if (!ReadWindowsPrivateCache(path, raw)) {
+  if (!ReadWindowsPrivateCache(path, raw, &legacy_acl)) {
     return false;
   }
   bool was_dpapi = false;
-  const bool decoded =
-      UnprotectCachePayloadWindows(raw, &loaded, sizeof(loaded), &was_dpapi);
+  const char *decode_error = nullptr;
+  const bool decoded = UnprotectCachePayloadWindows(
+      raw, &loaded, sizeof(loaded), &was_dpapi, &decode_error);
   SecureZeroMemory(raw.data(), raw.size());
   if (!decoded) {
-    LOG_WARN("Ignore invalid v3 credential cache");
+    LOG_WARN("Ignore corrupted v3 credential cache ({})",
+             decode_error ? decode_error : "invalid payload");
     return false;
   }
-  if (upgraded_from_legacy && !was_dpapi) {
+  if (acl_needs_hardening && legacy_acl) {
+    *acl_needs_hardening = true;
+  }
+  if (upgraded_from_legacy && (!was_dpapi || legacy_acl)) {
     *upgraded_from_legacy = true;
   }
 #elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
@@ -522,12 +552,12 @@ bool SettingsManager::ReadV3Locked(bool *upgraded_from_legacy) {
 
   cache_file.read(reinterpret_cast<char *>(&loaded), sizeof(loaded));
   if (cache_file.gcount() != static_cast<std::streamsize>(sizeof(loaded))) {
-    LOG_WARN("Ignore invalid v3 credential cache");
+    LOG_WARN("Ignore corrupted v3 credential cache (unexpected file size)");
     return false;
   }
 #endif
   if (!credential_cache::Valid(loaded)) {
-    LOG_WARN("Ignore invalid v3 credential cache");
+    LOG_WARN("Ignore corrupted v3 credential cache (invalid magic, version, or checksum)");
     return false;
   }
 
@@ -549,10 +579,13 @@ bool SettingsManager::ReadV2Locked() {
   if (!ReadWindowsPrivateCache(path, raw)) {
     return false;
   }
-  const bool decoded =
-      UnprotectCachePayloadWindows(raw, &cache_v2_, sizeof(cache_v2_), nullptr);
+  const char *decode_error = nullptr;
+  const bool decoded = UnprotectCachePayloadWindows(
+      raw, &cache_v2_, sizeof(cache_v2_), nullptr, &decode_error);
   SecureZeroMemory(raw.data(), raw.size());
   if (!decoded) {
+    LOG_WARN("Ignore corrupted v2 credential cache ({})",
+             decode_error ? decode_error : "invalid payload");
     return false;
   }
 #elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
@@ -626,8 +659,10 @@ int SettingsManager::Load() {
     RestrictCachePermissions(std::filesystem::path(owner_.cache_path_) / name);
 #endif
 
-  bool v3_needs_dpapi_upgrade = false;
-  const bool loaded_v3 = ReadV3Locked(&v3_needs_dpapi_upgrade);
+  bool v3_needs_upgrade = false;
+  bool v3_acl_needs_hardening = false;
+  const bool loaded_v3 =
+      ReadV3Locked(&v3_needs_upgrade, &v3_acl_needs_hardening);
   if (loaded_v3 || ReadV2Locked()) {
     CopyString(owner_.client_id_with_password_,
                cache_v2_.client_id_with_password);
@@ -637,9 +672,12 @@ int SettingsManager::Load() {
     if (loaded_v3) {
       const bool needs_upgrade =
           !ServerIdentities::Migrated(cache_v2_.self_hosted_id) ||
-          v3_needs_dpapi_upgrade;
+          v3_needs_upgrade;
       if (needs_upgrade && SaveLocked(false) != 0)
         throw std::runtime_error("Cannot finish identity migration");
+      if (v3_acl_needs_hardening) {
+        LOG_INFO("Hardened legacy private file permissions for v3 credential cache");
+      }
       LOG_INFO("Load settings from v3 cache file");
     } else {
       cache_v3_ = {};
@@ -652,9 +690,14 @@ int SettingsManager::Load() {
     const auto cache_dir = PathFromUtf8(owner_.cache_path_);
     bool loaded_v1 = false;
     if (ReadWindowsPrivateCache(cache_dir / "secure_cache.enc", raw_v1)) {
-      loaded_v1 = UnprotectCachePayloadWindows(raw_v1, &cache_v1_,
-                                               sizeof(cache_v1_), nullptr);
+      const char *decode_error = nullptr;
+      loaded_v1 = UnprotectCachePayloadWindows(
+          raw_v1, &cache_v1_, sizeof(cache_v1_), nullptr, &decode_error);
       SecureZeroMemory(raw_v1.data(), raw_v1.size());
+      if (!loaded_v1) {
+        LOG_WARN("Ignore corrupted v1 credential cache ({})",
+                 decode_error ? decode_error : "invalid payload");
+      }
     }
     if (!loaded_v1) {
       const bool any_existing = private_file::HasAnyExistingCacheFile(
@@ -662,8 +705,8 @@ int SettingsManager::Load() {
             return std::filesystem::symlink_status(p, ec);
           });
       if (any_existing) {
-        throw std::runtime_error(
-            "Cannot read existing Windows credential cache; existing data was kept");
+        throw private_file::CacheDataError(
+            "Existing Windows credential cache is corrupted or cannot be decrypted; existing data was kept");
       }
     }
 #elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))

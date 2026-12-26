@@ -203,7 +203,8 @@ bool PortForwardingStore::Load(const std::filesystem::path &path) {
   }
 
   try {
-    const std::string raw = private_file::Read(path_);
+    bool needs_hardening = false;
+    const std::string raw = private_file::Read(path_, &needs_hardening);
     const auto json = ParseBoundedJson(raw, kMaxPortForwardStoreBytes);
     if (!json.is_object()) return false;
     const auto version = json.find("version");
@@ -234,6 +235,9 @@ bool PortForwardingStore::Load(const std::filesystem::path &path) {
       }
     }
     devices_ = std::move(loaded);
+    if (needs_hardening) {
+      (void)Save(devices_);
+    }
     return true;
   } catch (const std::exception &) {
     return false;
