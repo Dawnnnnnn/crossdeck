@@ -2,6 +2,7 @@ package cn.crossdesk.mobile;
 
 import java.util.ArrayDeque;
 import java.util.Locale;
+import java.util.Objects;
 import org.json.JSONObject;
 
 /** Monotonic, thread-safe measurements; the UI samples these once a second, as on iOS. */
@@ -104,6 +105,18 @@ final class RemoteNetworkStatistics {
                 };
             }
             return mode == 1;
+        }
+
+        boolean isAutoOptimizingRelay(boolean forceRelay) {
+            return !forceRelay && isRelayConnection();
+        }
+
+        String modeDisplayLabel(boolean forceRelay) {
+            String label = modeLabel();
+            if (isAutoOptimizingRelay(forceRelay)) {
+                return label + " · " + L10n.tr("自动优化直连中");
+            }
+            return label;
         }
 
         String transportBadge() {
@@ -305,6 +318,14 @@ final class RemoteNetworkStatistics {
             return report == null ? "—" : report.modeLabel();
         }
 
+        boolean isAutoOptimizingRelay(boolean forceRelay) {
+            return report != null && report.isAutoOptimizingRelay(forceRelay);
+        }
+
+        String modeDisplay(boolean forceRelay) {
+            return report == null ? "—" : report.modeDisplayLabel(forceRelay);
+        }
+
         boolean isDirect() {
             return report != null && report.isDirectConnection();
         }
@@ -481,6 +502,147 @@ final class RemoteNetworkStatistics {
             if (networkBadSeconds >= TRIGGER_SECONDS) return StutterCause.NETWORK;
             if (decodeBadSeconds >= TRIGGER_SECONDS) return StutterCause.DECODE;
             return StutterCause.NONE;
+        }
+    }
+
+    static final int NETWORK_CAPABILITY_UNKNOWN = -1;
+    static final int NETWORK_CAPABILITY_WIFI = 1 << 0;
+    static final int NETWORK_CAPABILITY_CELLULAR = 1 << 1;
+    static final int NETWORK_CAPABILITY_ETHERNET = 1 << 2;
+    static final int NETWORK_CAPABILITY_VPN = 1 << 3;
+    static final int NETWORK_CAPABILITY_VALIDATED = 1 << 4;
+
+    static int networkCapabilityFingerprint(
+            boolean wifi, boolean cellular, boolean ethernet, boolean vpn, boolean validated) {
+        int mask = 0;
+        if (wifi) mask |= NETWORK_CAPABILITY_WIFI;
+        if (cellular) mask |= NETWORK_CAPABILITY_CELLULAR;
+        if (ethernet) mask |= NETWORK_CAPABILITY_ETHERNET;
+        if (vpn) mask |= NETWORK_CAPABILITY_VPN;
+        if (validated) mask |= NETWORK_CAPABILITY_VALIDATED;
+        return mask;
+    }
+
+    static boolean shouldNotifyCapabilitiesChange(
+            boolean networkChanged, int previousFingerprint, int nextFingerprint) {
+        if (networkChanged) return true;
+        if (nextFingerprint == NETWORK_CAPABILITY_UNKNOWN) return false;
+        if (previousFingerprint == NETWORK_CAPABILITY_UNKNOWN) return false;
+        return previousFingerprint != nextFingerprint;
+    }
+
+    /**
+     * Tracks active default network, link signature, and key capability fingerprint
+     * (Wi-Fi/Cellular/Ethernet/VPN/Validated) so RSSI or bandwidth fluctuations do not
+     * trigger redundant network-change notifications.
+     */
+    static final class NetworkChangeTracker {
+        static final long DEBOUNCE_MS = 1000L;
+
+        private Object activeNetwork;
+        private String activeLinkSignature = "";
+        private int activeCapabilitiesFingerprint = NETWORK_CAPABILITY_UNKNOWN;
+        private boolean initialized;
+
+        boolean isActiveNetwork(Object network) {
+            return initialized && network != null && Objects.equals(network, activeNetwork);
+        }
+
+        boolean shouldQueryFallbackForLost(Object network) {
+            return initialized && network != null
+                    && (activeNetwork == null || Objects.equals(network, activeNetwork));
+        }
+
+        boolean onAvailable(Object network, String linkSignature, int capabilitiesFingerprint) {
+            if (network == null) return false;
+            String normalizedSignature = linkSignature == null ? "" : linkSignature;
+            if (!initialized) {
+                initialized = true;
+                activeNetwork = network;
+                activeLinkSignature = normalizedSignature;
+                activeCapabilitiesFingerprint = capabilitiesFingerprint;
+                return false;
+            }
+            boolean networkChanged = !Objects.equals(network, activeNetwork);
+            boolean linkChanged = !normalizedSignature.isEmpty()
+                    && !normalizedSignature.equals(activeLinkSignature);
+            boolean capabilitiesChanged = shouldNotifyCapabilitiesChange(
+                    networkChanged, activeCapabilitiesFingerprint, capabilitiesFingerprint);
+            activeNetwork = network;
+            if (networkChanged || !normalizedSignature.isEmpty()) {
+                activeLinkSignature = normalizedSignature;
+            }
+            if (networkChanged || capabilitiesFingerprint != NETWORK_CAPABILITY_UNKNOWN) {
+                activeCapabilitiesFingerprint = capabilitiesFingerprint;
+            }
+            return networkChanged || linkChanged || capabilitiesChanged;
+        }
+
+        boolean onCapabilitiesChanged(Object network, String fallbackLinkSignature, int capabilitiesFingerprint) {
+            if (network == null) return false;
+            if (!initialized) {
+                initialized = true;
+                activeNetwork = network;
+                activeLinkSignature = fallbackLinkSignature == null ? "" : fallbackLinkSignature;
+                activeCapabilitiesFingerprint = capabilitiesFingerprint;
+                return false;
+            }
+            boolean networkChanged = !Objects.equals(network, activeNetwork);
+            boolean capabilitiesChanged = shouldNotifyCapabilitiesChange(
+                    networkChanged, activeCapabilitiesFingerprint, capabilitiesFingerprint);
+            if (networkChanged) {
+                activeNetwork = network;
+                activeLinkSignature = fallbackLinkSignature == null ? "" : fallbackLinkSignature;
+                activeCapabilitiesFingerprint = capabilitiesFingerprint;
+            } else if (capabilitiesFingerprint != NETWORK_CAPABILITY_UNKNOWN) {
+                activeCapabilitiesFingerprint = capabilitiesFingerprint;
+            }
+            return networkChanged || capabilitiesChanged;
+        }
+
+        boolean onLinkPropertiesChanged(Object network, String linkSignature, int capabilitiesFingerprint) {
+            if (network == null) return false;
+            String normalizedSignature = linkSignature == null ? "" : linkSignature;
+            if (!initialized) {
+                initialized = true;
+                activeNetwork = network;
+                activeLinkSignature = normalizedSignature;
+                activeCapabilitiesFingerprint = capabilitiesFingerprint;
+                return false;
+            }
+            boolean networkChanged = !Objects.equals(network, activeNetwork);
+            boolean signatureChanged = !normalizedSignature.equals(activeLinkSignature);
+            boolean capabilitiesChanged = shouldNotifyCapabilitiesChange(
+                    networkChanged, activeCapabilitiesFingerprint, capabilitiesFingerprint);
+            activeNetwork = network;
+            if (networkChanged || signatureChanged) {
+                activeLinkSignature = normalizedSignature;
+            }
+            if (networkChanged || capabilitiesFingerprint != NETWORK_CAPABILITY_UNKNOWN) {
+                activeCapabilitiesFingerprint = capabilitiesFingerprint;
+            }
+            return networkChanged || signatureChanged || capabilitiesChanged;
+        }
+
+        boolean onLost(Object network, Object fallbackNetwork, String fallbackLinkSignature, int fallbackCapabilities) {
+            if (network == null) return false;
+            if (!initialized) {
+                initialized = true;
+                return false;
+            }
+            if (activeNetwork != null && !Objects.equals(network, activeNetwork)) {
+                return false;
+            }
+            if (fallbackNetwork != null && !Objects.equals(fallbackNetwork, network)) {
+                activeNetwork = fallbackNetwork;
+                activeLinkSignature = fallbackLinkSignature == null ? "" : fallbackLinkSignature;
+                activeCapabilitiesFingerprint = fallbackCapabilities;
+            } else {
+                activeNetwork = null;
+                activeLinkSignature = "";
+                activeCapabilitiesFingerprint = NETWORK_CAPABILITY_UNKNOWN;
+            }
+            return true;
         }
     }
 }

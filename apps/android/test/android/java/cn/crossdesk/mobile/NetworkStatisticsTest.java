@@ -21,4 +21,27 @@ public class NetworkStatisticsTest {
         assertEquals(2,state.snapshot(10.3).fps);assertEquals(150,state.snapshot(10.3).latency,.0001);assertEquals("1920 × 1080",state.snapshot(10.3).resolution());assertEquals(1,state.snapshot(11).fps);assertEquals(0,state.snapshot(11.3).fps);assertTrue(Double.isNaN(state.snapshot(11.3).latency));
     }
 
+    @Test public void relayModeShowsAutoOptimizingOnlyWhenNotForceRelay()throws Exception{
+        RemoteNetworkStatistics.Report relay=new RemoteNetworkStatistics.Report(report(1,true,40).put("connectionModeKey","relay_udp"));
+        assertTrue(relay.isAutoOptimizingRelay(false));
+        assertFalse(relay.isAutoOptimizingRelay(true));
+        assertEquals(L10n.tr("UDP 中继")+" · "+L10n.tr("自动优化直连中"),relay.modeDisplayLabel(false));
+        assertEquals(L10n.tr("UDP 中继"),relay.modeDisplayLabel(true));
+
+        RemoteNetworkStatistics.Report direct=new RemoteNetworkStatistics.Report(report(0,true,12).put("connectionModeKey","public_direct"));
+        assertFalse(direct.isAutoOptimizingRelay(false));
+        assertEquals(L10n.tr("公网直连"),direct.modeDisplayLabel(false));
+    }
+
+    @Test public void networkChangeTrackerFiltersRssiJitterAndDetectsCapabilityTransitions(){
+        assertEquals(1000L,CrossDeskApplication.NETWORK_CHANGE_DEBOUNCE_MS);
+        RemoteNetworkStatistics.NetworkChangeTracker tracker=new RemoteNetworkStatistics.NetworkChangeTracker();
+        int wifiVal=RemoteNetworkStatistics.networkCapabilityFingerprint(true,false,false,false,true);
+        int wifiVpn=RemoteNetworkStatistics.networkCapabilityFingerprint(true,false,false,true,true);
+        assertFalse(tracker.onAvailable("net1","wlan0|10.0.0.2",wifiVal));
+        assertFalse(tracker.onCapabilitiesChanged("net1",null,wifiVal));
+        assertTrue(tracker.onCapabilitiesChanged("net1",null,wifiVpn));
+        assertTrue(tracker.onCapabilitiesChanged("net1",null,wifiVal));
+    }
+
 }

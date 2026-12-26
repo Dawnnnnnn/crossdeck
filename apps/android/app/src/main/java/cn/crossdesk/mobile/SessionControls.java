@@ -59,8 +59,6 @@ final class SessionControls extends FrameLayout {
         default void togglePrivacy() {}
         default void portForward() {}
         default void lockWorkstation() {}
-        default void switchNetworkRoute(int preference) {}
-        default void restartP2pPunch() {}
         default void toggleGamepadPassthrough(boolean enabled) {}
         default void toggleGamepadRumble(boolean enabled) {}
         default boolean isGamepadPassthroughEnabled() { return true; }
@@ -97,9 +95,9 @@ final class SessionControls extends FrameLayout {
         default int audioVolumePercent() { return 100; }
         default void setAudioVolumePercent(int percent) {}
         default void restartRemoteHost() {}
-        default void reconnectNow(boolean forceRelay) {}
+        default void reconnectNow() {}
         default void exitAfterDisconnect() { disconnect(); }
-        default void applyStutterRelief(boolean switchRelay) {}
+        default void applyStutterRelief() {}
     }
 
     private final MobileUi ui;
@@ -113,9 +111,9 @@ final class SessionControls extends FrameLayout {
     private final FrameLayout reconnectOverlay;
     private final ProgressBar reconnectSpinner;
     private final TextView reconnectTitle, reconnectDetail;
-    private final TextView reconnectRetryBtn, reconnectRelayBtn, reconnectExitBtn;
+    private final TextView reconnectRetryBtn, reconnectExitBtn;
     private final LinearLayout stutterBanner;
-    private final TextView stutterText, stutterPrimaryBtn, stutterSecondaryBtn;
+    private final TextView stutterText, stutterPrimaryBtn;
     private final LinearLayout autoMatchPromptBanner;
     private final LinearLayout gestureGuideBubble;
     private final Runnable hideGestureGuide = this::dismissGestureGuide;
@@ -246,9 +244,8 @@ final class SessionControls extends FrameLayout {
     private TextView netSummaryMode, netSummaryRtt, netSummaryFps, netSummaryRes;
     private LinearLayout netProBody;
     private TextView netProChevron;
-    private LinearLayout p2pDiagSection, natRow, punchRow, portMapRow, degradeRow, routeSection;
+    private LinearLayout p2pDiagSection, natRow, punchRow, portMapRow, degradeRow;
     private TextView natValue, punchValue, firewallBadge, portMapValue, degradeValue;
-    private TextView[] routeButtons;
     private boolean endpointsExpanded;
     private View encryptionLock, encryptionOpen;
 
@@ -452,22 +449,13 @@ final class SessionControls extends FrameLayout {
         stutterPrimaryBtn = pillButton("", 0xFF2E7ADB, Color.WHITE, () -> {
             stutterDetector.dismiss(SystemClock.elapsedRealtime(), false);
             stutterBanner.setVisibility(GONE);
-            boolean switchRelay = activeStutter == RemoteNetworkStatistics.StutterCause.NETWORK;
             activeStutter = RemoteNetworkStatistics.StutterCause.NONE;
-            actions.applyStutterRelief(switchRelay);
+            positionTopBanners();
+            actions.applyStutterRelief();
         });
         LinearLayout.LayoutParams spLp = ui.size(-2, 30);
         spLp.leftMargin = ui.dp(8);
         stutterBanner.addView(stutterPrimaryBtn, spLp);
-        stutterSecondaryBtn = pillButton("", 0xFF3E424B, Color.WHITE, () -> {
-            stutterDetector.dismiss(SystemClock.elapsedRealtime(), false);
-            stutterBanner.setVisibility(GONE);
-            activeStutter = RemoteNetworkStatistics.StutterCause.NONE;
-            actions.applyStutterRelief(false);
-        });
-        LinearLayout.LayoutParams ssLp = ui.size(-2, 30);
-        ssLp.leftMargin = ui.dp(6);
-        stutterBanner.addView(stutterSecondaryBtn, ssLp);
         ImageButton dismissStutter = new ImageButton(context, null, android.R.attr.borderlessButtonStyle);
         dismissStutter.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
         dismissStutter.setColorFilter(0xFFD4D6DA);
@@ -609,14 +597,8 @@ final class SessionControls extends FrameLayout {
         reconnectDetail.setGravity(Gravity.CENTER);
         recCard.addView(reconnectDetail);
         ui.gap(recCard, 16);
-        LinearLayout recButtons = ui.row();
-        reconnectRetryBtn = pillButton(L10n.tr("立即重试"), ui.primaryFill, Color.WHITE, () -> actions.reconnectNow(false));
-        recButtons.addView(reconnectRetryBtn, new LinearLayout.LayoutParams(0, ui.dp(40), 1));
-        reconnectRelayBtn = pillButton(L10n.tr("切换中继"), 0xFF384254, Color.WHITE, () -> actions.reconnectNow(true));
-        LinearLayout.LayoutParams relayLp = new LinearLayout.LayoutParams(0, ui.dp(40), 1);
-        relayLp.leftMargin = ui.dp(8);
-        recButtons.addView(reconnectRelayBtn, relayLp);
-        recCard.addView(recButtons, ui.size(-1, 40));
+        reconnectRetryBtn = pillButton(L10n.tr("立即重试"), ui.primaryFill, Color.WHITE, actions::reconnectNow);
+        recCard.addView(reconnectRetryBtn, ui.size(-1, 40));
         ui.gap(recCard, 8);
         reconnectExitBtn = ui.action(L10n.tr("退出会话"), 0xFFFF9799, actions::exitAfterDisconnect);
         reconnectExitBtn.setTextSize(14);
@@ -727,7 +709,7 @@ final class SessionControls extends FrameLayout {
     }
 
     void showReconnectOverlay(boolean visible, boolean retrying, int attempt, int maxAttempts,
-                              String detail, boolean canSwitchRelay) {
+                              String detail) {
         if (visible) {
             closeMenu();
             closeKeyboard();
@@ -740,10 +722,9 @@ final class SessionControls extends FrameLayout {
                     ? L10n.format("连接已中断，正在自动重连（第 {0}/{1} 次）…", attempt, maxAttempts)
                     : L10n.tr("自动重连失败"));
             String sub = detail != null && !detail.isEmpty() ? detail
-                    : L10n.tr(retrying ? "保留当前画面，恢复网络后将自动续接会话" : "请检查网络状态后重试，或尝试切换中继连接");
+                    : L10n.tr(retrying ? "保留当前画面，恢复网络后将自动续接会话" : "请检查网络状态后重试");
             reconnectDetail.setText(sub);
             reconnectRetryBtn.setText(L10n.tr(retrying ? "立即重试" : "重新连接"));
-            reconnectRelayBtn.setVisibility(canSwitchRelay ? VISIBLE : GONE);
         } else {
             reconnectOverlay.setVisibility(GONE);
         }
@@ -1095,25 +1076,14 @@ final class SessionControls extends FrameLayout {
         RemoteNetworkStatistics.StutterCause cause = stutterDetector.observe(snap, targetFps, SystemClock.elapsedRealtime());
         if (cause == RemoteNetworkStatistics.StutterCause.NONE || cause == activeStutter) return;
         activeStutter = cause;
-        boolean canRelay = gameSession != null && !gameSession.isDirectSession() && snap.isDirect();
         if (cause == RemoteNetworkStatistics.StutterCause.NETWORK) {
             stutterText.setText(L10n.tr("网络延迟或丢包偏高"));
-            if (canRelay) {
-                stutterPrimaryBtn.setText(L10n.tr("切换中继"));
-                stutterPrimaryBtn.setVisibility(VISIBLE);
-                stutterSecondaryBtn.setText(L10n.tr("切省流"));
-                stutterSecondaryBtn.setVisibility(VISIBLE);
-            } else {
-                stutterPrimaryBtn.setText(L10n.tr("省流流畅"));
-                stutterPrimaryBtn.setVisibility(VISIBLE);
-                stutterSecondaryBtn.setVisibility(GONE);
-            }
+            stutterPrimaryBtn.setText(L10n.tr("省流流畅"));
         } else {
             stutterText.setText(L10n.tr("解码负载偏高或帧率下降"));
             stutterPrimaryBtn.setText(L10n.tr("降 60fps / 省流"));
-            stutterPrimaryBtn.setVisibility(VISIBLE);
-            stutterSecondaryBtn.setVisibility(GONE);
         }
+        stutterPrimaryBtn.setVisibility(VISIBLE);
         stutterBanner.setVisibility(VISIBLE);
         positionTopBanners();
     }
@@ -1156,11 +1126,15 @@ final class SessionControls extends FrameLayout {
                 headerModeBadge.setTextColor(direct ? ui.green : ui.warning);
             }
         }
+        boolean forceRelay = gameSession != null && gameSession.isForceRelay();
         String mode = network.mode();
         if ("—".equals(mode) || (badge.isEmpty() && L10n.tr("未知").equals(mode))) {
             mode = L10n.tr("已连接");
         }
         String summary = mode + " · " + RemoteNetworkStatistics.latency(network.rtt) + " · " + network.fps + "fps";
+        if (network.isAutoOptimizingRelay(forceRelay)) {
+            summary += " · " + L10n.tr("自动优化直连中");
+        }
         if (!android.text.TextUtils.equals(headerStatusText.getText(), summary)) {
             headerStatusText.setText(summary);
         }
@@ -1350,9 +1324,8 @@ final class SessionControls extends FrameLayout {
         netSummaryMode = netSummaryRtt = netSummaryFps = netSummaryRes = null;
         netProBody = null;
         netProChevron = null;
-        p2pDiagSection = natRow = punchRow = portMapRow = degradeRow = routeSection = null;
+        p2pDiagSection = natRow = punchRow = portMapRow = degradeRow = null;
         natValue = punchValue = firewallBadge = portMapValue = degradeValue = null;
-        routeButtons = null;
         encryptionLock = encryptionOpen = null;
     }
 
@@ -2913,12 +2886,12 @@ final class SessionControls extends FrameLayout {
         body.addView(summaryRow);
         ui.gap(body, 10);
 
-        // Collapsible pro diagnostics & manual route switching (expanded by default).
+        // Collapsible read-only link diagnostics (expanded by default).
         LinearLayout proCard = subCard();
         LinearLayout proHeader = ui.row();
         proHeader.setClickable(true);
         proHeader.setFocusable(true);
-        proHeader.addView(ui.text(L10n.tr("专业诊断与路由切换"), 13, true), new LinearLayout.LayoutParams(0, -2, 1));
+        proHeader.addView(ui.text(L10n.tr("专业链路诊断"), 13, true), new LinearLayout.LayoutParams(0, -2, 1));
         netProChevron = ui.text(networkProExpanded ? "▾" : "▸", 15, false);
         netProChevron.setTextColor(ui.secondary);
         proHeader.addView(netProChevron);
@@ -2953,7 +2926,7 @@ final class SessionControls extends FrameLayout {
         networkDetails = new TextView[titles.length];
         for (int i = 0; i < titles.length; i++) {
             LinearLayout row = ui.row();
-            boolean longValue = i >= LOCAL_ENDPOINT && i != ENCRYPTION;
+            boolean longValue = i >= CONNECTION_MODE && i != ENCRYPTION;
             TextView title = ui.text(titles[i], 12, false);
             title.setTextColor(ui.secondary);
             row.addView(title, longValue ? new LinearLayout.LayoutParams(-2, -2) : new LinearLayout.LayoutParams(0, -2, 1));
@@ -3016,40 +2989,6 @@ final class SessionControls extends FrameLayout {
         p2pDiagSection.addView(diagCard);
         p2pDiagSection.setVisibility(GONE);
         netProBody.addView(p2pDiagSection);
-
-        routeSection = ui.column();
-        ui.gap(routeSection, 10);
-        ui.divider(routeSection);
-        ui.gap(routeSection, 8);
-        TextView routeTitle = ui.text(L10n.tr("网络路由"), 12, false);
-        routeTitle.setTextColor(ui.secondary);
-        routeSection.addView(routeTitle);
-        ui.gap(routeSection, 6);
-        LinearLayout routeRow = ui.row();
-        String[] routeLabels = {L10n.tr("自动"), L10n.tr("UDP 中继"), L10n.tr("TCP 中继"), L10n.tr("重打洞")};
-        Runnable[] routeActions = {
-                () -> actions.switchNetworkRoute(NativeSession.ROUTE_AUTO),
-                () -> actions.switchNetworkRoute(NativeSession.ROUTE_FORCE_RELAY_UDP),
-                () -> actions.switchNetworkRoute(NativeSession.ROUTE_FORCE_RELAY_TCP_TLS),
-                actions::restartP2pPunch
-        };
-        routeButtons = new TextView[4];
-        for (int i = 0; i < 4; i++) {
-            TextView btn = ui.action(routeLabels[i], ui.ink, routeActions[i]);
-            btn.setTextSize(11);
-            btn.setSingleLine();
-            btn.setAutoSizeTextTypeUniformWithConfiguration(8, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
-            btn.setMinHeight(ui.dp(32));
-            btn.setPadding(ui.dp(4), 0, ui.dp(4), 0);
-            btn.setBackground(ui.background(ui.dark ? 0xFF393C44 : 0xFFE6E8EE, 7));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ui.dp(32), 1);
-            if (i > 0) lp.leftMargin = ui.dp(5);
-            routeRow.addView(btn, lp);
-            routeButtons[i] = btn;
-        }
-        routeSection.addView(routeRow);
-        routeSection.setVisibility(gameSession != null && !gameSession.isDirectSession() ? VISIBLE : GONE);
-        netProBody.addView(routeSection);
 
         proCard.addView(netProBody);
         body.addView(proCard);
@@ -3119,8 +3058,10 @@ final class SessionControls extends FrameLayout {
     private void renderNetwork() {
         boolean isDirect = network.isDirect();
         boolean isRelay = network.isRelay();
+        boolean forceRelay = gameSession != null && gameSession.isForceRelay();
+        String modeDisplay = network.modeDisplay(forceRelay);
         if (netSummaryMode != null) {
-            netSummaryMode.setText(network.mode());
+            netSummaryMode.setText(modeDisplay);
             netSummaryMode.setTextColor(isDirect ? ui.green : isRelay ? ui.warning : ui.ink);
             if (netModeCard != null) {
                 GradientDrawable bg = ui.background(
@@ -3175,7 +3116,7 @@ final class SessionControls extends FrameLayout {
         View modeRow = (View) networkDetails[CONNECTION_MODE].getParent();
         modeRow.setClickable(direct);
         modeRow.setFocusable(direct);
-        String mode = network.mode();
+        String mode = modeDisplay;
         if (direct) mode += endpointsExpanded ? "  ▾" : "  ▸";
         String targetFps = settings != null && settings.appliedRequestId >= 0 && settings.applied.frameRate > 0
                 ? settings.applied.frameRate + " FPS" : "—";
@@ -3222,19 +3163,6 @@ final class SessionControls extends FrameLayout {
                 String degrade = rep.degradeSummary();
                 degradeRow.setVisibility(degrade.isEmpty() ? GONE : VISIBLE);
                 if (!degrade.isEmpty()) degradeValue.setText(degrade);
-            }
-        }
-        if (routeSection != null && routeButtons != null) {
-            routeSection.setVisibility(gameSession != null && !isDirectIpSession ? VISIBLE : GONE);
-            int pref = network.report != null ? network.report.routePreference : NativeSession.ROUTE_AUTO;
-            int activeIdx = pref == NativeSession.ROUTE_FORCE_RELAY_UDP ? 1
-                    : pref == NativeSession.ROUTE_FORCE_RELAY_TCP_TLS ? 2 : 0;
-            for (int i = 0; i < 3; i++) {
-                boolean selected = i == activeIdx;
-                routeButtons[i].setSelected(selected);
-                routeButtons[i].setBackground(ui.background(
-                        selected ? ui.accentSurface : (ui.dark ? 0xFF393C44 : 0xFFE6E8EE), 7));
-                routeButtons[i].setTextColor(selected ? ui.blue : ui.ink);
             }
         }
     }

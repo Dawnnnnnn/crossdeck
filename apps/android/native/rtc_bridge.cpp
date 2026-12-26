@@ -165,8 +165,6 @@ struct Session {
   std::atomic<uint32_t> preview_subscription_seq{0};
   std::atomic<bool> headless_preview_paused{false};
   std::atomic<bool> extended_display_active{false};
-  std::atomic<bool> force_relay{false};
-  std::atomic<int> route_preference{MiniRtcRouteAuto};
   std::atomic<MiniRtcVideoCodec> preferred_video_codec{MiniRtcVideoCodecH264};
   uint32_t NextPreviewSubscriptionSeq() {
     uint32_t next = preview_subscription_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
@@ -1102,8 +1100,6 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   s->remote = String(env, remote);
   const bool is_direct = s->remote.find(':') != std::string::npos;
   const bool use_force_relay = force_relay != JNI_FALSE && !is_direct;
-  s->force_relay.store(use_force_relay, std::memory_order_release);
-  s->route_preference.store(MiniRtcRouteAuto, std::memory_order_release);
   s->host_supports_extended_video_quality.store(false, std::memory_order_release);
   s->windows_unlock.Start(unlock, s->host, s->port, s->remote);
   auto params = Parameters(s, true);
@@ -1506,37 +1502,6 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nLockWorkstation)(JNIEnv*, jcla
   return !data.empty() && s->SendReliable(kControlStream, data.data(), data.size()) == 0
       ? JNI_TRUE : JNI_FALSE;
 }
-extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSwitchNetworkRoute)(
-    JNIEnv*, jclass, jlong handle, jint preference) {
-  auto* s = From(handle);
-  if (!s || s->remote.find(':') != std::string::npos ||
-      preference < static_cast<jint>(MiniRtcRouteAuto) ||
-      preference > static_cast<jint>(MiniRtcRouteForceRelayTcpTls)) {
-    return JNI_FALSE;
-  }
-  MiniRtcPeerPtr* ctrl = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(s->peer_send_mutex);
-    if (!s->stopping.load(std::memory_order_acquire)) ctrl = s->controller;
-  }
-  if (!ctrl) return JNI_FALSE;
-  const bool ok = MiniRtcSwitchNetworkRoute(
-                      ctrl, static_cast<MiniRtcRoutePreference>(preference)) == 0;
-  if (ok) s->route_preference.store(preference, std::memory_order_release);
-  return ok ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nRestartP2pPunch)(JNIEnv*, jclass, jlong handle) {
-  auto* s = From(handle);
-  if (!s || s->remote.find(':') != std::string::npos) {
-    return JNI_FALSE;
-  }
-  MiniRtcPeerPtr* ctrl = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(s->peer_send_mutex);
-    if (!s->stopping.load(std::memory_order_acquire)) ctrl = s->controller;
-  }
-  return ctrl && MiniRtcRestartP2pPunch(ctrl) == 0 ? JNI_TRUE : JNI_FALSE;
-}
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nDisplayDpiQuery)(
     JNIEnv* env, jclass, jlong handle, jint display_id, jstring display_key, jlong request_id) {
   auto* s = From(handle);
@@ -1743,11 +1708,7 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nNetworkChanged)(
   }
   if (ctrl && session->remote.find(':') == std::string::npos) {
     MiniRtcResumeSignal(ctrl);
-    if (has_active_network &&
-        !session->force_relay.load(std::memory_order_acquire) &&
-        session->route_preference.load(std::memory_order_acquire) == MiniRtcRouteAuto) {
-      MiniRtcRestartP2pPunch(ctrl);
-    }
+    MiniRtcNotifyNetworkChanged(ctrl, has_active_network != JNI_FALSE ? 1 : 0);
   }
 }
 

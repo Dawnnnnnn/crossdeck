@@ -5,6 +5,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -36,7 +37,7 @@ public final class CrossDeskApplication extends Application {
 
     static final String LAST_CRASH_FILE_NAME = "last-crash.txt";
     static final int MAX_CRASH_LOG_BYTES = 64 * 1024;
-    private static final long NETWORK_CHANGE_DEBOUNCE_MS = 150L;
+    static final long NETWORK_CHANGE_DEBOUNCE_MS = RemoteNetworkStatistics.NetworkChangeTracker.DEBOUNCE_MS;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final CopyOnWriteArrayList<NetworkListener> NETWORK_LISTENERS = new CopyOnWriteArrayList<>();
     private static final AtomicBoolean CRASH_HANDLER_INSTALLED = new AtomicBoolean(false);
@@ -53,9 +54,8 @@ public final class CrossDeskApplication extends Application {
             "([^\\s,;\\])}>\"'\\[({<@]+@)([^\\s,;\\])}>\"'\\[({<@]+)");
 
     private ConnectivityManager connectivityManager;
-    private Network activeNetwork;
-    private String activeLinkSignature = "";
-    private boolean initializedNetworkState;
+    private final RemoteNetworkStatistics.NetworkChangeTracker networkTracker =
+            new RemoteNetworkStatistics.NetworkChangeTracker();
     private boolean pendingHasActiveNetwork;
 
     private final Runnable dispatchNetworkChange = () -> {
@@ -75,18 +75,20 @@ public final class CrossDeskApplication extends Application {
             new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) {
                     String initialSignature = currentLinkSignature(network);
+                    int initialCapabilities = currentCapabilitiesFingerprint(network);
                     MAIN.post(() -> {
-                        if (!initializedNetworkState) {
-                            initializedNetworkState = true;
-                            activeNetwork = network;
-                            activeLinkSignature = initialSignature;
-                            return;
+                        if (networkTracker.onAvailable(network, initialSignature, initialCapabilities)) {
+                            scheduleNetworkDispatch(true);
                         }
-                        boolean changed = !network.equals(activeNetwork)
-                                || (!initialSignature.isEmpty() && !initialSignature.equals(activeLinkSignature));
-                        activeNetwork = network;
-                        activeLinkSignature = initialSignature;
-                        if (changed) {
+                    });
+                }
+
+                @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+                    int fingerprint = capabilitiesFingerprint(networkCapabilities);
+                    MAIN.post(() -> {
+                        String signature = networkTracker.isActiveNetwork(network)
+                                ? null : currentLinkSignature(network);
+                        if (networkTracker.onCapabilitiesChanged(network, signature, fingerprint)) {
                             scheduleNetworkDispatch(true);
                         }
                     });
@@ -95,17 +97,10 @@ public final class CrossDeskApplication extends Application {
                 @Override public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
                     String signature = linkSignature(linkProperties);
                     MAIN.post(() -> {
-                        if (!initializedNetworkState) {
-                            initializedNetworkState = true;
-                            activeNetwork = network;
-                            activeLinkSignature = signature;
-                            return;
-                        }
-                        boolean networkChanged = !network.equals(activeNetwork);
-                        boolean signatureChanged = !signature.equals(activeLinkSignature);
-                        activeNetwork = network;
-                        if (networkChanged || signatureChanged) {
-                            activeLinkSignature = signature;
+                        int fingerprint = networkTracker.isActiveNetwork(network)
+                                ? RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN
+                                : currentCapabilitiesFingerprint(network);
+                        if (networkTracker.onLinkPropertiesChanged(network, signature, fingerprint)) {
                             scheduleNetworkDispatch(true);
                         }
                     });
@@ -113,26 +108,22 @@ public final class CrossDeskApplication extends Application {
 
                 @Override public void onLost(Network network) {
                     MAIN.post(() -> {
-                        if (!initializedNetworkState) {
-                            initializedNetworkState = true;
-                            return;
-                        }
-                        if (activeNetwork == null || network.equals(activeNetwork)) {
-                            activeNetwork = null;
-                            activeLinkSignature = "";
-                            boolean hasFallback = false;
-                            if (connectivityManager != null) {
-                                try {
-                                    Network current = connectivityManager.getActiveNetwork();
-                                    if (current != null && !current.equals(network)) {
-                                        activeNetwork = current;
-                                        activeLinkSignature = currentLinkSignature(current);
-                                        hasFallback = true;
-                                    }
-                                } catch (RuntimeException ignored) {
+                        Network fallback = null;
+                        String fallbackSignature = "";
+                        int fallbackCapabilities = RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN;
+                        if (networkTracker.shouldQueryFallbackForLost(network) && connectivityManager != null) {
+                            try {
+                                Network current = connectivityManager.getActiveNetwork();
+                                if (current != null && !current.equals(network)) {
+                                    fallback = current;
+                                    fallbackSignature = currentLinkSignature(current);
+                                    fallbackCapabilities = currentCapabilitiesFingerprint(current);
                                 }
+                            } catch (RuntimeException ignored) {
                             }
-                            scheduleNetworkDispatch(hasFallback);
+                        }
+                        if (networkTracker.onLost(network, fallback, fallbackSignature, fallbackCapabilities)) {
+                            scheduleNetworkDispatch(fallback != null);
                         }
                     });
                 }
@@ -145,6 +136,29 @@ public final class CrossDeskApplication extends Application {
         } catch (RuntimeException ignored) {
             return "";
         }
+    }
+
+    private int currentCapabilitiesFingerprint(Network network) {
+        if (connectivityManager == null || network == null) {
+            return RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN;
+        }
+        try {
+            return capabilitiesFingerprint(connectivityManager.getNetworkCapabilities(network));
+        } catch (RuntimeException ignored) {
+            return RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN;
+        }
+    }
+
+    private static int capabilitiesFingerprint(NetworkCapabilities capabilities) {
+        if (capabilities == null) {
+            return RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN;
+        }
+        return RemoteNetworkStatistics.networkCapabilityFingerprint(
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
     }
 
     private static String linkSignature(LinkProperties properties) {

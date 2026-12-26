@@ -195,7 +195,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private boolean userInitiatedDisconnect, sessionAutoReconnectActive;
     private int sessionReconnectAttempt;
     private String reconnectTargetId = "", reconnectExpectedKey = "";
-    private boolean reconnectViewOnly, reconnectForceRelay, reconnectRememberPassword, reconnectSavedCredential;
+    private boolean reconnectViewOnly, reconnectRememberPassword, reconnectSavedCredential;
     private String lastFailedRemote = "";
     private boolean lastFailedViewOnly, lastFailedTunnelOnly, lastFailedFileOnly, lastFailedExtDisplayOnly;
     private final Runnable sessionReconnectRunnable = this::performSessionReconnectAttempt;
@@ -2081,16 +2081,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                 if(controls!=null)controls.setAudioVolumePercent(clamped);
             }
             public void restartRemoteHost(){MainActivity.this.restartRemoteHost();}
-            public void reconnectNow(boolean forceRelay){triggerManualSessionReconnect(forceRelay);}
+            public void reconnectNow(){triggerManualSessionReconnect();}
             public void exitAfterDisconnect(){userInitiatedDisconnect=true;cancelSessionAutoReconnect();end("");}
-            public void applyStutterRelief(boolean switchRelay){
+            public void applyStutterRelief(){
                 if(!ready || session == null) return;
-                if(switchRelay){
-                    if(!session.isDirectSession()){
-                        session.switchNetworkRoute(NativeSession.ROUTE_FORCE_RELAY_UDP);
-                        toast(L10n.tr("已切换至中继链路"));
-                    }
-                }else if(videoSettings.supported){
+                if(videoSettings.supported){
                     RemoteVideoSettings.Values target = videoSettings.selection.frameRate > 60
                             ? new RemoteVideoSettings.Values(videoSettings.selection.quality, 60, RemoteVideoSettings.PREFERENCE_SMOOTHNESS)
                             : videoSettings.presetValues(RemoteVideoSettings.Preset.DATA_SAVER);
@@ -2115,8 +2110,6 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             public void togglePrivacy(){if(ready&&session!=null)session.togglePrivacy();}
             public void portForward(){showPortForwardDialog();}
             public void lockWorkstation(){MainActivity.this.lockWorkstation();}
-            public void switchNetworkRoute(int preference){if(ready&&session!=null)session.switchNetworkRoute(preference);}
-            public void restartP2pPunch(){if(ready&&session!=null)session.restartP2pPunch();}
             public void toggleGamepadPassthrough(boolean enabled){if(physicalGamepad!=null)physicalGamepad.setPassthroughEnabled(enabled);}
             public void toggleGamepadRumble(boolean enabled){if(physicalGamepad!=null)physicalGamepad.setRumbleEnabled(enabled);}
             public boolean isGamepadPassthroughEnabled(){return physicalGamepad!=null&&physicalGamepad.isPassthroughEnabled();}
@@ -3859,9 +3852,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         sessionReconnectAttempt = 0;
         reconnectTargetId = "";
         reconnectExpectedKey = "";
-        reconnectForceRelay = false;
         if (controls != null) {
-            controls.showReconnectOverlay(false, false, 0, MAX_SESSION_RECONNECT_ATTEMPTS, "", false);
+            controls.showReconnectOverlay(false, false, 0, MAX_SESSION_RECONNECT_ATTEMPTS, "");
         }
     }
 
@@ -3871,7 +3863,6 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         reconnectViewOnly = session != null && session.isViewOnly();
         reconnectRememberPassword = rememberPassword;
         reconnectSavedCredential = activeSessionSavedCredential;
-        reconnectForceRelay = false;
 
         if (remoteUpdateConfirmDialog != null) { remoteUpdateConfirmDialog.dismiss(); remoteUpdateConfirmDialog = null; }
         if (disconnectDialog != null) disconnectDialog.dismiss();
@@ -3906,14 +3897,13 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private void scheduleNextSessionReconnect(String lastReason) {
         mainHandler.removeCallbacks(sessionReconnectRunnable);
         if (!sessionAutoReconnectActive || !foreground || isFinishing() || controls == null) return;
-        boolean canRelay = !reconnectTargetId.contains(":");
         if (sessionReconnectAttempt >= MAX_SESSION_RECONNECT_ATTEMPTS) {
-            controls.showReconnectOverlay(true, false, sessionReconnectAttempt, MAX_SESSION_RECONNECT_ATTEMPTS, lastReason, canRelay);
+            controls.showReconnectOverlay(true, false, sessionReconnectAttempt, MAX_SESSION_RECONNECT_ATTEMPTS, lastReason);
             return;
         }
         int delayMs = SESSION_RECONNECT_BACKOFF_MS[Math.min(sessionReconnectAttempt, SESSION_RECONNECT_BACKOFF_MS.length - 1)];
         int nextDisplay = sessionReconnectAttempt + 1;
-        controls.showReconnectOverlay(true, true, nextDisplay, MAX_SESSION_RECONNECT_ATTEMPTS, lastReason, canRelay);
+        controls.showReconnectOverlay(true, true, nextDisplay, MAX_SESSION_RECONNECT_ATTEMPTS, lastReason);
         mainHandler.postDelayed(sessionReconnectRunnable, delayMs);
     }
 
@@ -3925,15 +3915,13 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             return;
         }
         sessionReconnectAttempt++;
-        boolean canRelay = !reconnectTargetId.contains(":");
         if (controls != null) {
             controls.showReconnectOverlay(true, true, sessionReconnectAttempt, MAX_SESSION_RECONNECT_ATTEMPTS,
-                    L10n.tr("正在重新建立连接…"), canRelay);
+                    L10n.tr("正在重新建立连接…"));
         }
-        if (canRelay) ensureSignaling();
+        if (!reconnectTargetId.contains(":")) ensureSignaling();
         session = new NativeSession(this, host, port, reconnectTargetId, new String(activeSessionSecret), this);
         session.setViewOnly(reconnectViewOnly);
-        session.setForceRelayOverride(reconnectForceRelay);
         session.windowsUnlockEnabled = reconnectRememberPassword;
         session.setUnlockForeground(foreground && resumed);
         session.expectedKey = reconnectExpectedKey;
@@ -3943,7 +3931,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (signalState == 1) session.connectAs(localIdentity);
     }
 
-    private void triggerManualSessionReconnect(boolean forceRelay) {
+    private void triggerManualSessionReconnect() {
         if (!sessionAutoReconnectActive) return;
         mainHandler.removeCallbacks(sessionReconnectRunnable);
         if (session != null) {
@@ -3951,7 +3939,6 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             session = null;
         }
         ready = false;
-        reconnectForceRelay = forceRelay;
         sessionReconnectAttempt = 0;
         performSessionReconnectAttempt();
     }
@@ -3977,7 +3964,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             }
             if (controls != null) {
                 controls.attachGamePad(session, video, sessionDefaults);
-                controls.showReconnectOverlay(false, false, 0, MAX_SESSION_RECONNECT_ATTEMPTS, "", false);
+                controls.showReconnectOverlay(false, false, 0, MAX_SESSION_RECONNECT_ATTEMPTS, "");
                 controls.resetStutterDetector();
                 controls.setMuted(muted);
                 controls.setRemoteLocked(session.isRemoteLocked());

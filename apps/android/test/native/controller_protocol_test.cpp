@@ -309,6 +309,16 @@ int main() {
     assert(report.at("pathMtu") == 1420);
     assert(report.at("roamRebindCount") == 5);
 
+    // Default stats report keeps automatic route preference and read-only relay metadata intact.
+    MiniRtcNetTrafficStats auto_relay{};
+    auto_relay.rtt_ms = 42.0;
+    auto_relay.srtp_active = true;
+    std::strncpy(auto_relay.relay_protocol, "UDP", sizeof(auto_relay.relay_protocol) - 1);
+    const auto auto_relay_report = mobile_controller::NetworkReport(auto_relay, MiniRtcTraversalRelay);
+    assert(auto_relay_report.at("mode") == 1);
+    assert(auto_relay_report.at("routePreference") == static_cast<int>(MiniRtcRouteAuto));
+    assert(auto_relay_report.at("relayProtocol") == "UDP");
+
     // Verify all 13 fine-grained connection mode keys and direct classification.
     auto check_mode = [](MiniRtcTraversalMode mode, const char* local_ep, const char* remote_ep,
                          const char* local_cand, const char* remote_cand, const char* relay_proto,

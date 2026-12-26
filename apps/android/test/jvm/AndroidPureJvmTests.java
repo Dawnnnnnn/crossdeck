@@ -336,6 +336,131 @@ public final class AndroidPureJvmTests {
         assertEquals("UPnP 203.0.113.5:51000 ✓ (↻2)", diag.portMappingSummary(), "portMappingSummary");
         assertEquals("自动降级 1 次 (high-loss)", diag.degradeSummary(), "degradeSummary");
         assertTrue(diag.hasP2pDiagnostics(), "hasP2pDiagnostics");
+
+        // Read-only relay auto-optimizing status display (suppressed under debug forceRelay and direct P2P)
+        RemoteNetworkStatistics.Report udpRelay = new RemoteNetworkStatistics.Report(
+                statsReport(1, true, 42.0).put("connectionModeKey", "relay_udp"));
+        assertTrue(udpRelay.isAutoOptimizingRelay(false), "auto UDP relay optimizes direct P2P");
+        assertFalse(udpRelay.isAutoOptimizingRelay(true), "forceRelay UDP relay does not show auto-optimizing");
+        assertEquals("UDP 中继 · 自动优化直连中", udpRelay.modeDisplayLabel(false), "auto UDP relay display");
+        assertEquals("UDP 中继", udpRelay.modeDisplayLabel(true), "forceRelay UDP relay display");
+
+        RemoteNetworkStatistics.Report tcpRelay = new RemoteNetworkStatistics.Report(
+                statsReport(1, true, 55.0).put("connectionModeKey", "relay_tcp"));
+        assertEquals("TCP 中继 · 自动优化直连中", tcpRelay.modeDisplayLabel(false), "auto TCP relay display");
+        assertEquals("TCP 中继", tcpRelay.modeDisplayLabel(true), "forceRelay TCP relay display");
+
+        RemoteNetworkStatistics.Snapshot relaySnap = new RemoteNetworkStatistics.Snapshot(
+                udpRelay, 60, 1920, 1080, 20.0, 42.0, "H264", "MediaCodec", "Win", "DXGI");
+        assertTrue(relaySnap.isAutoOptimizingRelay(false), "snapshot auto relay true");
+        assertFalse(relaySnap.isAutoOptimizingRelay(true), "snapshot forceRelay false");
+        assertEquals("UDP 中继 · 自动优化直连中", relaySnap.modeDisplay(false), "snapshot auto relay display");
+        assertEquals("UDP 中继", relaySnap.modeDisplay(true), "snapshot forceRelay display");
+
+        RemoteNetworkStatistics.Report directPub = new RemoteNetworkStatistics.Report(
+                statsReport(0, true, 16.0).put("connectionModeKey", "public_direct"));
+        RemoteNetworkStatistics.Snapshot directSnap = new RemoteNetworkStatistics.Snapshot(
+                directPub, 60, 1920, 1080, 12.0, 16.0, "H264", "MediaCodec", "Win", "DXGI");
+        assertFalse(directSnap.isAutoOptimizingRelay(false), "direct session never auto-optimizing");
+        assertFalse(directSnap.isAutoOptimizingRelay(true), "direct session forceRelay false");
+        assertEquals("公网直连", directSnap.modeDisplay(false), "direct mode display unchanged");
+
+        RemoteNetworkStatistics.Snapshot nullReportSnap = new RemoteNetworkStatistics.Snapshot(
+                null, 0, 0, 0, Double.NaN, Double.NaN, "", "", "—", "");
+        assertFalse(nullReportSnap.isAutoOptimizingRelay(false), "null report not auto-optimizing");
+        assertEquals("—", nullReportSnap.modeDisplay(false), "null report dash");
+    }
+
+    private static void testNetworkChangeTrackerCapabilitiesAndDebounce() {
+        assertEquals(1000L, RemoteNetworkStatistics.NetworkChangeTracker.DEBOUNCE_MS,
+                "network change debounce must be 1000ms");
+
+        int wifiValidated = RemoteNetworkStatistics.networkCapabilityFingerprint(
+                true, false, false, false, true);
+        int wifiUnvalidated = RemoteNetworkStatistics.networkCapabilityFingerprint(
+                true, false, false, false, false);
+        int wifiVpnValidated = RemoteNetworkStatistics.networkCapabilityFingerprint(
+                true, false, false, true, true);
+        int cellValidated = RemoteNetworkStatistics.networkCapabilityFingerprint(
+                false, true, false, false, true);
+        int ethValidated = RemoteNetworkStatistics.networkCapabilityFingerprint(
+                false, false, true, false, true);
+        assertTrue(wifiValidated != wifiUnvalidated, "VALIDATED changes fingerprint");
+        assertTrue(wifiValidated != wifiVpnValidated, "TRANSPORT_VPN changes fingerprint");
+        assertTrue(wifiValidated != cellValidated && cellValidated != ethValidated,
+                "underlying transport changes fingerprint");
+
+        RemoteNetworkStatistics.NetworkChangeTracker tracker = new RemoteNetworkStatistics.NetworkChangeTracker();
+        Object wifiNet = "net-wifi";
+        Object cellNet = "net-cell";
+        Object otherNet = "net-other";
+
+        // Initial callback only establishes baseline (no spurious startup dispatch)
+        assertFalse(tracker.onAvailable(wifiNet, "wlan0|192.168.1.10", wifiValidated),
+                "initial onAvailable does not notify");
+        assertTrue(tracker.isActiveNetwork(wifiNet), "active network tracked");
+
+        // RSSI / bandwidth micro-fluctuations keep the exact same key capability fingerprint
+        assertFalse(tracker.onCapabilitiesChanged(wifiNet, null, wifiValidated),
+                "unchanged capability fingerprint (RSSI jitter) must not notify");
+        assertFalse(tracker.onLinkPropertiesChanged(wifiNet, "wlan0|192.168.1.10",
+                RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN),
+                "unchanged link signature must not notify");
+
+        // VPN toggle on same network must notify
+        assertTrue(tracker.onCapabilitiesChanged(wifiNet, null, wifiVpnValidated),
+                "VPN enabled must notify");
+        assertFalse(tracker.onCapabilitiesChanged(wifiNet, null, wifiVpnValidated),
+                "repeated VPN fingerprint must not notify");
+        assertTrue(tracker.onCapabilitiesChanged(wifiNet, null, wifiValidated),
+                "VPN disabled must notify");
+
+        // VALIDATED loss and recovery must notify
+        assertTrue(tracker.onCapabilitiesChanged(wifiNet, null, wifiUnvalidated),
+                "VALIDATED lost must notify");
+        assertTrue(tracker.onCapabilitiesChanged(wifiNet, null, wifiValidated),
+                "VALIDATED restored must notify");
+
+        // Underlying transport switch on same handle or new network must notify
+        assertTrue(tracker.onCapabilitiesChanged(wifiNet, null, ethValidated),
+                "transport Wi-Fi -> Ethernet must notify");
+        assertTrue(tracker.onAvailable(cellNet, "rmnet0|100.64.2.3", cellValidated),
+                "switching default network Wi-Fi -> Cellular must notify");
+        assertTrue(tracker.isActiveNetwork(cellNet), "cellular network becomes active");
+
+        // Link IP address change on active network must notify
+        assertTrue(tracker.onLinkPropertiesChanged(cellNet, "rmnet0|100.64.2.9",
+                RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN),
+                "IP address change must notify");
+
+        // Losing a non-active network must be ignored
+        assertFalse(tracker.shouldQueryFallbackForLost(otherNet), "non-active lost skips fallback query");
+        assertFalse(tracker.onLost(otherNet, null, "", RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN),
+                "non-active lost must not notify");
+        assertTrue(tracker.isActiveNetwork(cellNet), "active network preserved after unrelated lost");
+
+        // Losing active network with fallback switches cleanly and notifies
+        assertTrue(tracker.shouldQueryFallbackForLost(cellNet), "active lost queries fallback");
+        assertTrue(tracker.onLost(cellNet, wifiNet, "wlan0|192.168.1.20", wifiValidated),
+                "active lost with fallback must notify");
+        assertTrue(tracker.isActiveNetwork(wifiNet), "fallback network becomes active");
+
+        // Losing active network without fallback clears state; subsequent recovery notifies
+        assertTrue(tracker.onLost(wifiNet, null, "", RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN),
+                "active lost without fallback must notify");
+        assertFalse(tracker.isActiveNetwork(wifiNet), "active network cleared");
+        assertTrue(tracker.onAvailable(wifiNet, "wlan0|192.168.1.20", wifiValidated),
+                "recovery after loss must notify");
+
+        // Startup with unknown capabilities hydrates baseline on first capabilities callback without false trigger
+        RemoteNetworkStatistics.NetworkChangeTracker hydrating = new RemoteNetworkStatistics.NetworkChangeTracker();
+        assertFalse(hydrating.onAvailable(wifiNet, "wlan0|192.168.1.5",
+                RemoteNetworkStatistics.NETWORK_CAPABILITY_UNKNOWN),
+                "startup with unknown caps does not notify");
+        assertFalse(hydrating.onCapabilitiesChanged(wifiNet, null, wifiValidated),
+                "first capability hydration on same network does not falsely notify");
+        assertTrue(hydrating.onCapabilitiesChanged(wifiNet, null, wifiVpnValidated),
+                "subsequent VPN change after hydration notifies");
     }
 
     private static void testRemoteNetworkStatisticsRuntimeAndStutter() throws Exception {
@@ -698,6 +823,7 @@ public final class AndroidPureJvmTests {
         runTest("org.json minimal parser round-trip & error checks", AndroidPureJvmTests::testOrgJsonRoundTripAndErrors);
         runTest("AppUpdatePackage dated/undated/leap-year/manifest/digest", AndroidPureJvmTests::testAppUpdatePackageDatedAndUndated);
         runTest("RemoteNetworkStatistics P2P/Relay badges, modes & diagnostics", AndroidPureJvmTests::testRemoteNetworkStatisticsModesAndBadges);
+        runTest("RemoteNetworkStatistics NetworkChangeTracker capability fingerprint & debounce", AndroidPureJvmTests::testNetworkChangeTrackerCapabilitiesAndDebounce);
         runTest("RemoteNetworkStatistics runtime window, EWMA & StutterDetector", AndroidPureJvmTests::testRemoteNetworkStatisticsRuntimeAndStutter);
         runTest("RecentConnectionPresence snapshot, expiry & malformed guard", AndroidPureJvmTests::testRecentConnectionPresence);
         runTest("RemoteViewport geometry, zoom, pan & fixedPicture", AndroidPureJvmTests::testRemoteViewportGeometry);

@@ -29,10 +29,6 @@ final class NativeSession implements AutoCloseable {
     static final int MAX_CLIPBOARD_BYTES = 128 * 1024;
     static final int MAX_CHUNKED_CLIPBOARD_BYTES = 4 * 1024 * 1024;
     static final String PREFERRED_VIDEO_CODEC_PREFERENCE = "preferredVideoCodec";
-    static final int ROUTE_AUTO = 0;
-    static final int ROUTE_FORCE_P2P = 1;
-    static final int ROUTE_FORCE_RELAY_UDP = 2;
-    static final int ROUTE_FORCE_RELAY_TCP_TLS = 3;
     static { System.loadLibrary("crossdesk_android"); }
     interface Listener {
         void status(String message);
@@ -85,8 +81,8 @@ final class NativeSession implements AutoCloseable {
     static final String SESSION_PROXY_PREFERENCE = "proxyRemoteSession";
     static final String FORCE_RELAY_PREFERENCE = "forceRelay";
     final boolean proxyRemoteSession;
-    private boolean forceRelay;
-    void setForceRelayOverride(boolean value) { if (value) forceRelay = true; }
+    private final boolean forceRelay;
+    boolean isForceRelay() { return forceRelay && !direct; }
     private final int preferredVideoCodec;
     private final String host, scope;
     private final boolean direct;
@@ -1213,20 +1209,6 @@ final class NativeSession implements AutoCloseable {
             if (!ok) ui(() -> listener.autoMatchResolutionFailed(requestId));
         });
     }
-    void switchNetworkRoute(int preference) {
-        if (closed || !connected || direct || preference < ROUTE_AUTO || preference > ROUTE_FORCE_RELAY_TCP_TLS) return;
-        execute(() -> {
-            boolean ok = connected && handle != 0 && nSwitchNetworkRoute(handle, preference);
-            if (!ok) ui(() -> listener.controlFeedback(L10n.tr("路由切换失败，请重试。")));
-        });
-    }
-    void restartP2pPunch() {
-        if (closed || !connected || direct) return;
-        execute(() -> {
-            boolean ok = connected && handle != 0 && nRestartP2pPunch(handle);
-            ui(() -> listener.controlFeedback(L10n.tr(ok ? "已请求重新打洞" : "路由切换失败，请重试。")));
-        });
-    }
     void rememberDisplayResolution(RemoteDisplayResolutions.Display display){
         if(!closed&&connected)resolutionStore.remember(host,port,remote,display);
     }
@@ -1687,8 +1669,6 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nClipboard(long handle, byte[] data);
     private static native boolean nSecureAttention(long handle);
     private static native boolean nLockWorkstation(long handle);
-    private static native boolean nSwitchNetworkRoute(long handle, int preference);
-    private static native boolean nRestartP2pPunch(long handle);
     private static native boolean nDisplayDpiQuery(long handle, int displayId, String displayKey, long requestId);
     private static native boolean nDisplayDpiSet(long handle, int displayId, String displayKey, int dpiPercent, long requestId);
     private static native boolean nRemoteUpdate(long handle, int action, long requestId);
