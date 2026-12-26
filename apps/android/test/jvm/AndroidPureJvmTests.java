@@ -1155,6 +1155,63 @@ public final class AndroidPureJvmTests {
         assertFalse(tracker.isDesiredEnabled(), "local unlock clears desiredEnabled");
         tracker.onAutoReconnected(false);
         assertFalse(tracker.isRestorePending(), "no restore after local unlock");
+
+        // User-initiated disable in-flight MUST NOT be flipped back to desiredEnabled=true
+        // by periodic 1Hz ticks or same-revision host heartbeats before state=4/1 arrives.
+        RemotePrivacyScreen userDisableScreen = new RemotePrivacyScreen();
+        RemotePrivacyScreen.ReconnectRestoreTracker disableTracker =
+                new RemotePrivacyScreen.ReconnectRestoreTracker();
+        userDisableScreen.receive(privacyStatusMsg(3, true, true, false, 1L, "", 0L), 30_000L);
+        assertFalse(disableTracker.observeStatus(userDisableScreen, 30_000L, false),
+                "confirmed ON records desiredEnabled");
+        assertTrue(disableTracker.isDesiredEnabled(), "desiredEnabled true while ON");
+        long disableReqId = userDisableScreen.begin(30_200L, false);
+        assertTrue(disableReqId > 0, "user disable begin succeeds");
+        assertTrue(userDisableScreen.isDisableRequested(), "disableRequested set in-flight");
+        disableTracker.onUserAction(false);
+        assertFalse(disableTracker.isDesiredEnabled(), "user disable clears desiredEnabled");
+        // Periodic tick before host responds: screen.enabled() is still true, must keep desiredEnabled=false.
+        assertFalse(disableTracker.observeStatus(userDisableScreen, 30_500L, false),
+                "in-flight disable observeStatus does not restore");
+        assertFalse(disableTracker.isDesiredEnabled(),
+                "in-flight disable must not flip desiredEnabled back to true");
+        // Same-revision heartbeat before state=4/1 arrives.
+        userDisableScreen.receive(privacyStatusMsg(3, true, true, false, 1L, "", 0L), 30_800L);
+        assertTrue(userDisableScreen.isDisableRequested(), "same-rev heartbeat keeps disableRequested");
+        assertFalse(disableTracker.observeStatus(userDisableScreen, 30_800L, false),
+                "same-rev heartbeat does not restore");
+        assertFalse(disableTracker.isDesiredEnabled(),
+                "same-rev heartbeat must not flip desiredEnabled back to true");
+        // Host transitions stopping (4) -> off (1).
+        userDisableScreen.receive(privacyStatusMsg(4, true, true, false, 2L, "", 0L), 31_000L);
+        assertFalse(disableTracker.observeStatus(userDisableScreen, 31_000L, false), "stopping status");
+        assertFalse(disableTracker.isDesiredEnabled(), "stopping keeps desiredEnabled false");
+        userDisableScreen.receive(privacyStatusMsg(1, true, false, false, 3L, "", 0L), 31_200L);
+        assertFalse(userDisableScreen.isDisableRequested(), "off clears disableRequested");
+        assertFalse(disableTracker.observeStatus(userDisableScreen, 31_200L, false), "off status");
+        assertFalse(disableTracker.isDesiredEnabled(), "off keeps desiredEnabled false");
+        disableTracker.onAutoReconnected(false);
+        assertFalse(disableTracker.isRestorePending(),
+                "auto-reconnect after voluntary disable must not schedule restore");
+        RemotePrivacyScreen postDisableReconnected = new RemotePrivacyScreen();
+        postDisableReconnected.receive(privacyStatusMsg(1, true, false, false, 1L, "", 0L), 32_000L);
+        assertFalse(disableTracker.observeStatus(postDisableReconnected, 32_000L, false),
+                "auto-reconnect after voluntary disable must not re-enable privacy screen");
+
+        // Send failure during disable also preserves desiredEnabled=false until a fresh status arrives.
+        RemotePrivacyScreen failDisableScreen = new RemotePrivacyScreen();
+        RemotePrivacyScreen.ReconnectRestoreTracker failTracker =
+                new RemotePrivacyScreen.ReconnectRestoreTracker();
+        failDisableScreen.receive(privacyStatusMsg(3, true, true, false, 1L, "", 0L), 40_000L);
+        failTracker.observeStatus(failDisableScreen, 40_000L, false);
+        long failedDisableId = failDisableScreen.begin(40_100L, false);
+        failTracker.onUserAction(false);
+        failDisableScreen.failed(failedDisableId);
+        assertFalse(failDisableScreen.failure.isEmpty(), "failure message recorded");
+        assertFalse(failTracker.observeStatus(failDisableScreen, 40_200L, false),
+                "failed disable observeStatus returns false");
+        assertFalse(failTracker.isDesiredEnabled(),
+                "failed disable must not flip desiredEnabled back to true");
     }
 
     public static void main(String[] args) throws Exception {

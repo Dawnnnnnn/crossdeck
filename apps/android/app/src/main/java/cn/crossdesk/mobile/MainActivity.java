@@ -3890,7 +3890,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (session != null) {
             if (session.privacyScreen.unlockNotice) {
                 privacyRestoreTracker.onLocalUnlock();
-            } else if (session.privacyScreen.enabled(android.os.SystemClock.elapsedRealtime())) {
+            } else if (session.privacyScreen.enabled(android.os.SystemClock.elapsedRealtime())
+                    && !session.privacyScreen.isDisableRequested()
+                    && session.privacyScreen.failure.isEmpty()) {
                 privacyRestoreTracker.setDesiredEnabled(true);
             }
             session.close();
@@ -3945,7 +3947,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (session != null) {
             if (session.privacyScreen.unlockNotice) {
                 privacyRestoreTracker.onLocalUnlock();
-            } else if (session.privacyScreen.enabled(android.os.SystemClock.elapsedRealtime())) {
+            } else if (session.privacyScreen.enabled(android.os.SystemClock.elapsedRealtime())
+                    && !session.privacyScreen.isDisableRequested()
+                    && session.privacyScreen.failure.isEmpty()) {
                 privacyRestoreTracker.setDesiredEnabled(true);
             }
             session.close();

@@ -1,5 +1,6 @@
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -1164,22 +1165,18 @@ int main() {
         {
           std::ofstream out(mig_path, std::ios::binary | std::ios::trunc);
           out << R"({
-  "devices": {
+  "version": 1,
+  "devices": {},
+  "video_settings": {
+    "legacy-preset-4": [0, 30, 2],
+    "polluted-tuple": [0, 30, 0],
+    "esports-clean": [2, 120, 1]
+  },
+  "toolbar": {
     "legacy-preset-4": {
-      "video_quality": 0,
-      "video_frame_rate": 30,
-      "video_preference": 2,
       "quality_preset": 4
     },
-    "polluted-tuple": {
-      "video_quality": 0,
-      "video_frame_rate": 30,
-      "video_preference": 0
-    },
     "esports-clean": {
-      "video_quality": 2,
-      "video_frame_rate": 120,
-      "video_preference": 1,
       "quality_preset": 3
     }
   }
@@ -1200,8 +1197,8 @@ int main() {
                      "legacy quality_preset=4 device must migrate to SmartBalanced {2,60,1}");
         ok &= Expect(dev_b.has_value() && dev_b->quality == 2 &&
                          dev_b->frame_rate == 60 && dev_b->preference == 1 &&
-                         preset_b.has_value() && *preset_b == 0,
-                     "polluted {0,30,!=1} device must migrate to SmartBalanced {2,60,1}");
+                         !preset_b.has_value(),
+                     "polluted {0,30,!=1} device must migrate to SmartBalanced {2,60,1} without fabricating toolbar preset");
         ok &= Expect(dev_c.has_value() && dev_c->quality == 2 &&
                          dev_c->frame_rate == 120 && dev_c->preference == 1 &&
                          preset_c.has_value() && *preset_c == 3,

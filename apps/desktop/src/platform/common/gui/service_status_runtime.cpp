@@ -127,7 +127,7 @@ void GuiRuntime::ApplyRemoteScreenLockStatus(
       const bool idle_or_done =
           props.unlock_.step == unlock::Step::idle ||
           props.unlock_.step == unlock::Step::done;
-      if (idle_or_done && props.unlock_.auto_attempted_lock_revision != lock_cycle) {
+      if (idle_or_done && props.unlock_.auto_attempted_lock_revision == 0) {
         props.unlock_.auto_attempted_lock_revision = lock_cycle;
         trigger_auto_unlock = true;
       }
@@ -168,8 +168,7 @@ RemoteScreenLockSnapshot GuiRuntime::GetRemoteScreenLockSnapshot(
     }
     return snap;
   }
-  if (props->remote_service_interactive_stage_ == "lock-screen" ||
-      props->remote_service_interactive_stage_ == "credential-ui") {
+  if (props->remote_service_interactive_stage_ == "lock-screen") {
     snap.received = false;
     snap.locked = true;
     snap.unlockable = false;

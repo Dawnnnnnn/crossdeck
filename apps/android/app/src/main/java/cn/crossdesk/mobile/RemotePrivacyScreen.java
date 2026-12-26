@@ -51,7 +51,9 @@ final class RemotePrivacyScreen {
                 return false;
             }
             if (screen.enabled(now)) {
-                desiredEnabled = true;
+                if (!screen.disableRequested && screen.failure.isEmpty()) {
+                    desiredEnabled = true;
+                }
                 restorePending = false;
                 return false;
             }
@@ -138,9 +140,13 @@ final class RemotePrivacyScreen {
             lockScreenSupported = support && Boolean.TRUE.equals(value.opt("lock_screen_supported"));
             inputBlockSupported = blockSupport; inputBlocked = blocked; reason = detail;
             received = true; receivedAt = now; failure = "";
-            if (pending && (int)(revision - requestRevision) > 0 && state != 2 && state != 4) pending = false;
+            if (pending && (int)(revision - requestRevision) > 0 && state != 2 && state != 4) {
+                pending = false;
+                disableRequested = false;
+            }
         } catch (org.json.JSONException ignored) { }
     }
+    boolean isDisableRequested() { return disableRequested; }
     boolean active() { return overlay || remotePaused || state == 2 || state == 3 || state == 4; }
     boolean needsSync(long now) { return received && now - receivedAt >= SYNC_STALE_MS; }
     boolean consumeQuerySlot(long now, boolean force) {

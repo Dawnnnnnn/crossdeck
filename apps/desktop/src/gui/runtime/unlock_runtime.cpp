@@ -382,6 +382,10 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
     if (state.unlock && state.unlock->request) {
       return;
     }
+    // Do not clobber an active non-expired offer on an automatic trigger race.
+    if (!manual && state.unlock && now < state.unlock->deadline) {
+      return;
+    }
     // Replace any idle/stale offer with a fresh reentrant round.
     state.unlock.reset();
     state.unlock_requested = true;
@@ -514,6 +518,9 @@ void GuiRuntime::HandleSessionUnlockMessage(const std::string& id, PeerEventHand
     state.request_pending = false;
     state.request_deadline = {};
     state.manual_trigger = manual_offer;
+    if (!manual_offer && state.auto_attempted_lock_revision == 0) {
+      state.auto_attempted_lock_revision = 1;
+    }
     state.saved.reset();
     state.to_save.reset();
     session->unlock_default_mode_ = state.offer.default_mode;
