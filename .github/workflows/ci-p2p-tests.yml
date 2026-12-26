@@ -18,15 +18,69 @@ concurrency:
 
 jobs:
   p2p-unit-tests:
-    name: P2P/NAT & QoS C++ Unit Tests (12 suites)
+    name: Full-Dimension Linux Regression Gate (P2P/QoS/Video/Security/Android/Static)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      run_win_x86_smoke: ${{ steps.detect-win-smoke.outputs.run }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+
+      - name: Detect whether Windows x86 MiniRTC smoke test is required
+        id: detect-win-smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_call" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Windows x86 smoke test required (${{ github.event_name }})."
+            exit 0
+          fi
+
+          CHANGED_FILES=""
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              CHANGED_FILES="$(git diff --name-only HEAD^1 HEAD || true)"
+            else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "Unable to resolve PR base parent; enabling Windows x86 smoke test safely."
+              exit 0
+            fi
+          elif [[ "${{ github.event_name }}" == "push" ]]; then
+            BEFORE="${{ github.event.before }}"
+            if [[ -n "${BEFORE}" && "${BEFORE}" != "0000000000000000000000000000000000000000" ]]; then
+              if ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                git fetch --no-tags --depth=1 origin "${BEFORE}" 2>/dev/null || true
+              fi
+              if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                CHANGED_FILES="$(git diff --name-only "${BEFORE}" HEAD || true)"
+              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                CHANGED_FILES="$(git diff --name-only HEAD~1 HEAD || true)"
+              fi
+            elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              CHANGED_FILES="$(git diff --name-only HEAD~1 HEAD || true)"
+            fi
+          fi
+
+          if [[ -z "${CHANGED_FILES}" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Changed file list unavailable; enabling Windows x86 smoke test safely."
+            exit 0
+          fi
+
+          if printf '%s\n' "${CHANGED_FILES}" | grep -Eq '^(deps/submodules/minirtc/|\.github/workflows/ci-p2p-tests\.yml$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "MiniRTC or workflow changes detected; Windows x86 smoke test will run."
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No MiniRTC/workflow changes detected; skipping Windows x86 smoke test to save runner quota."
+          fi
 
       - name: Verify client version consistency
-        run: python3 scripts/version.py check client
+        run: python3 -B scripts/version.py check client
 
       - name: Install C++ build and test dependencies
         run: |
@@ -127,242 +181,24 @@ jobs:
           restore-keys: |
             ubuntu24-p2p-ccache-v1-
 
-      - name: Compile and run all 12 MiniRTC C++ unit test suites
+      - name: Compile and run full-dimension Linux regression gate
         env:
           CCACHE_DIR: ${{ runner.temp }}/dummy
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/crossdesk-p2p-ccache"
+          export CROSSDESK_NICE_PREFIX="$HOME/.cache/crossdesk-ci/nice-install"
           mkdir -p "${CCACHE_DIR}"
           ccache -M 500M
           ccache -z
 
-          NICE_PREFIX="$HOME/.cache/crossdesk-ci/nice-install"
-          MINIRTC_DIR="${PWD}/deps/submodules/minirtc"
-          BUILD_DIR="/tmp/p2p-unit-tests"
-          rm -rf "${BUILD_DIR}"
-          mkdir -p "${BUILD_DIR}/obj" "${BUILD_DIR}/bin"
-
-          PKG_CFLAGS="$(PKG_CONFIG_PATH="${NICE_PREFIX}/lib/pkgconfig" pkg-config --cflags glib-2.0 gio-2.0 gobject-2.0 openssl)"
-          PKG_LIBS="$(PKG_CONFIG_PATH="${NICE_PREFIX}/lib/pkgconfig" pkg-config --libs glib-2.0 gio-2.0 gobject-2.0 openssl)"
-
-          COMMON_CXXFLAGS=(
-            -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
-            -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_WARN
-            -DSPDLOG_FMT_EXTERNAL
-            -DASIO_STANDALONE
-            -I"${NICE_PREFIX}/include"
-            -I"${MINIRTC_DIR}/src/api"
-            -I"${MINIRTC_DIR}/src/common"
-            -I"${MINIRTC_DIR}/src/log"
-            -I"${MINIRTC_DIR}/src/ice"
-            -I"${MINIRTC_DIR}/src/transport"
-            -I"${MINIRTC_DIR}/src/ws"
-            ${PKG_CFLAGS}
-          )
-
-          CORE_SOURCES=(
-            "${MINIRTC_DIR}/src/ice/ice_agent.cpp"
-            "${MINIRTC_DIR}/src/ice/ice_path_cache.cpp"
-            "${MINIRTC_DIR}/src/ice/path_intelligence.cpp"
-            "${MINIRTC_DIR}/src/ice/port_mapping.cpp"
-            "${MINIRTC_DIR}/src/ice/punch_budget.cpp"
-            "${MINIRTC_DIR}/src/ice/punch_config.cpp"
-            "${MINIRTC_DIR}/src/ice/punch_coordinator.cpp"
-            "${MINIRTC_DIR}/src/ice/punch_firewall.cpp"
-            "${MINIRTC_DIR}/src/ice/punch_protocol.cpp"
-            "${MINIRTC_DIR}/src/ice/punch_runtime.cpp"
-            "${MINIRTC_DIR}/src/ice/punch_scheduler.cpp"
-            "${MINIRTC_DIR}/src/ice/stun_fallback.cpp"
-            "${MINIRTC_DIR}/src/ice/stun_probe.cpp"
-            "${MINIRTC_DIR}/src/ice/tcp_punch.cpp"
-            "${MINIRTC_DIR}/src/transport/route_quality_monitor.cpp"
-            "${MINIRTC_DIR}/src/log/log.cpp"
-            "${MINIRTC_DIR}/src/common/common.cpp"
-          )
-
-          echo "Compiling MiniRTC ICE/P2P core objects with ccache..."
-          OBJ_FILES=()
-          PIDS=()
-          for src in "${CORE_SOURCES[@]}"; do
-            base="$(basename "${src}" .cpp)"
-            obj="${BUILD_DIR}/obj/${base}.o"
-            OBJ_FILES+=("${obj}")
-            ccache g++ "${COMMON_CXXFLAGS[@]}" -c "${src}" -o "${obj}" &
-            PIDS+=($!)
-            if (( ${#PIDS[@]} >= $(nproc) )); then
-              wait "${PIDS[0]}"
-              PIDS=("${PIDS[@]:1}")
-            fi
-          done
-          for pid in "${PIDS[@]}"; do
-            wait "${pid}"
-          done
-          ar rcs "${BUILD_DIR}/libice_p2p.a" "${OBJ_FILES[@]}"
-
-          TESTS=(
-            libnice_top1_test
-            libnice_resilience_test
-            stun_probe_test
-            tcp_punch_test
-            punch_v2_engine_test
-            udp_punch_fallback_test
-            p2p_e2e_simulation_test
-            p2p_infra_test
-            path_intelligence_test
-            route_quality_monitor_test
-          )
-
-          echo "Compiling lan_low_latency_pacer_test..."
-          ccache g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-variable \
-            -I"${MINIRTC_DIR}/src/common" -I"${MINIRTC_DIR}/src/qos" \
-            "${MINIRTC_DIR}/tests/lan_low_latency_pacer_test.cpp" \
-            "${MINIRTC_DIR}/src/common/api/units/"*.cc \
-            -o "${BUILD_DIR}/bin/lan_low_latency_pacer_test"
-
-          echo "Compiling amf_low_latency_rate_control_test..."
-          ccache g++ -std=c++17 -O2 -Wall -Wextra -Werror \
-            -I"${MINIRTC_DIR}/src/common" \
-            -I"${MINIRTC_DIR}/src/media/video/encode" \
-            -I"${MINIRTC_DIR}/src/media/video/encode/amf" \
-            -I"${MINIRTC_DIR}/src/transport" \
-            "${MINIRTC_DIR}/tests/amf_low_latency_rate_control_test.cpp" \
-            -o "${BUILD_DIR}/bin/amf_low_latency_rate_control_test"
-
-          echo "Compiling video_latency_jitter_test..."
-          ccache g++ -std=c++17 -O2 -Wall -Wextra -Werror \
-            -I"apps/desktop/src/gui" \
-            "apps/desktop/tests/video_latency_jitter_test.cpp" \
-            -o "${BUILD_DIR}/bin/video_latency_jitter_test"
-
-          echo "Compiling qos_low_latency_test..."
-          mkdir -p "${BUILD_DIR}/qobj"
-          QOS_INC_FLAGS=()
-          while IFS= read -r d; do
-            QOS_INC_FLAGS+=(-I"${d}")
-          done < <(find "${MINIRTC_DIR}/src" -type d)
-          QOS_CXXFLAGS=(
-            -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
-            -Wno-unused-but-set-variable -Wno-reorder -Wno-unused-function
-            -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_DEBUG
-            -DSPDLOG_FMT_EXTERNAL
-            "${QOS_INC_FLAGS[@]}"
-          )
-          QOS_SOURCES=(
-            "${MINIRTC_DIR}/src/qos/acknowledged_bitrate_estimator.cc"
-            "${MINIRTC_DIR}/src/qos/acknowledged_bitrate_estimator_interface.cc"
-            "${MINIRTC_DIR}/src/qos/aimd_rate_control.cc"
-            "${MINIRTC_DIR}/src/qos/alr_detector.cc"
-            "${MINIRTC_DIR}/src/qos/bitrate_estimator.cc"
-            "${MINIRTC_DIR}/src/qos/bitrate_prober.cc"
-            "${MINIRTC_DIR}/src/qos/bwe_defines.cc"
-            "${MINIRTC_DIR}/src/qos/congestion_control.cpp"
-            "${MINIRTC_DIR}/src/qos/delay_based_bwe.cc"
-            "${MINIRTC_DIR}/src/qos/histogram.cc"
-            "${MINIRTC_DIR}/src/qos/inter_arrival_delta.cc"
-            "${MINIRTC_DIR}/src/qos/interval_budget.cc"
-            "${MINIRTC_DIR}/src/qos/link_capacity_estimator.cc"
-            "${MINIRTC_DIR}/src/qos/loss_based_bwe_v2.cc"
-            "${MINIRTC_DIR}/src/qos/nack_requester.cc"
-            "${MINIRTC_DIR}/src/qos/pacing_controller.cc"
-            "${MINIRTC_DIR}/src/qos/packet_loss_tracker.cc"
-            "${MINIRTC_DIR}/src/qos/prioritized_packet_queue.cc"
-            "${MINIRTC_DIR}/src/qos/probe_bitrate_estimator.cc"
-            "${MINIRTC_DIR}/src/qos/probe_controller.cc"
-            "${MINIRTC_DIR}/src/qos/robust_throughput_estimator.cc"
-            "${MINIRTC_DIR}/src/qos/rtp_rtcp_defines.cc"
-            "${MINIRTC_DIR}/src/qos/send_side_bandwidth_estimation.cc"
-            "${MINIRTC_DIR}/src/qos/trendline_estimator.cc"
-            "${MINIRTC_DIR}/src/common/api/transport/network_types.cc"
-            "${MINIRTC_DIR}/src/common/api/units/data_rate.cc"
-            "${MINIRTC_DIR}/src/common/api/units/data_size.cc"
-            "${MINIRTC_DIR}/src/common/api/units/frequency.cc"
-            "${MINIRTC_DIR}/src/common/api/units/time_delta.cc"
-            "${MINIRTC_DIR}/src/common/api/units/timestamp.cc"
-            "${MINIRTC_DIR}/src/common/rtc_base/numerics/exp_filter.cc"
-            "${MINIRTC_DIR}/src/common/rtc_base/numerics/event_based_exponential_moving_average.cc"
-            "${MINIRTC_DIR}/src/common/rtc_base/bitrate_tracker.cc"
-            "${MINIRTC_DIR}/src/common/rtc_base/rate_statistics.cc"
-            "${MINIRTC_DIR}/src/log/log.cpp"
-          )
-          QOS_OBJS=()
-          PIDS=()
-          for src in "${QOS_SOURCES[@]}"; do
-            obj="${BUILD_DIR}/qobj/$(basename "${src}").o"
-            QOS_OBJS+=("${obj}")
-            ccache g++ "${QOS_CXXFLAGS[@]}" -c "${src}" -o "${obj}" &
-            PIDS+=($!)
-            if (( ${#PIDS[@]} >= $(nproc) )); then
-              wait "${PIDS[0]}"
-              PIDS=("${PIDS[@]:1}")
-            fi
-          done
-          for pid in "${PIDS[@]}"; do
-            wait "${pid}"
-          done
-          ccache g++ "${QOS_CXXFLAGS[@]}" \
-            "${MINIRTC_DIR}/tests/qos_low_latency_test.cpp" \
-            "${QOS_OBJS[@]}" -lspdlog -lfmt -lpthread \
-            -o "${BUILD_DIR}/bin/qos_low_latency_test"
-
-          echo "Compiling 10 P2P test binaries..."
-          PIDS=()
-          for t in "${TESTS[@]}"; do
-            ccache g++ "${COMMON_CXXFLAGS[@]}" \
-              "${MINIRTC_DIR}/tests/${t}.cpp" \
-              "${BUILD_DIR}/libice_p2p.a" \
-              "${NICE_PREFIX}/lib/libnice.a" \
-              ${PKG_LIBS} -lspdlog -lfmt -lpthread \
-              -o "${BUILD_DIR}/bin/${t}" &
-            PIDS+=($!)
-            if (( ${#PIDS[@]} >= $(nproc) )); then
-              wait "${PIDS[0]}"
-              PIDS=("${PIDS[@]:1}")
-            fi
-          done
-          for pid in "${PIDS[@]}"; do
-            wait "${pid}"
-          done
-
-          TESTS=(lan_low_latency_pacer_test amf_low_latency_rate_control_test video_latency_jitter_test qos_low_latency_test "${TESTS[@]}")
+          python3 -B scripts/run_local_regression.py \
+            --suite all \
+            --jobs "$(nproc)" \
+            --allow-missing-mcp \
+            --ci-summary "${GITHUB_STEP_SUMMARY}"
 
           ccache -s || true
-
-          python3 - "${BUILD_DIR}/bin" "${TESTS[@]}" <<'PY'
-          import os, subprocess, sys, time
-          bin_dir = sys.argv[1]
-          tests = sys.argv[2:]
-          failures = 0
-          total_time = 0.0
-          rows = []
-          for name in tests:
-              exe = f"{bin_dir}/{name}"
-              print(f"\n=== Running {name} ===", flush=True)
-              t0 = time.monotonic()
-              proc = subprocess.run([exe], capture_output=True, text=True)
-              elapsed = time.monotonic() - t0
-              total_time += elapsed
-              if proc.stdout:
-                  print(proc.stdout.rstrip(), flush=True)
-              if proc.stderr:
-                  print(proc.stderr.rstrip(), file=sys.stderr, flush=True)
-              ok = (proc.returncode == 0)
-              if not ok:
-                  failures += 1
-              rows.append((name, "PASS" if ok else f"FAIL ({proc.returncode})", f"{elapsed:.2f}s"))
-              print(f"[{'PASS' if ok else 'FAIL'}] {name} ({elapsed:.2f}s)", flush=True)
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as f:
-                  f.write("## P2P/NAT Unit Tests Summary\n\n| Suite | Status | Duration |\n|---|---|---|\n")
-                  for n, st, dur in rows:
-                      f.write(f"| `{n}` | {st} | {dur} |\n")
-                  f.write(f"\n**Total:** {len(tests) - failures}/{len(tests)} passed in {total_time:.2f}s\n")
-
-          print(f"\nSummary: {len(tests) - failures}/{len(tests)} suites passed in {total_time:.2f}s")
-          sys.exit(1 if failures else 0)
-          PY
 
       - name: Check unit-test ccache for content changes
         id: cache-fingerprint
@@ -379,6 +215,9 @@ jobs:
 
   windows-x86-smoke-test:
     name: Windows x86 MiniRTC Connection Smoke Test
+    needs:
+      - p2p-unit-tests
+    if: ${{ github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch' || needs.p2p-unit-tests.outputs.run_win_x86_smoke == 'true' }}
     runs-on: windows-2022
     timeout-minutes: 30
     env:

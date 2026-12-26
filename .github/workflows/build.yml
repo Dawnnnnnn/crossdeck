@@ -264,6 +264,23 @@ jobs:
           xmake b -vy -j4 --root crossdesk
           du -sh "${RUNNER_TEMP}/xmake-ccache" || true
 
+      - name: Run headless Linux amd64 Slint & updater regression tests
+        if: matrix.arch == 'amd64' && inputs.warmup_cache_only != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only run 100% headless-safe targets (Slint SoftwareRenderer platform & curl/Ed25519 updater).
+          # slint_ui_smoke_test invokes slint::run_event_loop() requiring a display server and is excluded here.
+          xmake b -vy -j4 --root \
+            version_checker_test \
+            update_checker_test \
+            slint_stream_render_test \
+            slint_popup_render_test
+          for target in version_checker_test update_checker_test slint_stream_render_test slint_popup_render_test; do
+            echo "=== Running ${target} ==="
+            xmake r -w "${RUNNER_TEMP}" --root "${target}"
+          done
+
       - name: Prune Linux ${{ matrix.arch }} Xmake build.ccache (LRU cap)
         if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
         shell: bash
@@ -785,6 +802,208 @@ jobs:
             Get-ChildItem $stageDir
           }
 
+      - name: Run real Windows x64 native & MSVC security hardening tests
+        if: matrix.arch == 'x64' && inputs.warmup_cache_only != true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "Building & running real Windows x64 Xmake test targets..."
+          $winTargets = @(
+            "windows_unattended_security_test",
+            "windows_service_lifetime_test",
+            "windows_manifest_resource_test",
+            "windows_keyboard_capturer_test"
+          )
+          xmake b -vy -j4 @winTargets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($t in $winTargets) {
+            Write-Host "=== Running $t ==="
+            xmake r $t
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Write-Host "Compiling & running desktop_security_hardening_test with real MSVC + NTFS ACLs..."
+          $outDir = Join-Path $env:RUNNER_TEMP "win-x64-sec-hardening"
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $stubsCpp = Join-Path $outDir "win_sec_stubs.cpp"
+          @'
+          #include "config_center/proxy_settings.h"
+          #include "platform/windows/service/autostart_control.h"
+          namespace crossdesk {
+          std::string ExportProxyCredential(const ProxySettings&, const std::filesystem::path&) { return {}; }
+          bool ImportProxyCredential(const ProxySettings&, const std::filesystem::path&, const std::string&) { return true; }
+          bool SupportsServiceAutostart() { return false; }
+          bool IsServiceAutostartEnabled() { return false; }
+          bool ServiceAutostartMatches(bool) { return true; }
+          bool SetServiceAutostart(bool, std::string&, const std::function<bool(std::string&)>&) { return true; }
+          }
+          '@ | Set-Content -Path $stubsCpp -Encoding UTF8
+
+          $luaScript = Join-Path $outDir "build_win_sec_test.lua"
+          @'
+          import("core.project.config")
+          import("core.project.project")
+
+          function main(out_dir, stubs_cpp)
+              config.load()
+              local root = os.projectdir()
+              local target_names = {"private_file", "crossdesk_wire", "windows_runtime_daemon", "config_center", "rd_log"}
+              local inc_seen, def_seen, ldir_seen, lib_seen, pkg_seen = {}, {}, {}, {}, {}
+              local inc_list, def_list, ldir_list, lib_list = {}, {}, {}, {}
+
+              local function add_inc(d, base)
+                  if not d or d == "" then return end
+                  local p = path.is_absolute(d) and d or (base and path.join(base, d) or d)
+                  p = path.normalize(p)
+                  if p:lower():find("slint", 1, true) then return end
+                  if os.isdir(p) and not inc_seen[p] then
+                      inc_seen[p] = true
+                      table.insert(inc_list, p)
+                  end
+              end
+              local function add_def(v)
+                  if not v or v == "" or def_seen[v] then return end
+                  if v:startswith("CROSSDESK_PORTABLE") then return end
+                  def_seen[v] = true
+                  table.insert(def_list, v)
+              end
+              local function add_ldir(d, base)
+                  if not d or d == "" then return end
+                  local p = path.is_absolute(d) and d or (base and path.join(base, d) or d)
+                  p = path.normalize(p)
+                  if os.isdir(p) and not ldir_seen[p] then
+                      ldir_seen[p] = true
+                      table.insert(ldir_list, p)
+                  end
+              end
+              local function add_lib(l)
+                  if not l or l == "" then return end
+                  if l:startswith("-l") then l = l:sub(3) end
+                  if not l:lower():endswith(".lib") then l = l .. ".lib" end
+                  local key = path.filename(l):lower()
+                  if not lib_seen[key] then
+                      lib_seen[key] = true
+                      table.insert(lib_list, l)
+                  end
+              end
+              local function collect_pkg(pkg)
+                  if not pkg or pkg_seen[pkg:name()] then return end
+                  if pkg:name():lower():find("slint", 1, true) then return end
+                  pkg_seen[pkg:name()] = true
+                  local idir = pkg:installdir()
+                  for _, d in ipairs(table.wrap(pkg:get("includedirs"))) do add_inc(d, idir) end
+                  for _, d in ipairs(table.wrap(pkg:get("sysincludedirs"))) do add_inc(d, idir) end
+                  for _, d in ipairs(table.wrap(pkg:get("defines"))) do add_def(d) end
+                  for _, d in ipairs(table.wrap(pkg:get("linkdirs"))) do add_ldir(d, idir) end
+                  if idir then add_ldir("lib", idir) end
+                  for _, f in ipairs(table.wrap(pkg:libraryfiles())) do
+                      if os.isfile(f) and f:lower():endswith(".lib") then
+                          add_lib(path.absolute(f))
+                      end
+                  end
+                  for _, l in ipairs(table.wrap(pkg:get("links"))) do add_lib(l) end
+                  for _, l in ipairs(table.wrap(pkg:get("syslinks"))) do add_lib(l) end
+                  for _, dep in pairs(pkg:deps() or {}) do collect_pkg(dep) end
+              end
+
+              local msvc = nil
+              for _, name in ipairs(target_names) do
+                  local t = assert(project.target(name), "target not found: " .. name)
+                  if not msvc then msvc = t:toolchain("msvc") end
+                  local sdir = t:scriptdir()
+                  for _, d in ipairs(table.wrap(t:get("includedirs"))) do add_inc(d, sdir) end
+                  for _, d in ipairs(table.wrap(t:get("sysincludedirs"))) do add_inc(d, sdir) end
+                  for _, d in ipairs(table.wrap(t:get("linkdirs"))) do add_ldir(d, sdir) end
+                  for _, l in ipairs(table.wrap(t:get("links"))) do add_lib(l) end
+                  for _, l in ipairs(table.wrap(t:get("syslinks"))) do add_lib(l) end
+                  if t:kind() == "static" and os.isfile(t:targetfile()) then
+                      add_lib(path.absolute(t:targetfile()))
+                  end
+                  for _, pkg in ipairs(t:orderpkgs()) do collect_pkg(pkg) end
+              end
+
+              for _, rel in ipairs({
+                  "apps/desktop/src",
+                  "apps/desktop/src/common",
+                  "apps/desktop/src/config_center",
+                  "apps/desktop/src/autostart",
+                  "apps/desktop/src/log",
+                  "apps/desktop/src/gui",
+                  "apps/desktop/src/gui/runtime",
+                  "libs/wire/include",
+                  "libs/controller/include",
+                  "deps/submodules/minirtc/src/api",
+              }) do
+                  add_inc(path.join(root, rel))
+              end
+              for _, syslib in ipairs({"Advapi32", "User32", "Shell32", "Winhttp", "Crypt32", "Ws2_32", "Bcrypt"}) do
+                  add_lib(syslib)
+              end
+
+              assert(msvc, "msvc toolchain not found")
+              local cl = assert(msvc:tool("cxx"), "cl.exe not found")
+              local link = assert(msvc:tool("ld"), "link.exe not found")
+              local runenvs = msvc:runenvs()
+
+              local sources = {
+                  path.join(root, "apps/desktop/tests/desktop_security_hardening_test.cpp"),
+                  path.join(root, "apps/desktop/src/common/desktop_automation.cpp"),
+                  path.join(root, "apps/desktop/src/config_center/config_center.cpp"),
+                  path.join(root, "apps/desktop/src/gui/features/settings/port_forwarding_store.cpp"),
+                  path.join(root, "apps/desktop/src/gui/runtime/device_login.cpp"),
+                  path.join(root, "apps/desktop/src/log/rd_log.cpp"),
+                  stubs_cpp,
+              }
+              local objs = {}
+              for i, src in ipairs(sources) do
+                  local obj = path.join(out_dir, string.format("%02d_%s.obj", i, path.basename(src)))
+                  table.insert(objs, obj)
+                  local rsp = {
+                      "/nologo", "/c", "/std:c++20", "/MT", "/O2", "/EHsc", "/W3", "/utf-8", "/bigobj",
+                      "/DNOMINMAX", "/DUNICODE", "/D_UNICODE",
+                      "/DCROSSDESK_PUBLIC_PROXY_WSS_PORT=9099",
+                      "/DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO",
+                      "/DFMT_CONSTEVAL=",
+                      '/Fo"' .. obj .. '"',
+                  }
+                  for _, d in ipairs(inc_list) do table.insert(rsp, '/I"' .. d .. '"') end
+                  for _, d in ipairs(def_list) do table.insert(rsp, '/D' .. d) end
+                  table.insert(rsp, '"' .. src .. '"')
+                  local rsp_file = path.join(out_dir, string.format("compile_%02d.rsp", i))
+                  io.writefile(rsp_file, table.concat(rsp, "\n"))
+                  os.vrunv(cl, {"@" .. rsp_file}, {envs = runenvs})
+              end
+
+              local exe_path = path.join(out_dir, "desktop_security_hardening_test.exe")
+              local link_rsp = {
+                  "/NOLOGO", "/MACHINE:X64", "/SUBSYSTEM:CONSOLE", "/OPT:REF", "/OPT:NOICF",
+                  '/OUT:"' .. exe_path .. '"',
+              }
+              for _, o in ipairs(objs) do table.insert(link_rsp, '"' .. o .. '"') end
+              for _, d in ipairs(ldir_list) do table.insert(link_rsp, '/LIBPATH:"' .. d .. '"') end
+              for _, l in ipairs(lib_list) do table.insert(link_rsp, '"' .. l .. '"') end
+              local link_rsp_file = path.join(out_dir, "link.rsp")
+              io.writefile(link_rsp_file, table.concat(link_rsp, "\n"))
+              os.vrunv(link, {"@" .. link_rsp_file}, {envs = runenvs})
+          end
+          '@ | Set-Content -Path $luaScript -Encoding UTF8
+
+          xmake l $luaScript $outDir $stubsCpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $runDir = Join-Path $outDir "run"
+          New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+          Push-Location $runDir
+          try {
+            & (Join-Path $outDir "desktop_security_hardening_test.exe")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Prune Windows ${{ matrix.arch }} Xmake build.ccache (LRU cap)
         if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
         shell: pwsh
@@ -932,6 +1151,311 @@ jobs:
           set -euo pipefail
           xmake b -vy crossdesk
           du -sh "${RUNNER_TEMP}/xmake-ccache" || true
+
+      - name: Run real macOS arm64 native, HPKE, Vault & read-only CWD MiniRTC tests
+        if: matrix.arch == 'arm64' && inputs.warmup_cache_only != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Building & running real macOS arm64 Xmake test targets..."
+          xmake b -vy -j4 \
+            macos_keyboard_capturer_test \
+            macos_keyboard_tap_state_test \
+            version_checker_test \
+            update_checker_test \
+            video_toolbox_admission_rate_test
+
+          for target in macos_keyboard_capturer_test macos_keyboard_tap_state_test version_checker_test update_checker_test; do
+            echo "=== Running ${target} ==="
+            xmake r -w "${RUNNER_TEMP}" "${target}"
+          done
+
+          OUT_DIR="${RUNNER_TEMP}/macos-arm64-native-tests"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}/run"
+          trap 'chmod -R u+w "${OUT_DIR}" 2>/dev/null || true; rm -rf "${OUT_DIR}"' EXIT
+
+          cat > "${OUT_DIR}/readonly_cwd_caps_smoke.cpp" <<'CPP'
+          #include "minirtc.h"
+          #include <sys/stat.h>
+          #include <unistd.h>
+          #include <cstdio>
+          #include <filesystem>
+          #include <iostream>
+          #include <string>
+
+          int main(int argc, char** argv) {
+            if (argc != 3) {
+              std::cerr << "usage: readonly_cwd_caps_smoke <ro_dir> <rw_dir>\n";
+              return 2;
+            }
+            const std::filesystem::path ro_dir(argv[1]);
+            const std::filesystem::path rw_dir(argv[2]);
+            if (::chdir(ro_dir.c_str()) != 0) {
+              std::perror("chdir(ro_dir)");
+              return 3;
+            }
+            MiniRtcVideoCapabilities caps{};
+            caps.struct_size = sizeof(caps);
+            if (MiniRtcQueryVideoCapabilities(&caps) != 0) {
+              std::cerr << "FAIL: MiniRtcQueryVideoCapabilities failed in 0555 CWD\n";
+              return 4;
+            }
+            if (std::filesystem::exists(ro_dir / "logs")) {
+              std::cerr << "FAIL: unexpected logs/ created in 0555 CWD\n";
+              return 5;
+            }
+            if (MiniRtcSetLogDirectory(rw_dir.c_str()) != 0) {
+              std::cerr << "FAIL: MiniRtcSetLogDirectory failed for writable dir\n";
+              return 6;
+            }
+            std::cout << "HEVC_HW_ENCODE=" << (caps.hevc_hw_encode ? 1 : 0)
+                      << " HEVC_HW_DECODE=" << (caps.hevc_hw_decode ? 1 : 0) << "\n";
+            std::cout << "PASS: macOS real libminirtc.a 0555 read-only CWD capability probe\n";
+            return 0;
+          }
+          CPP
+
+          cat > "${OUT_DIR}/build_macos_tests.lua" <<'LUA'
+          import("core.project.config")
+          import("core.project.project")
+
+          function main(out_dir, minver)
+              config.load()
+              local root = os.projectdir()
+              local cxx = "clang++"
+
+              local function new_collector()
+                  return {
+                      inc = {}, inc_seen = {},
+                      def = {}, def_seen = {},
+                      ldir = {}, ldir_seen = {},
+                      libfile = {}, libfile_seen = {},
+                      link = {}, link_seen = {},
+                      fw = {}, fw_seen = {},
+                      pkg_seen = {},
+                  }
+              end
+              local function add_inc(c, d, base)
+                  if not d or d == "" then return end
+                  local p = path.is_absolute(d) and d or (base and path.join(base, d) or d)
+                  p = path.normalize(p)
+                  if p:lower():find("slint", 1, true) then return end
+                  if os.isdir(p) and not c.inc_seen[p] then
+                      c.inc_seen[p] = true
+                      table.insert(c.inc, p)
+                  end
+              end
+              local function add_def(c, v)
+                  if not v or v == "" or c.def_seen[v] then return end
+                  if v:startswith("CROSSDESK_PORTABLE") then return end
+                  c.def_seen[v] = true
+                  table.insert(c.def, v)
+              end
+              local function add_ldir(c, d, base)
+                  if not d or d == "" then return end
+                  local p = path.is_absolute(d) and d or (base and path.join(base, d) or d)
+                  p = path.normalize(p)
+                  if os.isdir(p) and not c.ldir_seen[p] then
+                      c.ldir_seen[p] = true
+                      table.insert(c.ldir, p)
+                  end
+              end
+              local function add_libfile(c, f)
+                  if not f or f == "" or not os.isfile(f) then return end
+                  local p = path.absolute(f)
+                  if not c.libfile_seen[p] then
+                      c.libfile_seen[p] = true
+                      table.insert(c.libfile, p)
+                  end
+              end
+              local function add_link(c, l)
+                  if not l or l == "" then return end
+                  if l:startswith("-l") then l = l:sub(3) end
+                  if not c.link_seen[l] then
+                      c.link_seen[l] = true
+                      table.insert(c.link, l)
+                  end
+              end
+              local function add_fw(c, f)
+                  if not f or f == "" then return end
+                  if not c.fw_seen[f] then
+                      c.fw_seen[f] = true
+                      table.insert(c.fw, f)
+                  end
+              end
+              local function collect_pkg(c, pkg)
+                  if not pkg or c.pkg_seen[pkg:name()] then return end
+                  if pkg:name():lower():find("slint", 1, true) then return end
+                  c.pkg_seen[pkg:name()] = true
+                  local idir = pkg:installdir()
+                  for _, d in ipairs(table.wrap(pkg:get("includedirs"))) do add_inc(c, d, idir) end
+                  for _, d in ipairs(table.wrap(pkg:get("sysincludedirs"))) do add_inc(c, d, idir) end
+                  for _, d in ipairs(table.wrap(pkg:get("defines"))) do add_def(c, d) end
+                  for _, d in ipairs(table.wrap(pkg:get("linkdirs"))) do add_ldir(c, d, idir) end
+                  if idir then add_ldir(c, "lib", idir) end
+                  local added_files = 0
+                  for _, f in ipairs(table.wrap(pkg:libraryfiles())) do
+                      if f:endswith(".a") or f:endswith(".dylib") then
+                          add_libfile(c, f)
+                          added_files = added_files + 1
+                      end
+                  end
+                  if added_files == 0 then
+                      for _, l in ipairs(table.wrap(pkg:get("links"))) do add_link(c, l) end
+                  end
+                  for _, l in ipairs(table.wrap(pkg:get("syslinks"))) do add_link(c, l) end
+                  for _, fw in ipairs(table.wrap(pkg:get("frameworks"))) do add_fw(c, fw) end
+                  for _, dep in pairs(pkg:deps() or {}) do collect_pkg(c, dep) end
+              end
+              local function collect_target(c, name, include_deps)
+                  local t = assert(project.target(name), "target not found: " .. name)
+                  local targets = {t}
+                  if include_deps then
+                      for _, dep in ipairs(t:orderdeps()) do table.insert(targets, dep) end
+                  end
+                  for _, cur in ipairs(targets) do
+                      local sdir = cur:scriptdir()
+                      for _, d in ipairs(table.wrap(cur:get("includedirs"))) do add_inc(c, d, sdir) end
+                      for _, d in ipairs(table.wrap(cur:get("sysincludedirs"))) do add_inc(c, d, sdir) end
+                      for _, d in ipairs(table.wrap(cur:get("linkdirs"))) do add_ldir(c, d, sdir) end
+                      if cur:kind() == "static" and os.isfile(cur:targetfile()) then
+                          add_libfile(c, cur:targetfile())
+                      end
+                      for _, l in ipairs(table.wrap(cur:get("links"))) do add_link(c, l) end
+                      for _, l in ipairs(table.wrap(cur:get("syslinks"))) do add_link(c, l) end
+                      for _, fw in ipairs(table.wrap(cur:get("frameworks"))) do add_fw(c, fw) end
+                      for _, pkg in ipairs(cur:orderpkgs()) do collect_pkg(c, pkg) end
+                  end
+              end
+
+              -- 1) mac_unlock_test (real OpenSSL 3.3.2 HPKE)
+              do
+                  local c = new_collector()
+                  collect_target(c, "private_file", false)
+                  local args = {
+                      "-std=c++17", "-O2", "-mmacosx-version-min=" .. minver,
+                      "-I" .. path.join(root, "apps/desktop/src"),
+                      "-I" .. path.join(root, "apps/desktop/src/common"),
+                      "-I" .. path.join(root, "apps/desktop/src/gui"),
+                      "-I" .. path.join(root, "libs/wire/include"),
+                  }
+                  for _, d in ipairs(c.inc) do table.insert(args, "-I" .. d) end
+                  table.insert(args, path.join(root, "apps/desktop/tests/mac_unlock_test.cpp"))
+                  table.insert(args, path.join(root, "apps/desktop/src/gui/runtime/unlock_exchange.cpp"))
+                  table.insert(args, path.join(root, "apps/desktop/src/common/windows_unlock_credentials.cpp"))
+                  for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
+                  for _, f in ipairs(c.libfile) do table.insert(args, f) end
+                  for _, l in ipairs(c.link) do table.insert(args, "-l" .. l) end
+                  table.insert(args, "-o")
+                  table.insert(args, path.join(out_dir, "mac_unlock_test"))
+                  print("Compiling mac_unlock_test...")
+                  os.vrunv(cxx, args)
+              end
+
+              -- 2) desktop_security_hardening_test (real macOS Vault v1/v2 + runtime_daemon.mm)
+              do
+                  local c = new_collector()
+                  for _, tname in ipairs({"private_file", "crossdesk_wire", "macos_runtime_daemon", "config_center", "rd_log"}) do
+                      collect_target(c, tname, false)
+                  end
+                  for _, fw in ipairs({"SystemConfiguration", "Foundation", "AppKit", "CoreFoundation"}) do
+                      add_fw(c, fw)
+                  end
+                  local args = {
+                      "-std=c++20", "-O2", "-mmacosx-version-min=" .. minver,
+                      "-DFMT_CONSTEVAL=",
+                      "-DCROSSDESK_PUBLIC_PROXY_WSS_PORT=9099",
+                      "-DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO",
+                      "-I" .. path.join(root, "apps/desktop/src"),
+                      "-I" .. path.join(root, "apps/desktop/src/common"),
+                      "-I" .. path.join(root, "apps/desktop/src/config_center"),
+                      "-I" .. path.join(root, "apps/desktop/src/autostart"),
+                      "-I" .. path.join(root, "apps/desktop/src/log"),
+                      "-I" .. path.join(root, "apps/desktop/src/gui"),
+                      "-I" .. path.join(root, "apps/desktop/src/gui/runtime"),
+                      "-I" .. path.join(root, "libs/wire/include"),
+                      "-I" .. path.join(root, "libs/controller/include"),
+                      "-I" .. path.join(root, "deps/submodules/minirtc/src/api"),
+                  }
+                  for _, d in ipairs(c.inc) do table.insert(args, "-I" .. d) end
+                  for _, d in ipairs(c.def) do table.insert(args, "-D" .. d) end
+                  for _, src in ipairs({
+                      "apps/desktop/tests/desktop_security_hardening_test.cpp",
+                      "apps/desktop/src/common/desktop_automation.cpp",
+                      "apps/desktop/src/config_center/config_center.cpp",
+                      "apps/desktop/src/gui/features/settings/port_forwarding_store.cpp",
+                      "apps/desktop/src/gui/runtime/device_login.cpp",
+                      "apps/desktop/src/log/rd_log.cpp",
+                  }) do
+                      table.insert(args, path.join(root, src))
+                  end
+                  for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
+                  for _, f in ipairs(c.libfile) do table.insert(args, f) end
+                  for _, l in ipairs(c.link) do table.insert(args, "-l" .. l) end
+                  for _, fw in ipairs(c.fw) do
+                      table.insert(args, "-framework")
+                      table.insert(args, fw)
+                  end
+                  table.insert(args, "-o")
+                  table.insert(args, path.join(out_dir, "desktop_security_hardening_test"))
+                  print("Compiling desktop_security_hardening_test...")
+                  os.vrunv(cxx, args)
+              end
+
+              -- 3) real libminirtc.a 0555 read-only CWD MiniRtcQueryVideoCapabilities smoke test
+              do
+                  local c = new_collector()
+                  collect_target(c, "minirtc", true)
+                  for _, fw in ipairs({"VideoToolbox", "CoreMedia", "CoreVideo", "Security", "Foundation", "SystemConfiguration", "CoreFoundation", "AppKit", "CoreServices"}) do
+                      add_fw(c, fw)
+                  end
+                  for _, l in ipairs({"objc", "iconv", "z", "resolv"}) do
+                      add_link(c, l)
+                  end
+                  local args = {
+                      "-std=c++17", "-O2", "-mmacosx-version-min=" .. minver,
+                      "-I" .. path.join(root, "deps/submodules/minirtc/src/api"),
+                      path.join(out_dir, "readonly_cwd_caps_smoke.cpp"),
+                  }
+                  for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
+                  for _, f in ipairs(c.libfile) do table.insert(args, f) end
+                  for _, l in ipairs(c.link) do table.insert(args, "-l" .. l) end
+                  for _, fw in ipairs(c.fw) do
+                      table.insert(args, "-framework")
+                      table.insert(args, fw)
+                  end
+                  table.insert(args, "-o")
+                  table.insert(args, path.join(out_dir, "readonly_cwd_caps_smoke"))
+                  print("Compiling readonly_cwd_caps_smoke...")
+                  os.vrunv(cxx, args)
+              end
+          end
+          LUA
+
+          xmake l "${OUT_DIR}/build_macos_tests.lua" "${OUT_DIR}" "${MACOSX_DEPLOYMENT_TARGET}"
+
+          echo "=== Running mac_unlock_test ==="
+          (cd "${OUT_DIR}/run" && "${OUT_DIR}/mac_unlock_test")
+
+          echo "=== Running desktop_security_hardening_test ==="
+          (cd "${OUT_DIR}/run" && "${OUT_DIR}/desktop_security_hardening_test")
+
+          echo "=== Running readonly_cwd_caps_smoke (0555 CWD) ==="
+          RO_DIR="${OUT_DIR}/readonly_cwd"
+          RW_DIR="${OUT_DIR}/writable_logs"
+          mkdir -p "${RO_DIR}" "${RW_DIR}"
+          chmod 0555 "${RO_DIR}"
+          CAPS_OUT="$("${OUT_DIR}/readonly_cwd_caps_smoke" "${RO_DIR}" "${RW_DIR}")"
+          echo "${CAPS_OUT}"
+          chmod 0755 "${RO_DIR}"
+
+          if printf '%s\n' "${CAPS_OUT}" | grep -q 'HEVC_HW_ENCODE=1'; then
+            echo "=== Running video_toolbox_admission_rate_test (hardware HEVC available) ==="
+            xmake r video_toolbox_admission_rate_test
+          else
+            echo "[SKIP] video_toolbox_admission_rate_test: hardware HEVC encoder unavailable in macOS VM (compile & link verified)"
+          fi
 
       - name: Prune macOS ${{ matrix.arch }} Xmake build.ccache (LRU cap)
         if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
@@ -1193,6 +1717,31 @@ jobs:
             sleep "$delay"
           done
           du -sh "${XMAKE_ANDROID_CCACHE_DIR}" || true
+
+      - name: Run Android pure-JVM production logic tests (JDK 17)
+        if: inputs.warmup_cache_only != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          JVM_OUT="$(mktemp -d "${RUNNER_TEMP}/android-jvm-tests.XXXXXX")"
+          trap 'rm -rf "${JVM_OUT}"' EXIT
+          javac -encoding UTF-8 --release 17 -d "${JVM_OUT}" \
+            apps/android/test/jvm/org/json/JSONException.java \
+            apps/android/test/jvm/org/json/JSONObject.java \
+            apps/android/test/jvm/org/json/JSONArray.java \
+            apps/android/test/jvm/stubs/cn/crossdesk/mobile/L10n.java \
+            apps/android/test/jvm/stubs/cn/crossdesk/mobile/RemoteShortcuts.java \
+            apps/android/test/jvm/stubs/cn/crossdesk/mobile/RemoteVersionCheck.java \
+            apps/android/test/jvm/stubs/cn/crossdesk/mobile/NativeSession.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/AppUpdatePackage.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/AppUpdateChecker.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteNetworkStatistics.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/RecentConnectionPresence.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/RemoteViewport.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/TwoFingerScroll.java \
+            apps/android/app/src/main/java/cn/crossdesk/mobile/TwoFingerGesture.java \
+            apps/android/test/jvm/AndroidPureJvmTests.java
+          java -cp "${JVM_OUT}" cn.crossdesk.mobile.AndroidPureJvmTests
 
       - name: Prune Android arm64 Xmake build.ccache (LRU cap)
         if: always() && steps.android-ccache.outputs.cache-hit != 'true'
