@@ -138,11 +138,17 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
     if (!Check(stream->get_video_menu_open() && screen.Light(video_menu_x + 4, top + 210),
                "Video settings menu must fully open without pointer movement")) return false;
     // Select a Picture preset card (Office Text) and an advanced frame-rate option.
+    // With 4 quality scene cards (2x2 grid, LowBandwidth card removed: -32px height - 8px spacing = -40px):
+    //   video-menu y=46, settings-scroll y=+46 (=92), padding-top=4 (=96):
+    //   header 18px [96..114], +8, row1 44px [122..166] (center 144), +8,
+    //   row2 44px [174..218], +8, auto-match 28px [226..254], +8,
+    //   advanced header 28px [262..290] (center 276), +8,
+    //   quality 47px [298..345], +8, fps label 18px+4px [353..375], fps buttons 27px [375..402] (center 388).
     screen.Click(video_menu_x + 244, top + 144, 4);
     if (repeat == 0) {
-      screen.Click(video_menu_x + 168, top + 316, 4);
+      screen.Click(video_menu_x + 168, top + 276, 4);
     }
-    screen.Click(video_menu_x + (repeat == 0 ? 86 : 244), top + 428, 4);
+    screen.Click(video_menu_x + (repeat == 0 ? 86 : 244), top + 388, 4);
     screen.Click(900, top + 300);
     if (!Check(!stream->get_video_menu_open() && preset_changes == repeat + 1 &&
                    video_changes == repeat + 1,

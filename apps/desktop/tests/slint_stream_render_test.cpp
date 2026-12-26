@@ -221,6 +221,133 @@ bool VerifyFullscreenHud(TestPlatform& backend) {
   stream->hide();
   return true;
 }
+
+bool VerifyRemoteLockBanner(TestPlatform& backend) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& window = stream->window();
+  window.dispatch_resize_event(slint::LogicalSize({1280, 720}));
+  stream->show();
+  stream->set_has_frame(true);
+  stream->set_mouse_control_enabled(true);
+
+  const auto render = [&] {
+    slint::platform::update_timers_and_animations();
+    backend.adapter->Render();
+  };
+  const auto click = [&](float x, float y) {
+    const slint::LogicalPosition pos({x, y});
+    window.dispatch_pointer_move_event(pos);
+    window.dispatch_pointer_press_event(pos, slint::PointerEventButton::Left);
+    window.dispatch_pointer_release_event(pos, slint::PointerEventButton::Left);
+    render();
+  };
+
+  int remote_presses = 0;
+  int remote_releases = 0;
+  int unlock_requests = 0;
+  int dismiss_requests = 0;
+  stream->on_pointer_input([&](slint::PointerEventButton, slint::PointerEventKind kind, float, float) {
+    if (kind == slint::PointerEventKind::Down) ++remote_presses;
+    if (kind == slint::PointerEventKind::Up) ++remote_releases;
+  });
+  stream->on_request_remote_unlock([&] { ++unlock_requests; });
+  stream->on_dismiss_remote_lock_banner([&] {
+    ++dismiss_requests;
+    stream->set_remote_lock_banner_visible(false);
+  });
+
+  const int top = int(stream->get_video_area_top());
+  // remote-lock-banner is top-centered: x=(1280-520)/2=380..900, y=14..58 (center y=36).
+  // (390, top+36) sits inside the 14px left padding on pure pill background.
+  const auto banner_pixel = [&] {
+    return backend.adapter->pixels[(top + 36) * 1280 + 390];
+  };
+
+  // Hidden by default: black canvas and non-blocking hit test.
+  render();
+  if (stream->get_remote_lock_banner_visible() ||
+      banner_pixel().r != 0 || banner_pixel().g != 0 || banner_pixel().b != 0 ||
+      stream->invoke_is_local_control_area(640, 36)) {
+    std::cerr << "Remote lock banner must be hidden and inert by default\n";
+    stream->hide();
+    return false;
+  }
+
+  // Visible with one-click unlock enabled: renders visibly, intercepts local hit test,
+  // triggers unlock callback without leaking clicks to the remote peer.
+  stream->set_remote_lock_banner_visible(true);
+  stream->set_remote_lock_unlockable(true);
+  stream->set_remote_lock_platform("windows");
+  stream->set_secure_attention_available(true);
+  render();
+  const auto lit = banner_pixel();
+  if (lit.r < 200 || lit.g < 200 || lit.b < 200 ||
+      !stream->invoke_is_local_control_area(640, 36) ||
+      !stream->invoke_is_local_control_area(810, 36) ||
+      !stream->get_control_overlay_active()) {
+    std::cerr << "Remote lock banner must paint at top-center and register as local control area\n";
+    stream->hide();
+    return false;
+  }
+
+  // Clicking non-button banner surface must stay local (no remote pointer input).
+  click(450, float(top + 36));
+  if (remote_presses != 0 || remote_releases != 0 || unlock_requests != 0) {
+    std::cerr << "Clicking remote lock banner body must not forward pointer input to peer\n";
+    stream->hide();
+    return false;
+  }
+
+  // Primary "One-click unlock" button sits directly left of the 24px dismiss button
+  // (dismiss x=[862..886], gap 10px, unlock right edge=852, width>=84 -> x=810).
+  click(810, float(top + 36));
+  if (unlock_requests != 1 || remote_presses != 0 || remote_releases != 0) {
+    std::cerr << "Clicking one-click unlock button must fire request-remote-unlock without forwarding input\n";
+    stream->hide();
+    return false;
+  }
+
+  // In-progress unlocking and cooldown must disable repeated unlock clicks.
+  stream->set_remote_lock_unlocking(true);
+  render();
+  click(810, float(top + 36));
+  stream->set_remote_lock_unlocking(false);
+  stream->set_remote_lock_cooldown_seconds(15);
+  render();
+  click(810, float(top + 36));
+  if (unlock_requests != 1 || remote_presses != 0 || remote_releases != 0) {
+    std::cerr << "Unlocking and cooldown states must block repeated unlock clicks\n";
+    stream->hide();
+    return false;
+  }
+  stream->set_remote_lock_cooldown_seconds(0);
+
+  // View-only mode must suppress the banner and release its local hit area.
+  stream->set_view_only(true);
+  render();
+  if (banner_pixel().r != 0 || stream->invoke_is_local_control_area(640, 36)) {
+    std::cerr << "View-only mode must hide the remote lock banner\n";
+    stream->hide();
+    return false;
+  }
+  stream->set_view_only(false);
+  render();
+
+  // Dismiss button at right edge (x=874, y=top+36) hides the banner and clears pixels.
+  click(874, float(top + 36));
+  const auto cleared = banner_pixel();
+  if (dismiss_requests != 1 || stream->get_remote_lock_banner_visible() ||
+      cleared.r != 0 || cleared.g != 0 || cleared.b != 0 ||
+      stream->invoke_is_local_control_area(640, 36) ||
+      remote_presses != 0 || remote_releases != 0) {
+    std::cerr << "Dismissing remote lock banner must clear its pixels and release local input area\n";
+    stream->hide();
+    return false;
+  }
+
+  stream->hide();
+  return true;
+}
 }  // namespace
 
 int main() {
@@ -233,6 +360,10 @@ int main() {
   }
   if (!VerifyFullscreenHud(*backend)) {
     std::cerr << "Fullscreen HUD visibility rules failed\n";
+    return 1;
+  }
+  if (!VerifyRemoteLockBanner(*backend)) {
+    std::cerr << "Remote lock banner rendering and hit-test rules failed\n";
     return 1;
   }
   auto stream = crossdesk::ui::StreamWindow::create();

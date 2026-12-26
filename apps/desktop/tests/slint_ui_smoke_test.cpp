@@ -1210,11 +1210,32 @@ int main() {
   stream->invoke_switch_display(1);
   assert(display_switched);
 
+  bool unlock_clicked = false;
+  bool lock_banner_dismissed = false;
+  stream->on_request_remote_unlock([&] { unlock_clicked = true; });
+  stream->on_dismiss_remote_lock_banner([&] { lock_banner_dismissed = true; });
+  stream->set_remote_lock_banner_visible(true);
+  stream->set_remote_lock_unlockable(true);
+  stream->set_remote_lock_platform("macos");
+  stream->set_remote_lock_detail("Grant Accessibility permission");
+  assert(stream->get_remote_lock_banner_visible());
+  assert(stream->get_remote_lock_unlockable());
+  assert(std::string(stream->get_remote_lock_platform()) == "macos");
+  stream->invoke_request_remote_unlock();
+  stream->invoke_dismiss_remote_lock_banner();
+  assert(unlock_clicked);
+  assert(lock_banner_dismissed);
+  stream->set_remote_lock_banner_visible(false);
+
   auto &stream_strings = stream->global<crossdesk::ui::StreamStrings>();
   stream_strings.set_open_display_window("Open in separate window");
   stream_strings.set_expand_control("Expand Control Bar");
   stream_strings.set_stats_route_auto_optimizing("Auto-optimizing direct P2P");
   stream_strings.set_network_diag_section("Link diagnostics");
+  stream_strings.set_remote_lock_title("Remote screen is locked");
+  stream_strings.set_remote_lock_unlock("One-click unlock");
+  stream_strings.set_remote_lock_unlocking("Unlocking…");
+  stream_strings.set_remote_lock_dismiss("Dismiss");
   assert(std::string(stream_strings.get_open_display_window()) == "Open in separate window");
   assert(std::string(stream_strings.get_expand_control()) ==
          "Expand Control Bar");
@@ -1222,6 +1243,14 @@ int main() {
          "Auto-optimizing direct P2P");
   assert(std::string(stream_strings.get_network_diag_section()) ==
          "Link diagnostics");
+  assert(std::string(stream_strings.get_remote_lock_title()) ==
+         "Remote screen is locked");
+  assert(std::string(stream_strings.get_remote_lock_unlock()) ==
+         "One-click unlock");
+  assert(std::string(stream_strings.get_remote_lock_unlocking()) ==
+         "Unlocking…");
+  assert(std::string(stream_strings.get_remote_lock_dismiss()) ==
+         "Dismiss");
 
   crossdesk::ui::ControllerEntry controller;
   controller.remote_id = "123456789";

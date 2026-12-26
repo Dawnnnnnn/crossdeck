@@ -1605,8 +1605,16 @@ struct GuiApplication::StreamView {
     bool attempt_in_flight = false;
     std::string pending_session_id;
   } reconnect_target;
-  gui_detail::StutterAttributionTracker stutter_tracker;
-  std::chrono::steady_clock::time_point last_stutter_sample{};
+  bool remote_lock_banner_dismissed = false;
+  bool remote_lock_was_locked = false;
+  uint32_t remote_lock_dismissed_revision = 0;
+  uint64_t privacy_query_last_status_tick = 0;
+  uint32_t privacy_query_consecutive_retries = 0;
+  bool privacy_last_confirmed_enabled = false;
+  bool privacy_has_toast_revision = false;
+  uint32_t privacy_last_toast_revision = 0;
+  bool privacy_window_was_active = false;
+  static constexpr uint32_t kMaxPrivacyQueryConsecutiveRetries = 3;
   int applied_quality_preset = 0;
   bool quality_preset_initialized = false;
   KeyboardMappingDraft mapping;
@@ -1927,7 +1935,7 @@ struct GuiApplication::StreamView {
                                     props->control_data_label_.c_str()) != 0) {
       std::lock_guard lock(props->privacy_status_mutex_);
       props->privacy_request_ = {};
-      if (!relock) props->privacy_status_received_ = false;
+      props->privacy_query_requested_ = true;
       LOG_WARN("Privacy command send failed");
     }
   }
@@ -5370,6 +5378,20 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     state.result_reason.clear();
     view.session->unlock_result_reason_.clear();
   });
+  stream->on_request_remote_unlock([this, &view] {
+    if (!view.session || view.session->closing_ || view.session->view_only_.load()) return;
+    if (RequestSessionUnlock(view.session, /*manual=*/true)) {
+      view.window->set_remote_lock_unlocking(true);
+    }
+  });
+  stream->on_dismiss_remote_lock_banner([this, &view] {
+    view.remote_lock_banner_dismissed = true;
+    if (view.session) {
+      view.remote_lock_dismissed_revision =
+          GetRemoteScreenLockSnapshot(view.session->remote_id_).revision;
+    }
+    view.window->set_remote_lock_banner_visible(false);
+  });
 #if defined(__APPLE__)
   stream->on_fullscreen_video_inset([&view](float width, float height) {
     return StreamWindowVideoTransitionInset(view.window->window().appkit_view(), width, height);
@@ -5937,6 +5959,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       view.window->set_video_quality_feedback("");
     }
     RefreshStreamQualityPresetUi(view);
+    remote_display_settings_.RememberQualityPreset(
+        props->device_preference_key_, view.applied_quality_preset);
     const auto& strings = view.window->global<ui::StreamStrings>();
     const char* q_labels[] = {"低 (4M)", "中 (10M)", "高 (20M)", "超清 (35M)", "原画 (50M)"};
     std::string q_text = (effective_quality >= 0 && effective_quality < 5)
@@ -5966,43 +5990,6 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_reconnect_now([this, &view] {
     StartInSessionReconnect(view, /*immediate=*/true);
-  });
-  stream->on_stutter_action([this, &view](slint::SharedString action_str) {
-    const std::string action(action_str);
-    const auto now = std::chrono::steady_clock::now();
-    const auto clear_banner = [&] {
-      view.window->set_stutter_banner_visible(false);
-    };
-    if (action == "dismiss") {
-      view.stutter_tracker.Dismiss(now);
-      clear_banner();
-      return;
-    }
-    if (action == "suppress") {
-      config_center_->SetStutterHintSuppressed(true);
-      view.stutter_tracker.Dismiss(now);
-      if (ui_) {
-        for (auto& [_, other] : ui_->streams) {
-          other.window->set_stutter_banner_visible(false);
-        }
-      }
-      ShowStreamActionToast(
-          view, localization::Literal("已关闭卡顿自动提示", localization_language_index_));
-      return;
-    }
-    view.stutter_tracker.Dismiss(now);
-    clear_banner();
-    if (action == "lower_fps") {
-      view.window->invoke_change_video_settings(
-          view.window->get_video_quality_index(), 0,
-          view.window->get_adaptation_policy_index());
-    } else if (action == "low_bandwidth") {
-      ApplyQualityPresetToSession(
-          view, static_cast<int>(VideoQualityPreset::LowBandwidth), true);
-    } else if (action == "balanced") {
-      ApplyQualityPresetToSession(
-          view, static_cast<int>(VideoQualityPreset::SmartBalanced), true);
-    }
   });
   stream->on_toggle_true_color_444([this, &view](bool enabled) {
     const auto& props = view.session;
@@ -6061,6 +6048,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       props->video_settings_request_tick_ = SDL_GetTicks();
     }
     RefreshStreamQualityPresetUi(view);
+    remote_display_settings_.RememberQualityPreset(
+        props->device_preference_key_, view.applied_quality_preset);
     ShowStreamActionToast(
         view, localization::Literal(
                   enabled ? "已开启真彩模式 (4:4:4)" : "已关闭真彩模式 (4:4:4)",
@@ -6124,6 +6113,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       props->video_settings_request_tick_ = SDL_GetTicks();
     }
     RefreshStreamQualityPresetUi(view);
+    remote_display_settings_.RememberQualityPreset(
+        props->device_preference_key_, view.applied_quality_preset);
     ShowStreamActionToast(
         view, localization::Literal(
                   enabled ? "已开启 HDR 10-bit" : "已关闭 HDR 10-bit",
@@ -6408,6 +6399,10 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       }
     }
     RefreshStreamQualityPresetUi(view);
+    if (view.session && !view.session->device_preference_key_.empty()) {
+      remote_display_settings_.RememberQualityPreset(
+          view.session->device_preference_key_, view.applied_quality_preset);
+    }
     const char* s_labels[] = {"画面锐化：关", "画面锐化：标准", "画面锐化：文字增强"};
     ShowStreamActionToast(
         view, localization::Literal(s_labels[std::clamp(normalized, 0, 2)],
@@ -9678,8 +9673,9 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
       config_center_->IsHideFloatingBallInFullscreen());
   if (const auto saved_preset =
           remote_display_settings_.GetQualityPreset(view.session->device_preference_key_)) {
-    view.applied_quality_preset = *saved_preset;
-    stream->set_quality_preset_index(*saved_preset);
+    const int normalized = static_cast<int>(NormalizeVideoQualityPreset(*saved_preset));
+    view.applied_quality_preset = normalized;
+    stream->set_quality_preset_index(normalized);
   } else {
     view.applied_quality_preset = static_cast<int>(VideoQualityPreset::SmartBalanced);
     stream->set_quality_preset_index(view.applied_quality_preset);
@@ -9784,15 +9780,34 @@ void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen,
 void GuiApplication::SyncSessionUnlock(StreamView& view) {
   using unlock::Step;
   auto& state = view.session->unlock_;
+  const RemoteScreenLockSnapshot lock_snap =
+      GetRemoteScreenLockSnapshot(view.session->remote_id_);
+  const bool connected = !view.session->closing_ &&
+      view.session->connection_status_.load() == MiniRtcConnectionConnected;
   std::shared_ptr<unlock::Password> automatic;
   bool prompt = false, linux_host = false, macos_host = false, allow_blank = false, confirm_blank = false;
   bool confirm_is_pin = false;
+  bool unlock_just_accepted = false;
   std::string confirm_account, notice, prompt_nonce, result_reason;
   {
     std::lock_guard lock(state.mutex);
     linux_host = state.offer.IsLinux();
     macos_host = state.offer.IsMacos();
     allow_blank = state.offer.allow_blank && !linux_host && !macos_host;
+    if (lock_snap.received && !lock_snap.locked &&
+        (!lock_snap.fallback_from_service_status || view.remote_lock_was_locked)) {
+      if (state.step == Step::offered || state.step == Step::loading ||
+          state.step == Step::prompt) {
+        state.step = Step::done;
+        state.to_save.reset();
+        state.saved.reset();
+        state.notice.clear();
+        state.result_reason.clear();
+      } else if (state.step == Step::done && !state.notice.empty()) {
+        state.notice.clear();
+        state.result_reason.clear();
+      }
+    }
     if (!view.session->CanPromptForSessionUnlock() ||
         ((state.step == Step::loading || state.step == Step::prompt || state.step == Step::submitted) &&
           unlock::Clock::now() >= state.deadline)) {
@@ -9843,7 +9858,11 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
       if (state.step == Step::loading && state.offer.nonce == view.lookup_nonce) {
         state.step = Step::prompt;
         state.saved = std::move(value);
-        if (state.saved && !state.saved->confirm && state.saved->password.HasValue() &&
+        const bool allow_auto_submit =
+            (state.manual_trigger || view.session->CanAutoSessionUnlock()) &&
+            !state.credentials_rejected_this_lock;
+        if (allow_auto_submit && state.saved && !state.saved->confirm &&
+            state.saved->password.HasValue() &&
             (!macos_host || !state.saved->password.blank)) {
           const std::string saved_mode = unlock::NormalizeMode(state.saved->password.mode);
           const bool mode_supported =
@@ -9863,21 +9882,18 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
     }
     if (state.step == Step::accepted || state.step == Step::rejected) {
       const bool accepted = state.step == Step::accepted;
+      unlock_just_accepted = accepted;
       const bool is_cooldown = !accepted && state.result_reason == "pin_unlock_cooldown";
       const bool mode_matches_saved =
           state.saved &&
           unlock::NormalizeMode(state.submitted_mode) ==
               unlock::NormalizeMode(state.saved->password.mode);
-      const bool non_cred_rejection =
-          is_cooldown ||
-          state.result_reason == "pin_unlock_unsupported" ||
-          state.result_reason == "pin_unlock_unavailable" ||
-          state.result_reason == "password_unlock_unsupported" ||
-          state.result_reason == "password_unlock_unavailable";
+      const bool should_delete_saved =
+          unlock::ShouldDeleteSavedCredentialOnRejection(accepted, state.result_reason);
       const bool should_finish_saved =
           state.saved &&
           (accepted ? (state.to_save || (state.saved->confirm && mode_matches_saved))
-                    : (!non_cred_rejection && state.saved->password.HasValue() &&
+                    : (should_delete_saved && state.saved->password.HasValue() &&
                        mode_matches_saved));
       if (should_finish_saved) {
         std::packaged_task<bool()> task([saved = state.saved, value = std::move(state.to_save), accepted] {
@@ -9890,10 +9906,6 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
       if (!accepted) {
         if (is_cooldown) {
           state.notice = "PIN 验证冷却中，请稍后再试。";
-        } else if (macos_host) {
-          state.notice = "macOS 拒绝了密码，请在远端登录界面重试。";
-        } else if (linux_host) {
-          state.notice = "Linux 拒绝了密码，请在远端登录界面重试。";
         } else if (state.result_reason == "pin_unlock_unsupported" ||
                    state.result_reason == "pin_unlock_unavailable") {
           state.notice =
@@ -9901,6 +9913,13 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
         } else if (state.result_reason == "password_unlock_unsupported" ||
                    state.result_reason == "password_unlock_unavailable") {
           state.notice = "请在远端登录界面完成解锁。";
+        } else if (!state.result_reason.empty() &&
+                   !unlock::IsCredentialRejectionReason(state.result_reason)) {
+          state.notice = "自动解锁未完成，已保留保存的凭据，请重试。";
+        } else if (macos_host) {
+          state.notice = "macOS 拒绝了密码，请在远端登录界面重试。";
+        } else if (linux_host) {
+          state.notice = "Linux 拒绝了密码，请在远端登录界面重试。";
         } else if (state.result_reason == "pin_rejected" ||
                    state.submitted_mode == unlock::kPinMode) {
           state.notice =
@@ -10048,6 +10067,86 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
   window->set_session_unlock_confirm_account(UiText(confirm_account));
   window->set_session_unlock_confirm_blank(confirm_blank);
   window->set_session_unlock_prompt(prompt);
+
+  // Sync top-center non-blocking remote lock-screen banner (2A fallback capsule).
+  if (!connected || !lock_snap.locked) {
+    view.remote_lock_was_locked = false;
+    view.remote_lock_banner_dismissed = false;
+    view.remote_lock_dismissed_revision = 0;
+  } else {
+    if (!view.remote_lock_was_locked) {
+      view.remote_lock_was_locked = true;
+      view.remote_lock_banner_dismissed = false;
+    } else if (view.remote_lock_banner_dismissed && lock_snap.revision != 0 &&
+               lock_snap.revision != view.remote_lock_dismissed_revision) {
+      view.remote_lock_banner_dismissed = false;
+    }
+    if (unlock_just_accepted) {
+      view.remote_lock_banner_dismissed = true;
+      view.remote_lock_dismissed_revision = lock_snap.revision;
+    }
+  }
+  const bool lock_banner_visible =
+      connected && !view.session->view_only_.load() &&
+      !view.session->wall_managed_.load() &&
+      !view.session->IsExtendedDisplayOnly() &&
+      lock_snap.locked && !view.remote_lock_banner_dismissed;
+  const bool lock_unlocking =
+      snap.request_in_flight || snap.step == Step::offered ||
+      snap.step == Step::loading || snap.step == Step::submitted;
+  const uint64_t banner_cooldown_ms = (std::max)(
+      static_cast<uint64_t>(lock_snap.cooldown_remaining_ms),
+      snap.cooldown_remaining_ms);
+  const int banner_cooldown_secs =
+      banner_cooldown_ms > 0
+          ? static_cast<int>((std::min)((banner_cooldown_ms + 999) / 1000,
+                                        static_cast<uint64_t>(86400)))
+          : 0;
+  const bool button_in_cooldown =
+      banner_cooldown_secs > 0 &&
+      (lock_snap.reason == "cooldown" || !lock_snap.password_supported);
+  const int button_cooldown_secs = button_in_cooldown ? banner_cooldown_secs : 0;
+
+  std::string banner_detail;
+  if (lock_snap.reason == "no_accessibility") {
+    banner_detail = localization::Literal(
+        "请在被控端授予辅助功能权限以启用一键解锁", lang);
+  } else if (lock_snap.reason == "unsupported_desktop") {
+    banner_detail = localization::Literal(
+        "当前桌面环境暂不支持自动解锁", lang);
+  } else if (lock_snap.reason == "provider_unavailable") {
+    banner_detail = localization::Literal(
+        "被控端锁屏服务暂不可用，请手动解锁", lang);
+  } else if (lock_snap.reason == "password_auth_disabled") {
+    banner_detail = localization::Literal(
+        "被控端未启用自动解锁，请手动解锁", lang);
+  } else if (banner_cooldown_secs > 0) {
+    banner_detail = format_cooldown(banner_cooldown_secs);
+  } else if (!lock_snap.unlockable) {
+    banner_detail = localization::Literal(
+        "暂不支持自动解锁，请手动解锁", lang);
+  }
+
+  std::string unlock_btn_label;
+  if (button_cooldown_secs > 0) {
+    unlock_btn_label = localization::Literal("冷却中 ({0}s)", lang);
+    if (const auto pos = unlock_btn_label.find("{0}"); pos != std::string::npos) {
+      unlock_btn_label.replace(pos, 3, std::to_string(button_cooldown_secs));
+    }
+  } else if (lock_unlocking) {
+    unlock_btn_label = localization::Literal("解锁中…", lang);
+  } else {
+    unlock_btn_label = localization::Literal("一键解锁", lang);
+  }
+
+  window->set_remote_lock_banner_visible(lock_banner_visible);
+  window->set_remote_lock_unlockable(lock_snap.unlockable);
+  window->set_remote_lock_unlocking(lock_unlocking);
+  window->set_remote_lock_cooldown_seconds(button_cooldown_secs);
+  window->set_remote_lock_platform(UiText(lock_snap.platform));
+  window->set_remote_lock_title(UiText(localization::Literal("检测到远端已锁屏", lang)));
+  window->set_remote_lock_detail(UiText(banner_detail));
+  window->set_remote_lock_unlock_label(UiText(unlock_btn_label));
 }
 
 void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
@@ -10246,7 +10345,9 @@ void GuiApplication::SyncDisplayWindows(StreamView& view) {
   {
     std::lock_guard lock(session.privacy_status_mutex_);
     physical_displays_off = session.privacy_status_received_ &&
-        session.privacy_status_.physical_displays_off && SDL_GetTicks() - session.privacy_status_tick_ <= 5000;
+        session.privacy_status_.supported &&
+        session.privacy_status_.state != PrivacyState::failed &&
+        session.privacy_status_.physical_displays_off;
   }
   size_t count;
   {
@@ -12369,6 +12470,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   if (visible || status != MiniRtcConnectionConnected)
     stream->set_session_connected(status == MiniRtcConnectionConnected);
   bool restore_privacy = false;
+  bool query_privacy = false;
+  std::string privacy_toast;
   bool auto_match_privacy_active = false;
   bool auto_match_privacy_off = false;
   {
@@ -12376,6 +12479,27 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     const auto& status = props->privacy_status_;
     const auto& command = props->privacy_request_;
     const uint64_t now = SDL_GetTicks();
+    const bool connected =
+        props->connection_status_.load() == MiniRtcConnectionConnected;
+    const bool window_active = stream->get_window_active();
+    const bool regains_active = window_active && !view.privacy_window_was_active;
+    view.privacy_window_was_active = window_active;
+    if (!connected) {
+      view.privacy_query_last_status_tick = 0;
+      view.privacy_query_consecutive_retries = 0;
+      view.privacy_last_confirmed_enabled = false;
+      view.privacy_has_toast_revision = false;
+      view.privacy_last_toast_revision = 0;
+    } else {
+      if (props->privacy_status_received_ &&
+          props->privacy_status_tick_ != view.privacy_query_last_status_tick) {
+        view.privacy_query_last_status_tick = props->privacy_status_tick_;
+        view.privacy_query_consecutive_retries = 0;
+      }
+      if (props->privacy_query_requested_ || regains_active) {
+        view.privacy_query_consecutive_retries = 0;
+      }
+    }
     const auto controls = GetPrivacyControlState(
         status, props->privacy_status_received_, command.pending,
         now - props->privacy_status_tick_, now - command.tick);
@@ -12389,8 +12513,23 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
           (st == PrivacyState::off || st == PrivacyState::unsupported ||
            st == PrivacyState::failed);
     }
-    const bool connected =
-        props->connection_status_.load() == MiniRtcConnectionConnected;
+    if (connected && props->peer_ && !props->closing_ && !command.pending) {
+      const bool want_query =
+          props->privacy_query_requested_ ||
+          (controls.needs_query && props->PrivacyAvailable());
+      const bool throttle_ok =
+          props->privacy_last_query_tick_ == 0 ||
+          (now >= props->privacy_last_query_tick_ &&
+           now - props->privacy_last_query_tick_ >= kPrivacyQueryThrottleMs);
+      if (want_query && throttle_ok &&
+          view.privacy_query_consecutive_retries <
+              StreamView::kMaxPrivacyQueryConsecutiveRetries) {
+        props->privacy_last_query_tick_ = now;
+        props->privacy_query_requested_ = false;
+        ++view.privacy_query_consecutive_retries;
+        query_privacy = true;
+      }
+    }
     // The host needs an active capture before it can accept an enable command.
     if (props->view_only_ || props->wall_managed_) props->privacy_restore_pending_ = false;
     restore_privacy = props->privacy_restore_pending_ && connected && controls.can_restore &&
@@ -12413,6 +12552,40 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         : controls.off ? localization::privacy_off[language]
         : localization::privacy_screen[language];
     stream->set_privacy_status_text(UiText(text));
+    if (connected && props->privacy_status_received_) {
+      if (controls.enabled) {
+        view.privacy_last_confirmed_enabled = true;
+      } else {
+        if (!view.privacy_has_toast_revision ||
+            status.revision != view.privacy_last_toast_revision) {
+          const bool user_requested_off =
+              command.preference.has_value() && !*command.preference;
+          if (status.state == PrivacyState::failed) {
+            privacy_toast = localization::Literal("隐私屏异常", language);
+            view.privacy_has_toast_revision = true;
+            view.privacy_last_toast_revision = status.revision;
+          } else if (view.privacy_last_confirmed_enabled && !status.supported) {
+            privacy_toast = localization::privacy_unsupported[language];
+            view.privacy_has_toast_revision = true;
+            view.privacy_last_toast_revision = status.revision;
+          } else if (view.privacy_last_confirmed_enabled && controls.off &&
+                     !props->privacy_unlock_notice_ && !user_requested_off) {
+            privacy_toast = localization::privacy_off[language];
+            view.privacy_has_toast_revision = true;
+            view.privacy_last_toast_revision = status.revision;
+          }
+        }
+        if (controls.off || controls.unsupported) {
+          view.privacy_last_confirmed_enabled = false;
+        }
+      }
+    }
+  }
+  if (query_privacy && props->peer_) {
+    PeerSendPrivacyQuery(props->peer_);
+  }
+  if (!privacy_toast.empty()) {
+    ShowStreamActionToast(view, privacy_toast);
   }
   if (restore_privacy) view.SendPrivacy(StreamView::PrivacyAction::Restore);
   stream->set_audio_enabled(props->audio_capture_button_pressed_);
@@ -13009,12 +13182,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       props->net_traffic_stats_button_pressed_ && connected;
   const bool show_conn_tab =
       connected && stream->get_video_menu_open() && stream->get_settings_active_tab() == 2;
-  const bool sample_stutter =
-      connected && !props->closing_ && !view.in_session_reconnect.Active() &&
-      !stream->get_extended_display_mode() &&
-      (view.last_stutter_sample == std::chrono::steady_clock::time_point{} ||
-       now - view.last_stutter_sample >= 1s);
-  const bool collect_latency = show_stats_panel || show_conn_tab || game_hud_enabled || sample_stutter;
+  const bool collect_latency = show_stats_panel || show_conn_tab || game_hud_enabled;
   const bool refresh_latency = collect_latency &&
       (props->last_latency_refresh_ == std::chrono::steady_clock::time_point{} ||
        now - props->last_latency_refresh_ >= 1s);
@@ -13042,27 +13210,17 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   stream->set_stats_connection_latency(UiText(connection_latency));
 
-  if (sample_stutter) {
-    view.last_stutter_sample = now;
-    double loss_pct = 0.0;
-    if (std::isfinite(net.video_inbound_stats.loss_rate)) {
-      loss_pct = std::clamp(net.video_inbound_stats.loss_rate, 0.0f, 1.0f) * 100.0;
-    }
-    std::optional<double> vlat;
-    if (latency) {
-      const double med = latency->MedianE2eMs();
-      if (std::isfinite(med) && med > 0.0) vlat = med;
-    }
-    SyncStutterAttribution(view, display_rtt, loss_pct, vlat,
-                           gui_detail::IsRelayConnectionMode(mode_kind));
-  }
   if (!view.quality_preset_initialized && connected &&
       props->video_settings_supported_) {
     view.quality_preset_initialized = true;
     if (const auto saved_preset =
-            remote_display_settings_.GetQualityPreset(props->device_preference_key_);
-        saved_preset && *saved_preset >= 0 && *saved_preset <= 4) {
-      ApplyQualityPresetToSession(view, *saved_preset, /*show_toast=*/false);
+            remote_display_settings_.GetQualityPreset(props->device_preference_key_)) {
+      const auto normalized = NormalizeVideoQualityPreset(*saved_preset);
+      if (normalized != VideoQualityPreset::Custom) {
+        ApplyQualityPresetToSession(view, static_cast<int>(normalized), /*show_toast=*/false);
+      } else {
+        RefreshStreamQualityPresetUi(view);
+      }
     } else {
       RefreshStreamQualityPresetUi(view);
     }
@@ -21714,8 +21872,8 @@ void GuiApplication::ApplyQualityPresetToSession(StreamView& view,
   view.window->set_quality_preset_index(view.applied_quality_preset);
   if (show_toast) {
     const int lang = localization_language_index_;
-    const char* names[] = {"智能均衡", "办公文字", "影视原画", "极速电竞", "省流弱网"};
-    const int idx = std::clamp(static_cast<int>(preset), 0, 4);
+    const char* names[] = {"智能均衡", "办公文字", "影视原画", "极速电竞"};
+    const int idx = std::clamp(static_cast<int>(preset), 0, 3);
     std::string msg = localization::Literal("已切换至「{0}」画质场景", lang);
     if (const auto pos = msg.find("{0}"); pos != std::string::npos) {
       msg.replace(pos, 3, localization::Literal(names[idx], lang));
@@ -21855,83 +22013,6 @@ void GuiApplication::TickInSessionReconnect(StreamView& view) {
     replace_tok(detail, "{3}", next_sec);
     stream->set_recovery_detail(UiText(detail));
   }
-}
-
-void GuiApplication::SyncStutterAttribution(
-    StreamView& view, std::optional<double> rtt_ms, double loss_pct,
-    std::optional<double> video_latency_ms, bool is_relay) {
-  const auto& props = view.session;
-  if (!props || !config_center_) return;
-  const auto now = std::chrono::steady_clock::now();
-  const int lang = localization_language_index_;
-
-  gui_detail::StutterAttributionTracker::Sample sample{};
-  sample.connected =
-      !props->closing_ && props->connection_status_.load() == MiniRtcConnectionConnected;
-  sample.is_lan = props->lan_session_ != nullptr;
-  sample.is_relay = is_relay;
-  sample.rtt_ms = rtt_ms;
-  sample.loss_rate_percent = loss_pct;
-  sample.display_fps = static_cast<int>(std::lround(props->fps_));
-  {
-    std::lock_guard lock(props->video_settings_mutex_);
-    sample.target_fps = props->video_settings_.frame_rate;
-  }
-  sample.video_latency_ms = video_latency_ms;
-
-  const auto diag = view.stutter_tracker.Update(
-      sample, now, config_center_->IsStutterHintSuppressed());
-  auto& stream = view.window;
-  using Cause = gui_detail::StutterAttributionTracker::Cause;
-  if (diag.cause == Cause::NoStutter) {
-    if (stream->get_stutter_banner_visible()) {
-      stream->set_stutter_banner_visible(false);
-    }
-    return;
-  }
-
-  auto replace_tok = [](std::string text, const char* tok, const std::string& val) {
-    if (const auto pos = text.find(tok); pos != std::string::npos) {
-      text.replace(pos, std::strlen(tok), val);
-    }
-    return text;
-  };
-  if (diag.cause == Cause::HighPacketLoss) {
-    stream->set_stutter_banner_title(
-        UiText(localization::Literal("当前网络丢包较高，可能导致画面卡顿", lang)));
-    stream->set_stutter_banner_detail(UiText(replace_tok(
-        localization::Literal(
-            "连续监测到丢包约 {0}%，系统正在自动优化链路，可降低帧率或切换省流弱网以稳定画面。",
-            lang),
-        "{0}", std::to_string(diag.loss_percent))));
-    stream->set_stutter_primary_label(UiText(localization::Literal("降为 30fps", lang)));
-    stream->set_stutter_primary_action("lower_fps");
-    stream->set_stutter_secondary_label(UiText(localization::Literal("省流弱网", lang)));
-    stream->set_stutter_secondary_action("low_bandwidth");
-  } else if (diag.cause == Cause::HighRtt) {
-    stream->set_stutter_banner_title(
-        UiText(localization::Literal("当前网络延迟较高，操控响应可能变慢", lang)));
-    stream->set_stutter_banner_detail(UiText(replace_tok(
-        localization::Literal(
-            "连续监测到网络 RTT 约 {0} ms，系统正在自动优化链路，可降低帧率或切换省流弱网。",
-            lang),
-        "{0}", std::to_string(diag.rtt_ms))));
-    stream->set_stutter_primary_label(UiText(localization::Literal("降为 30fps", lang)));
-    stream->set_stutter_primary_action("lower_fps");
-    stream->set_stutter_secondary_label(UiText(localization::Literal("省流弱网", lang)));
-    stream->set_stutter_secondary_action("low_bandwidth");
-  } else {
-    stream->set_stutter_banner_title(
-        UiText(localization::Literal("当前编解码负载较高，画面帧率偏低", lang)));
-    stream->set_stutter_banner_detail(UiText(replace_tok(
-        localization::Literal("当前仅约 {0} fps，建议切换「智能均衡」或降低帧率减轻设备负担。", lang),
-        "{0}", std::to_string(diag.display_fps))));
-    stream->set_stutter_primary_label(UiText(localization::Literal("智能均衡", lang)));
-    stream->set_stutter_primary_action("balanced");
-    stream->set_stutter_secondary_label(UiText(localization::Literal("降为 30fps", lang)));
-    stream->set_stutter_secondary_action("lower_fps");
-  }
-  stream->set_stutter_banner_visible(true);
 }
 
 void GuiApplication::SendDroppedFilesToDefaultDirectory(

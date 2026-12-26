@@ -214,8 +214,6 @@ export global StreamStrings {
     in-out property <string> preset-cinema-desc: "High bitrate · HDR";
     in-out property <string> preset-esports-title: "Esports Speed";
     in-out property <string> preset-esports-desc: "High FPS · Low latency";
-    in-out property <string> preset-lowbw-title: "Weak Network";
-    in-out property <string> preset-lowbw-desc: "30 fps · Low bandwidth";
     in-out property <string> advanced-video-section: "Advanced picture settings";
     in-out property <string> quick-shortcuts-section: "Quick shortcuts";
     in-out property <string> gaming-peripherals-section: "Gaming & peripherals";
@@ -229,8 +227,10 @@ export global StreamStrings {
     in-out property <string> color-conflict-to-444: "True Color (4:4:4) cannot be enabled together with HDR 10-bit. Turn off HDR 10-bit and enable 4:4:4 now?";
     in-out property <string> color-conflict-switch: "Switch now";
     in-out property <string> reconnect-retry-now: "Retry now";
-    in-out property <string> stutter-dismiss: "Dismiss";
-    in-out property <string> stutter-dont-show: "Don't show again";
+    in-out property <string> remote-lock-title: "Remote screen is locked";
+    in-out property <string> remote-lock-unlock: "One-click unlock";
+    in-out property <string> remote-lock-unlocking: "Unlocking…";
+    in-out property <string> remote-lock-dismiss: "Dismiss";
     in-out property <string> file-drop-hint: "Drop files to send to the remote window or default receive folder";
 }
 
@@ -2289,15 +2289,17 @@ export component StreamWindow inherits Window {
         interval: 1800ms;
         triggered => { self.running = false; root.action-toast-text = ""; }
     }
-    // Proactive stutter attribution banner (shown after 5s sustained network/codec bottleneck).
-    in property <bool> stutter-banner-visible: false;
-    in property <string> stutter-banner-title: "";
-    in property <string> stutter-banner-detail: "";
-    in property <string> stutter-primary-label: "";
-    in property <string> stutter-primary-action: "";
-    in property <string> stutter-secondary-label: "";
-    in property <string> stutter-secondary-action: "";
-    callback stutter-action(string);
+    // Non-blocking top-center remote lock-screen banner (one-click unlock fallback).
+    in property <bool> remote-lock-banner-visible: false;
+    in property <bool> remote-lock-unlockable: false;
+    in property <bool> remote-lock-unlocking: false;
+    in property <int> remote-lock-cooldown-seconds: 0;
+    in property <string> remote-lock-platform: "";
+    in property <string> remote-lock-title: "";
+    in property <string> remote-lock-detail: "";
+    in property <string> remote-lock-unlock-label: "";
+    callback request-remote-unlock();
+    callback dismiss-remote-lock-banner();
     // Soft blue drag-over / file drop highlight border.
     in-out property <bool> file-drag-hover: false;
     public function pulse-file-drop-border() {
@@ -3024,6 +3026,14 @@ export component StreamWindow inherits Window {
     private property <bool> control-menu-open:
         root.display-menu-open || root.shortcut-menu-open || root.audio-menu-open
         || root.video-menu-open || root.more-menu-open || root.disconnect-menu-open;
+    private property <bool> remote-lock-banner-shown:
+        root.remote-lock-banner-visible
+        && !root.view-only
+        && !root.control-menu-open
+        && !root.modal-visible
+        && !root.extended-display-mode
+        && !root.mini-window-active
+        && root.recovery-text == "";
     out property <bool> local-input-active: root.modal-visible || root.control-menu-open;
     out property <bool> control-overlay-active:
         root.control-expanded || root.control-visual-expanded
@@ -3031,6 +3041,7 @@ export component StreamWindow inherits Window {
         || logo-button.has-hover || control-edge-wake.has-hover
         || root.hovered-control.text != ""
         || root.mini-bar-visible || root.file-conflict-visible
+        || remote-lock-banner.visible
         || (ext-top-bar.visible && (ext-top-bar.expanded || ext-top-bar.hovered))
         || ext-status-card.visible;
     out property <length> control-handle-x: control.x + logo-button.x;
@@ -3493,9 +3504,9 @@ export component StreamWindow inherits Window {
         let over-file-panel = root.file-transfer-visible
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
-        let over-stutter-banner = root.stutter-banner-visible && !root.modal-visible
-            && pointer-x >= stutter-banner.x && pointer-x <= stutter-banner.x + stutter-banner.width
-            && pointer-y >= stutter-banner.y && pointer-y <= stutter-banner.y + stutter-banner.height;
+        let over-remote-lock-banner = remote-lock-banner.visible
+            && pointer-x >= remote-lock-banner.x && pointer-x <= remote-lock-banner.x + remote-lock-banner.width
+            && pointer-y >= remote-lock-banner.y && pointer-y <= remote-lock-banner.y + remote-lock-banner.height;
         let over-remote-app-status = root.remote-app-status-message != ""
             && !root.modal-visible
             && pointer-x >= remote-app-status-card.x
@@ -3530,7 +3541,7 @@ export component StreamWindow inherits Window {
             && pointer-y <= file-conflict-card.y + file-conflict-card.height;
         return over-control || over-stats || over-display-menu || over-shortcut-menu
             || over-audio-menu || over-video-menu || over-more-menu || over-disconnect-menu
-            || over-file-panel || over-stutter-banner
+            || over-file-panel || over-remote-lock-banner
             || over-remote-app-status || over-remote-update-toast
             || over-ext-top-bar || over-ext-status
             || over-mini-top-bar || over-file-conflict;
@@ -5273,7 +5284,7 @@ export component StreamWindow inherits Window {
                         // ===== Session Tab 0: Picture =====
                         if root.settings-active-tab == 0: VerticalLayout {
                             spacing: 8px;
-                            // 4+1 Smart Quality Scene Presets
+                            // 4 Smart Quality Scene Presets
                             HorizontalLayout {
                                 height: 18px;
                                 Text {
@@ -5326,14 +5337,6 @@ export component StreamWindow inherits Window {
                                     enabled: root.video-settings-enabled;
                                     clicked => { root.select-quality-preset(3); }
                                 }
-                            }
-                            QualityPresetCard {
-                                height: 32px;
-                                title: StreamStrings.preset-lowbw-title + " · " + StreamStrings.preset-lowbw-desc;
-                                subtitle: "";
-                                selected: root.quality-preset-index == 4;
-                                enabled: root.video-settings-enabled;
-                                clicked => { root.select-quality-preset(4); }
                             }
                             if !root.video-settings-enabled || root.video-settings-feedback != "": Text {
                                 text: root.video-settings-enabled ? root.video-settings-feedback : StreamStrings.video-settings-unavailable;
@@ -5865,70 +5868,94 @@ export component StreamWindow inherits Window {
                 }
             }
 
-            // Proactive stutter attribution banner (human-readable diagnosis + 1-click actions)
-            stutter-banner := FlatSurface {
-                visible: root.stutter-banner-visible && !root.modal-visible && root.recovery-text == "";
+            // Non-blocking top-center remote lock-screen capsule banner (one-click unlock)
+            remote-lock-banner := FlatSurface {
+                visible: root.remote-lock-banner-shown;
                 x: (parent.width - self.width) / 2;
                 y: 14px;
-                width: min(540px, parent.width - 28px);
-                height: stutter-layout.preferred-height + 16px;
-                background: UiTheme.pick(#fffbebf5, #2b2416f5);
-                outline-color: UiTheme.pick(#f59e0b, #b45309);
-                border-radius: UiRadius.surface;
-                z: 16;
+                width: min(520px, max(0px, parent.width - 28px));
+                height: max(44px, remote-lock-layout.preferred-height + 16px);
+                background: UiTheme.pick(#fffffff5, #1e2430f5);
+                outline-color: UiTheme.pick(#cbd5e1, #3f4a5c);
+                border-radius: 22px;
+                z: 13;
                 TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
-                stutter-layout := VerticalLayout {
-                    x: 12px; y: 8px; width: parent.width - 24px; spacing: 6px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            width: 16px;
-                            text: FontAwesomeIcons.triangle-exclamation;
-                            font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 13px;
-                            color: UiTheme.pick(#d97706, #fbbf24);
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1; spacing: 2px;
+                remote-lock-layout := HorizontalLayout {
+                    x: 14px; y: 8px;
+                    width: max(0px, parent.width - 28px);
+                    height: max(28px, parent.height - 16px);
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        Rectangle {
+                            width: 28px; height: 28px;
+                            border-radius: 14px;
+                            background: UiTheme.pick(#fef3c7, #3d2f14);
                             Text {
-                                text: root.stutter-banner-title;
-                                font-size: 12px; font-weight: 600;
-                                color: UiTheme.pick(#78350f, #fef3c7);
-                                wrap: word-wrap;
+                                width: parent.width; height: parent.height;
+                                text: FontAwesomeIcons.lock;
+                                font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 12px;
+                                color: UiTheme.pick(#d97706, #fbbf24);
+                                horizontal-alignment: center; vertical-alignment: center;
                             }
-                            if root.stutter-banner-detail != "": Text {
-                                text: root.stutter-banner-detail;
-                                font-size: 11px;
-                                color: UiTheme.pick(#92400e, #fde68a);
-                                wrap: word-wrap;
-                            }
-                        }
-                        IconButton {
-                            width: 24px; height: 24px;
-                            icon: FontAwesomeIcons.xmark; icon-size: 11px;
-                            tooltip: StreamStrings.stutter-dismiss;
-                            clicked => { root.stutter-action("dismiss"); }
                         }
                     }
-                    HorizontalLayout {
-                        spacing: 8px; alignment: end;
-                        SettingsButton {
-                            height: 26px; quiet: true;
-                            width: max(64px, self.label-width);
-                            text: StreamStrings.stutter-dont-show; text-size: 11px;
-                            clicked => { root.stutter-action("suppress"); }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 1px;
+                        alignment: center;
+                        Text {
+                            text: root.remote-lock-title != "" ? root.remote-lock-title : StreamStrings.remote-lock-title;
+                            font-size: 12.5px; font-weight: 600;
+                            color: UiTheme.text;
+                            overflow: elide;
                         }
-                        if root.stutter-secondary-label != "": SettingsButton {
-                            height: 26px;
-                            width: max(72px, self.label-width);
-                            text: root.stutter-secondary-label; text-size: 11px;
-                            clicked => { root.stutter-action(root.stutter-secondary-action); }
+                        if root.remote-lock-detail != "": Text {
+                            text: root.remote-lock-detail;
+                            font-size: 11px;
+                            color: UiTheme.secondary-text(#667085);
+                            wrap: word-wrap;
                         }
-                        if root.stutter-primary-label != "": SettingsButton {
-                            height: 26px; primary: true;
-                            width: max(78px, self.label-width);
-                            text: root.stutter-primary-label; text-size: 11px;
-                            clicked => { root.stutter-action(root.stutter-primary-action); }
+                    }
+                    if root.remote-lock-platform == "windows" && root.secure-attention-available: VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        remote-lock-cad-btn := SettingsButton {
+                            height: 28px;
+                            width: max(88px, self.label-width);
+                            text: "Ctrl+Alt+Del";
+                            text-size: 11px;
+                            clicked => {
+                                input-focus.focus();
+                                root.send-shortcut("Ctrl+Alt+Del");
+                            }
+                        }
+                    }
+                    if root.remote-lock-unlockable: VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        remote-lock-unlock-btn := SettingsButton {
+                            height: 28px;
+                            primary: true;
+                            enabled: !root.remote-lock-unlocking && root.remote-lock-cooldown-seconds <= 0;
+                            width: max(84px, self.label-width);
+                            text: root.remote-lock-unlock-label != ""
+                                ? root.remote-lock-unlock-label
+                                : (root.remote-lock-unlocking ? StreamStrings.remote-lock-unlocking : StreamStrings.remote-lock-unlock);
+                            text-size: 11.5px;
+                            clicked => { root.request-remote-unlock(); }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        remote-lock-dismiss-btn := IconButton {
+                            width: 24px; height: 24px;
+                            icon: FontAwesomeIcons.xmark; icon-size: 11px;
+                            tooltip: StreamStrings.remote-lock-dismiss;
+                            clicked => { root.dismiss-remote-lock-banner(); }
                         }
                     }
                 }

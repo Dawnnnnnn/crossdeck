@@ -781,8 +781,6 @@ inline int ApplyStreamWindowStrings(
   strings.set_preset_cinema_desc(Text(localization::Literal("高码率 · HDR", language)));
   strings.set_preset_esports_title(Text(localization::Literal("极速电竞", language)));
   strings.set_preset_esports_desc(Text(localization::Literal("高帧率 · 低延迟", language)));
-  strings.set_preset_lowbw_title(Text(localization::Literal("省流弱网", language)));
-  strings.set_preset_lowbw_desc(Text(localization::Literal("30fps · 稳定省流", language)));
   strings.set_advanced_video_section(Text(localization::Literal("高级画质参数", language)));
   strings.set_quick_shortcuts_section(Text(localization::Literal("快捷组合键", language)));
   strings.set_gaming_peripherals_section(Text(localization::Literal("游戏与外设", language)));
@@ -796,8 +794,10 @@ inline int ApplyStreamWindowStrings(
   strings.set_color_conflict_to_444(Text(localization::Literal("真彩模式 (4:4:4) 与 HDR 10-bit 不可同时开启。是否立即关闭 HDR 10-bit 并开启真彩模式 (4:4:4)？", language)));
   strings.set_color_conflict_switch(Text(localization::Literal("一键切换", language)));
   strings.set_reconnect_retry_now(Text(localization::Literal("立即重试", language)));
-  strings.set_stutter_dismiss(Text(localization::Literal("关闭", language)));
-  strings.set_stutter_dont_show(Text(localization::Literal("不再提示", language)));
+  strings.set_remote_lock_title(Text(localization::Literal("检测到远端已锁屏", language)));
+  strings.set_remote_lock_unlock(Text(localization::Literal("一键解锁", language)));
+  strings.set_remote_lock_unlocking(Text(localization::Literal("解锁中…", language)));
+  strings.set_remote_lock_dismiss(Text(localization::Literal("关闭", language)));
   strings.set_file_drop_hint(Text(localization::Literal("松开即可发送至远端窗口或默认接收目录", language)));
   return language;
 }
