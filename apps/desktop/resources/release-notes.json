@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.8.2 更新内容",
+    "1.8.3 更新内容",
+    "修复 Android 远控连接后画面停留在第一帧不再更新的问题：重构 AndroidMediaCodec 三层严格 DAG 锁，彻底根除与 AOSP ALooper 的 AB-BA 死锁及断连挂起，保障异步格式变更保序与首帧后连续流畅渲染。",
+    "修复 Windows 从旧版保留数据升级后因旧缓存文件为管理员所有且含继承权限被拒导致的启动循环退出问题：在严格核验受保护的当前用户独占父目录、单硬链接与非重解析点后自动原子硬化迁移，并清晰区分权限校验失败与缓存损坏日志。",
+    "修复 Android 三项 UI 体验问题：会话控制中心顶栏、网络页与迷你悬浮窗恢复实时 P2P/中转连接方式展示，设置页「隐私与关于」直接恢复在线检查与安装更新入口，并修复「高级设置」竖屏折行错位。",
+    "1.8.2 历史更新",
     "修复 Android 连接后光标正常但画面一直转圈无首帧的问题：根除 MediaCodec 异步回调死锁与失败态忙等、放宽冷启等待并防止误杀无软解兜底的 H.265 硬件解码器，移除高危 operating-rate=32767 与默认厂商私有参数，并新增 4 档运行期自动降级与 H.265 2 秒首帧看门狗。",
     "修复 Android 点击悬浮球关闭会话时因退场动画回调触发空指针导致整个应用直接闪退的问题，并同步加固 SDR 色彩空间配置与 AAudio 停止竞态。",
     "修复 Windows 无凭据缓存首次启动时因 MSVC 文件状态检查误判导致反复循环退出的问题，同步加固全仓同类路径检查并保留严格的私密文件权限校验。",
@@ -168,7 +172,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.2",
+    "What’s New in 1.8.3",
+    "Fixed an Android issue where remote video froze on the first frame after connecting: refactored AndroidMediaCodec into three strictly ordered DAG locks to eliminate the AB-BA deadlock with AOSP ALooper and teardown hangs, preserving async format-change ordering and smooth continuous rendering after frame 1.",
+    "Fixed a Windows startup restart loop after upgrading in place from older versions when legacy cache files were owned by Administrators with inherited permissions: automatically and atomically hardens legacy files only after strictly verifying a protected current-user-exclusive parent directory, single hard link, and non-reparse regular file, while logging permission/owner rejections separately from cache corruption.",
+    "Fixed three Android UI regressions: restored live P2P/Relay connection mode visibility in the session top bar, network tab, and mini HUD; restored in-page update checking and installation directly inside Settings → Privacy & About; and fixed portrait wrapping/misalignment on the Advanced Settings row.",
+    "Earlier in 1.8.2",
     "Fixed an Android issue where the cursor worked after connecting while video stayed stuck spinning with no first frame: eliminated MediaCodec async callback deadlocks and failed-state busy-spinning, relaxed cold-start waiting to avoid killing H.265 hardware decoders without a software fallback, removed risky operating-rate=32767 and default vendor-private parameters, and added 4-tier runtime auto-degradation plus a 2-second H.265 first-frame watchdog.",
     "Fixed an Android crash when closing a session from the floating ball caused by a null-pointer callback during the exit animation, and hardened SDR color space setup and AAudio stop race handling.",
     "Fixed a Windows first-launch restart loop when no credential cache exists caused by misinterpreting MSVC file-status results, while hardening similar path checks across the codebase and preserving strict private-file permission checks.",
@@ -336,7 +344,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.2 更新內容",
+    "1.8.3 更新內容",
+    "修復 Android 遠控連線後畫面停留在第一幀不再更新的問題：重構 AndroidMediaCodec 三層嚴格 DAG 鎖，徹底根除與 AOSP ALooper 的 AB-BA 死鎖及斷線掛起，確保非同步格式變更保序與首幀後連續流暢渲染。",
+    "修復 Windows 從舊版保留資料升級後因舊快取檔案為管理員所有且含繼承權限被拒導致的啟動循環退出問題：在嚴格核驗受保護的目前使用者獨佔父目錄、單一硬連結與非重解析點後自動原子硬化遷移，並清楚區分權限校驗失敗與快取損壞日誌。",
+    "修復 Android 三項 UI 體驗問題：工作階段控制中心頂欄、網路頁與迷你懸浮窗恢復即時 P2P／中轉連線方式顯示，設定頁「隱私與關於」直接恢復線上檢查與安裝更新入口，並修復「進階設定」直向折行錯位。",
+    "1.8.2 歷史更新",
     "修復 Android 連線後游標正常但畫面持續轉圈無首幀的問題：根除 MediaCodec 非同步回呼死鎖與失敗態忙等、放寬冷啟等待並避免誤殺無軟解兜底的 H.265 硬體解碼器，移除高風險 operating-rate=32767 與預設廠商私有參數，並新增 4 檔執行期自動降級與 H.265 2 秒首幀看門狗。",
     "修復 Android 點擊懸浮球關閉工作階段時因退場動畫回呼觸發空指標導致整個應用程式閃退的問題，同步加固 SDR 色彩空間設定與 AAudio 停止競態。",
     "修復 Windows 無憑證快取首次啟動時因 MSVC 檔案狀態檢查誤判導致反覆循環退出的問題，同步加固全倉同類路徑檢查並保留嚴格的私密檔案權限校驗。",
@@ -504,7 +516,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.2",
+    "Что нового в версии 1.8.3",
+    "Исправлена проблема на Android, при которой удалённое видео зависало на первом кадре после подключения: блокировки AndroidMediaCodec переработаны в трёхуровневую строгую иерархию DAG для полного устранения взаимной блокировки AB-BA с AOSP ALooper и зависаний при отключении, с сохранением порядка асинхронных смен формата и плавного рендеринга после первого кадра.",
+    "Исправлена циклическая перезагрузка при запуске Windows после обновления поверх старых версий, когда устаревшие файлы кэша принадлежали Администраторам с унаследованными правами: выполняется автоматическая атомарная миграция с усилением прав только после строгой проверки защищённого каталога текущего пользователя, единственной жёсткой ссылки и отсутствия точек повторной обработки, а ошибки проверки прав логируются отдельно от повреждения кэша.",
+    "Исправлены три UI-проблемы в Android: восстановлено отображение режима подключения P2P/Relay в верхней панели сессии, вкладке сети и мини-HUD; возвращена проверка и установка обновлений прямо в разделе «Настройки → Конфиденциальность и о приложении»; исправлен перенос и смещение пункта «Расширенные настройки» в портретном режиме.",
+    "Ранее в 1.8.2",
     "Исправлена проблема на Android, при которой курсор работал после подключения, но видео бесконечно крутилось без первого кадра: устранены взаимная блокировка асинхронных колбэков MediaCodec и активное ожидание в состоянии ошибки, увеличено время холодного старта без ложного отключения аппаратного декодера H.265, удалены рискованный operating-rate=32767 и вендорные параметры по умолчанию, добавлены 4-уровневая автоматическая деградация в рантайме и 2-секундный watchdog первого кадра H.265.",
     "Исправлен вылет всего приложения Android при закрытии сеанса через плавающую кнопку из-за разыменования null-ссылки в анимации выхода, а также усилена защита настройки SDR DataSpace и состояния гонки при остановке AAudio.",
     "Исправлен цикл перезапусков при первом запуске Windows без кэша учётных данных из-за неверной трактовки статуса файла в MSVC, усилены аналогичные проверки путей по всему проекту с сохранением строгой проверки прав доступа.",
@@ -672,6 +688,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.3 の更新内容",
+    "Android でリモート接続後に映像が 1 フレーム目で停止して更新されなくなる問題を修正しました。AndroidMediaCodec を 3 層の厳格な DAG ロックへ再構築し、AOSP ALooper との AB-BA デッドロックや切断時ハングを根絶して、非同期フォーマット変更の順序保持と初回フレーム以降の滑らかな連続描画を実現しました。",
+    "Windows で旧バージョンからデータを引き継いでアップグレードした際、Administrators 所有かつ継承権限付きの旧キャッシュファイルが拒否されて起動ループに陥る問題を修正しました。保護された現ユーザー専用親ディレクトリ・単一ハードリンク・非リパースポイントを厳格に検証した上で自動的にアトミック強化移行を行い、権限検証失敗とキャッシュ破損のログを明確に区別します。",
+    "Android の 3 つの UI 不具合を修正しました。セッション上部バー・ネットワークタブ・ミニ HUD で P2P／リレー接続方式のリアルタイム表示を復元し、設定の「プライバシーとアプリ情報」内にオンライン更新確認・インストール入口を復活させ、「詳細設定」項目の縦画面での折り返し崩れを解消しました。",
     "1.8.2 の更新内容",
     "Android で接続後にカーソルは動くのに映像が読み込み中のまま初回フレームが表示されない問題を修正：MediaCodec 非同期コールバックのデッドロックと失敗時のビジーウェイトを解消し、コールドスタート待機を緩和してソフトウェア代替のない H.265 ハードウェアデコーダの誤終了を防止、高リスクな operating-rate=32767 と既定のベンダー固有パラメータを削除し、4 段階の実行時自動フォールバックと H.265 2 秒初回フレームウォッチドッグを追加しました。",
     "Android でフローティングボールからセッションを閉じる際に終了アニメーションのコールバックで NullPointerException が発生しアプリ全体がクラッシュする問題を修正し、SDR 色空間設定と AAudio 停止時の競合対策も強化しました。",
@@ -840,7 +860,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.2 업데이트 내용",
+    "1.8.3 업데이트 내용",
+    "Android에서 원격 연결 후 화면이 첫 프레임에 멈춰 갱신되지 않는 문제를 수정했습니다. AndroidMediaCodec을 3단계 엄격한 DAG 락 구조로 재설계해 AOSP ALooper와의 AB-BA 데드락 및 연결 해제 정지를 근절하고, 비동기 포맷 변경 순서 보장과 첫 프레임 이후 연속 렌더링을 확보했습니다.",
+    "Windows에서 구버전 데이터를 유지한 채 업그레이드할 때 Administrators 소유 및 상속 권한을 가진 기존 캐시 파일이 거부되어 시작 종료를 반복하던 문제를 수정했습니다. 보호된 현재 사용자 전용 상위 디렉터리, 단일 하드 링크, 비재분석 지점을 엄격히 검증한 뒤 자동으로 원자적 권한 강화를 수행하며, 권한 검증 실패와 캐시 손상 로그를 명확히 구분합니다.",
+    "Android UI 회귀 3건을 수정했습니다. 세션 상단 바·네트워크 탭·미니 HUD에 실시간 P2P/릴레이 연결 방식 표시를 복원하고, 설정 → 개인정보 및 정보에서 온라인 업데이트 확인 및 설치 진입점을 복구했으며, 세로 화면에서 ‘고급 설정’ 항목의 줄바꿈 어긋남을 바로잡았습니다.",
+    "1.8.2 이전 업데이트",
     "Android 연결 후 커서는 정상 동작하지만 영상이 계속 로딩되며 첫 프레임이 나오지 않는 문제를 수정했습니다: MediaCodec 비동기 콜백 교착 상태와 실패 상태 바쁜 대기를 제거하고, 콜드 스타트 대기를 완화해 소프트웨어 대체가 없는 H.265 하드웨어 디코더의 오종료를 방지했으며, 위험한 operating-rate=32767 및 기본 벤더 전용 파라미터를 제거하고 4단계 런타임 자동 강등과 H.265 2초 첫 프레임 워치독을 추가했습니다.",
     "Android에서 플로팅 볼로 세션을 닫을 때 종료 애니메이션 콜백의 널 포인터 예외로 앱 전체가 즉시 종료되는 크래시를 수정하고, SDR 색공간 설정 및 AAudio 중지 경쟁 상태 보호를 강화했습니다.",
     "Windows에서 자격 증명 캐시가 없는 최초 실행 시 MSVC 파일 상태 판별 오판으로 반복 종료되는 문제를 수정했으며, 코드베이스 전반의 유사 경로 검사를 함께 보강하고 엄격한 권한 검증을 유지했습니다.",
@@ -1008,7 +1032,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.2",
+    "Neuerungen in 1.8.3",
+    "Problem unter Android behoben, bei dem das Remote-Video nach dem Verbinden beim ersten Frame einfror: AndroidMediaCodec wurde auf drei streng geordnete DAG-Sperren umgestellt, um den AB-BA-Deadlock mit dem AOSP-ALooper sowie Hänger beim Trennen vollständig zu beseitigen und nach Frame 1 flüssiges Weiterrendern mit korrekter Reihenfolge asynchroner Formatwechsel zu sichern.",
+    "Start-Neustartschleife unter Windows nach einem In-Place-Upgrade älterer Versionen behoben, wenn alte Cache-Dateien Administrators gehörten und vererbte Berechtigungen trugen: Ältere Dateien werden erst nach strenger Prüfung eines geschützten, benutzerexklusiven übergeordneten Ordners, eines einzelnen Hardlinks und einer regulären Datei ohne Analysepunkt atomar gehärtet migriert; Berechtigungsablehnungen und Cache-Beschädigungen werden klar getrennt protokolliert.",
+    "Drei Android-UI-Regressionen behoben: Echtzeitanzeige des P2P-/Relay-Verbindungsmodus in Sitzungs-Kopfleiste, Netzwerk-Tab und Mini-HUD wiederhergestellt; Online-Updateprüfung und -Installation direkt unter Einstellungen → Datenschutz & Über zurückgebracht; Zeilenumbruch und Versatz bei „Erweiterte Einstellungen“ im Hochformat korrigiert.",
+    "Früher in 1.8.2",
     "Behoben, dass unter Android nach dem Verbinden zwar der Mauszeiger funktionierte, das Video aber ohne ersten Frame dauerhaft lud: MediaCodec-Async-Callback-Deadlocks und Busy-Spinning im Fehlerzustand beseitigt, Kaltstart-Wartezeit gelockert um H.265-Hardwaredecoder ohne Software-Fallback nicht fälschlich zu beenden, riskantes operating-rate=32767 sowie standardmäßige Hersteller-Privatparameter entfernt und eine 4-stufige automatische Laufzeit-Herabstufung samt 2-Sekunden-Watchdog für den ersten H.265-Frame ergänzt.",
     "Absturz der gesamten Android-App beim Schließen einer Sitzung über den schwebenden Button durch eine Nullzeiger-Ausnahme während der Ausblend-Animation behoben sowie SDR-Farbraumkonfiguration und AAudio-Stopp-Wettlaufbedingungen abgesichert.",
     "Start-Neustartschleife unter Windows beim ersten Start ohne Anmeldedaten-Cache durch fehlinterpretierte MSVC-Dateistatusprüfungen behoben; gleichartige Pfadprüfungen im gesamten Codebestand gehärtet und strenge Berechtigungsprüfungen beibehalten.",
@@ -1176,7 +1204,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.2",
+    "Nouveautés de la 1.8.3",
+    "Correction d’un problème sur Android où la vidéo distante restait figée sur la première image après la connexion : refonte d’AndroidMediaCodec avec trois verrous DAG strictement ordonnés pour éliminer l’interblocage AB-BA avec AOSP ALooper et les blocages à la déconnexion, tout en préservant l’ordre des changements de format asynchrones et un rendu continu fluide.",
+    "Correction d’une boucle de redémarrage au lancement sur Windows après une mise à niveau conservant les données lorsque d’anciens fichiers cache appartenaient aux Administrateurs avec des droits hérités : migration atomique durcie uniquement après vérification stricte d’un dossier parent protégé exclusif à l’utilisateur courant, d’un lien physique unique et de l’absence de point d’analyse, avec journaux distincts entre échec d’autorisation et corruption du cache.",
+    "Correction de trois régressions d’interface sur Android : rétablissement de l’affichage temps réel du mode P2P/Relais dans la barre supérieure, l’onglet réseau et le mini HUD ; retour direct de la vérification et de l’installation des mises à jour dans Paramètres → Confidentialité et à propos ; correction du retour à la ligne et du désalignement de « Paramètres avancés » en mode portrait.",
+    "Précédemment dans 1.8.2",
     "Correction d’un problème sur Android où le curseur répondait après la connexion mais la vidéo tournait indéfiniment sans première image : suppression des interblocages des callbacks asynchrones MediaCodec et de l’attente active en état d’échec, assouplissement du démarrage à froid pour éviter d’arrêter à tort le décodeur matériel H.265 sans repli logiciel, retrait du paramètre risqué operating-rate=32767 et des paramètres privés constructeur par défaut, avec ajout d’une dégradation automatique à 4 niveaux et d’un chien de garde de 2 s sur la première image H.265.",
     "Correction d’un plantage immédiat de l’application Android lors de la fermeture d’une session via la bulle flottante, provoqué par un pointeur nul pendant l’animation de sortie, ainsi que renforcement de l’espace colorimétrique SDR et de la synchronisation d’arrêt AAudio.",
     "Correction d’une boucle de redémarrage au premier lancement sur Windows en l’absence de cache d’identifiants due à une mauvaise interprétation de l’état de fichier MSVC, avec durcissement des vérifications de chemin similaires dans tout le dépôt tout en conservant le contrôle strict des permissions.",
@@ -1344,7 +1376,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.2",
+    "Novedades de la versión 1.8.3",
+    "Se corrigió un problema en Android donde el video remoto se congelaba en el primer fotograma tras conectar: se refactorizó AndroidMediaCodec con tres bloqueos DAG estrictamente ordenados para eliminar el interbloqueo AB-BA con AOSP ALooper y los bloqueos al desconectar, garantizando el orden de cambios de formato asíncronos y un renderizado continuo fluido.",
+    "Se corrigió un bucle de reinicio al iniciar Windows tras actualizar conservando datos de versiones anteriores cuando los archivos de caché heredados pertenecían a Administradores con permisos heredados: ahora se migran y endurecen de forma atómica solo tras verificar estrictamente un directorio padre protegido exclusivo del usuario actual, un único enlace duro y sin punto de análisis, diferenciando claramente en los registros los fallos de permisos de la corrupción de caché.",
+    "Se corrigieron tres regresiones de interfaz en Android: se restauró la visualización en tiempo real del modo P2P/Relay en la barra superior de sesión, la pestaña de red y el mini HUD; se restauró la comprobación e instalación de actualizaciones en línea directamente en Ajustes → Privacidad y acerca de; y se corrigió el salto de línea y desalineación de «Ajustes avanzados» en vertical.",
+    "Anteriormente en 1.8.2",
     "Se corrigió un problema en Android donde el cursor funcionaba tras conectar pero el vídeo se quedaba cargando sin primer fotograma: se eliminaron el interbloqueo de callbacks asíncronos de MediaCodec y la espera activa en estado fallido, se amplió la espera de arranque en frío para no detener erróneamente decodificadores H.265 por hardware sin respaldo por software, se eliminaron operating-rate=32767 y parámetros privados del fabricante por defecto, y se añadieron degradación automática de 4 niveles y un watchdog de 2 s para el primer fotograma H.265.",
     "Se corrigió un cierre inesperado de toda la aplicación Android al cerrar la sesión desde el botón flotante causado por una referencia nula durante la animación de salida, y se reforzaron la configuración de espacio de color SDR y la concurrencia al detener AAudio.",
     "Se corrigió el bucle de reinicio en el primer inicio en Windows sin caché de credenciales provocado por una interpretación errónea del estado de archivo de MSVC, reforzando comprobaciones similares en todo el proyecto sin relajar la validación estricta de permisos.",
@@ -1512,7 +1548,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.2",
+    "Novidades da versão 1.8.3",
+    "Corrigido um problema no Android em que o vídeo remoto congelava no primeiro quadro após conectar: o AndroidMediaCodec foi refatorado em três travas DAG estritamente ordenadas para eliminar o deadlock AB-BA com o AOSP ALooper e travamentos ao desconectar, preservando a ordem das mudanças assíncronas de formato e garantindo renderização contínua fluida após o primeiro quadro.",
+    "Corrigido um loop de reinício na inicialização do Windows após atualizar mantendo dados de versões anteriores quando arquivos de cache antigos pertenciam a Administradores com permissões herdadas: a migração atômica endurecida ocorre somente após validar rigorosamente o diretório pai protegido e exclusivo do usuário atual, vínculo físico único e ausência de ponto de nova análise, registrando claramente a diferença entre falha de permissão e cache corrompido.",
+    "Corrigidas três regressões de interface no Android: restaurada a exibição em tempo real do modo de conexão P2P/Relay na barra superior da sessão, na aba de rede e no mini HUD; restaurada a verificação e instalação de atualizações online diretamente em Configurações → Privacidade e sobre; e corrigido o desalinhamento com quebra de linha em “Configurações avançadas” no modo retrato.",
+    "Anteriormente na versão 1.8.2",
     "Corrigido um problema no Android em que o cursor funcionava após conectar, mas o vídeo ficava carregando sem o primeiro quadro: eliminados o deadlock de callbacks assíncronos do MediaCodec e o busy-spin em estado de falha, flexibilizada a espera de inicialização a frio para evitar encerrar indevidamente decodificadores H.265 por hardware sem fallback por software, removidos operating-rate=32767 e parâmetros privados de fabricante por padrão, e adicionados degradação automática em 4 níveis e watchdog de 2 s para o primeiro quadro H.265.",
     "Corrigida uma falha imediata de todo o aplicativo Android ao encerrar a sessão pelo botão flutuante causada por ponteiro nulo durante a animação de saída, além de reforçar a configuração de espaço de cor SDR e a condição de corrida ao parar o AAudio.",
     "Corrigido o loop de reinicialização na primeira execução no Windows sem cache de credenciais causado por interpretação incorreta do status de arquivo no MSVC, reforçando verificações semelhantes em todo o código e mantendo a validação rigorosa de permissões.",
@@ -1680,7 +1720,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.2 sürümündeki yenilikler",
+    "1.8.3 sürümündeki yenilikler",
+    "Android’de bağlantı kurulduktan sonra uzak görüntünün ilk karede donup güncellenmemesi sorunu giderildi: AndroidMediaCodec üç katmanlı katı DAG kilidiyle yeniden yapılandırılarak AOSP ALooper ile oluşan AB-BA kilitlenmesi ve bağlantı kesme takılmaları tamamen kaldırıldı, asenkron biçim değişim sırası ve ilk kareden sonra kesintisiz akıcı işleme güvence altına alındı.",
+    "Windows’ta eski sürümlerden verileri koruyarak yükseltme sonrası Yöneticiler sahipliğindeki devralınmış izinli eski önbellek dosyalarının reddedilmesi nedeniyle oluşan başlatma döngüsü giderildi: korunan ve yalnızca geçerli kullanıcıya ait üst dizin, tek sabit bağlantı ve yeniden ayrıştırma noktası olmaması sıkı biçimde doğrulandıktan sonra otomatik atomik sertleştirme geçişi yapılır; izin doğrulama hataları ile önbellek bozulması günlüklerde açıkça ayrılır.",
+    "Android’deki üç arayüz sorunu düzeltildi: oturum üst çubuğu, ağ sekmesi ve mini HUD’da anlık P2P/Aktarım bağlantı türü görünürlüğü geri getirildi; Ayarlar → Gizlilik ve Hakkında bölümüne doğrudan çevrimiçi güncelleme denetimi ve yükleme girişi eklendi; dikey ekranda “Gelişmiş ayarlar” satırındaki kayma ve satır kırılması düzeltildi.",
+    "1.8.2 önceki değişiklikler",
     "Android'de bağlantı kurulduktan sonra imlecin çalışmasına rağmen görüntünün ilk kare gelmeden sürekli dönmesi sorunu giderildi: MediaCodec eşzamansız geri çağırma kilitlenmesi ve hata durumunda meşgul bekleme kaldırıldı, yazılım yedeği olmayan H.265 donanım çözücülerinin yanlışlıkla kapatılmasını önlemek için soğuk başlatma beklemesi esnetildi, riskli operating-rate=32767 ve varsayılan üretici özel parametreleri kaldırıldı; 4 kademeli çalışma zamanı otomatik düşürme ve 2 saniyelik H.265 ilk kare gözcüsü eklendi.",
     "Android'de yüzen düğmeden oturum kapatılırken çıkış animasyonu geri çağırmasındaki boş işaretçi nedeniyle tüm uygulamanın çökmesi düzeltildi; SDR renk uzayı ayarı ve AAudio durdurma yarış durumu da güçlendirildi.",
     "Windows'ta kimlik bilgisi önbelleği olmadan ilk açılışta MSVC dosya durumu kontrolünün yanlış yorumlanması nedeniyle oluşan döngüsel çıkış sorunu giderildi; kod tabanındaki benzer yol kontrolleri sıkı izin doğrulaması korunarak güçlendirildi.",
@@ -1848,7 +1892,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.2",
+    "מה חדש בגרסה 1.8.3",
+    "תוקנה תקלה ב-Android שבה הווידאו המרוחק קפא על הפריים הראשון לאחר החיבור: מנגנון הנעילה של AndroidMediaCodec נבנה מחדש לשלוש שכבות DAG מסודרות בקפדנות כדי לבטל לחלוטין קיפאון הדדי AB-BA מול AOSP ALooper ותקיעות בניתוק, תוך שמירת סדר שינויי פורמט אסינכרוניים ורינדור רציף וחלק.",
+    "תוקנה לולאת הפעלה מחדש ב-Windows לאחר שדרוג תוך שמירת נתונים מגרסאות ישנות כאשר קובצי מטמון ותיקים היו בבעלות Administrators עם הרשאות בירושה: מתבצעת הקשחה והעברה אטומית אוטומטית רק לאחר אימות קפדני של תיקיית אב מוגנת ובלעדית למשתמש הנוכחי, קישור קשיח יחיד והיעדר נקודת ניתוח מחדש, עם הפרדה ברורה ביומנים בין דחיית הרשאות לפגימת מטמון.",
+    "תוקנו שלוש תקלות ממשק ב-Android: הוחזרה הצגה בזמן אמת של מצב חיבור P2P/Relay בסרגל העליון של השיחה, בלשונית הרשת וב-Mini HUD; הוחזרה גישה ישירה לבדיקה והתקנת עדכונים תחת הגדרות ← פרטיות ואודות; ותוקן שיבוש הגלישה והיישור של ״הגדרות מתקדמות״ בתצוגה אנכית.",
+    "קודם בגרסה 1.8.2",
     "תוקנה תקלה ב-Android שבה הסמן פעל לאחר החיבור אך הווידאו נתקע בטעינה ללא פריים ראשון: בוטלו קיפאון הדדי בקריאות אסינכרוניות של MediaCodec ולולאת המתנה במצב שגיאה, הורחבה המתנת ההפעלה הקרה כדי למנוע סגירה שגויה של מפענח H.265 בחומרה ללא גיבוי תוכנה, הוסרו operating-rate=32767 ופרמטרים פרטיים של יצרנים כברירת מחדל, ונוספו הורדת רמה אוטומטית ב-4 דרגות וכלב שמירה של 2 שניות לפריים ראשון ב-H.265.",
     "תוקנה קריסה מיידית של אפליקציית Android בעת סגירת שיחה מהכפתור הצף שנגרמה מהפניית null באנימציית היציאה, וחוזקו הגדרת מרחב הצבע SDR וטיפול במרוץ עצירה של AAudio.",
     "תוקנה לולאת יציאה והפעלה מחדש בהפעלה ראשונה ב-Windows ללא מטמון אישורים שנגרמה מפענוח שגוי של בדיקת סטטוס קובץ ב-MSVC, תוך חיזוק בדיקות נתיב דומות בכל הקוד ושמירה על אימות הרשאות מחמיר.",
@@ -2016,7 +2064,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.2",
+    "Có gì mới trong phiên bản 1.8.3",
+    "Khắc phục lỗi trên Android khiến hình ảnh điều khiển từ xa bị đứng yên ở khung hình đầu tiên sau khi kết nối: tái cấu trúc AndroidMediaCodec thành 3 tầng khóa DAG chặt chẽ để triệt tiêu hoàn toàn deadlock AB-BA với AOSP ALooper và treo khi ngắt kết nối, đồng thời bảo toàn thứ tự đổi định dạng bất đồng bộ và hiển thị mượt liên tục sau khung hình đầu.",
+    "Khắc phục vòng lặp thoát khi khởi động trên Windows sau khi nâng cấp giữ dữ liệu từ bản cũ do tệp bộ đệm cũ thuộc sở hữu Administrators kèm quyền kế thừa bị từ chối: chỉ tự động di chuyển và gia cố nguyên tử sau khi xác minh nghiêm ngặt thư mục cha được bảo vệ dành riêng cho người dùng hiện tại, liên kết cứng duy nhất và không phải điểm phân tích lại, đồng thời phân biệt rõ nhật ký lỗi quyền với hỏng bộ đệm.",
+    "Khắc phục ba lỗi giao diện trên Android: khôi phục hiển thị thời gian thực chế độ kết nối P2P/Relay ở thanh trên phiên, trang mạng và Mini HUD; khôi phục lối kiểm tra và cài đặt cập nhật trực tuyến ngay trong Cài đặt → Quyền riêng tư & Giới thiệu; và sửa lỗi xuống dòng lệch hàng của mục «Cài đặt nâng cao» ở màn hình dọc.",
+    "Trước đó trong bản 1.8.2",
     "Khắc phục lỗi trên Android khiến con trỏ vẫn hoạt động sau khi kết nối nhưng màn hình cứ xoay vòng không ra khung hình đầu tiên: loại bỏ deadlock callback bất đồng bộ của MediaCodec và vòng lặp chờ bận ở trạng thái lỗi, nới thời gian chờ khởi động nguội để tránh đóng nhầm bộ giải mã phần cứng H.265 không có giải mã phần mềm dự phòng, gỡ bỏ operating-rate=32767 rủi ro cùng các tham số riêng của hãng mặc định, đồng thời bổ sung cơ chế tự hạ cấp 4 mức khi chạy và watchdog khung hình đầu 2 giây cho H.265.",
     "Khắc phục sự cố văng ngay toàn bộ ứng dụng Android khi bấm nút nổi để đóng phiên do lỗi con trỏ rỗng trong hoạt ảnh thoát, đồng thời gia cố thiết lập không gian màu SDR và điều kiện tranh chấp khi dừng AAudio.",
     "Khắc phục vòng lặp thoát và khởi động lại khi mở lần đầu trên Windows chưa có bộ đệm thông tin xác thực do hiểu nhầm trạng thái tệp của MSVC, đồng thời gia cố các kiểm tra đường dẫn tương tự trên toàn dự án nhưng vẫn giữ kiểm tra quyền tệp riêng tư nghiêm ngặt.",
