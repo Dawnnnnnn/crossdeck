@@ -69,9 +69,9 @@
 
 namespace crossdesk::cli::tunnel {
 
-inline constexpr const char *kTunnelHelp = R"(crossdesk-cli tunnel [options] -L <[bind_host:]local_port:remote_host:remote_port> [-L ...] <9-digit-device-id>
-crossdesk-cli tunnel [options] --stdio <remote_host:remote_port> <9-digit-device-id>
-crossdesk-cli tunnel [options] <9-digit-device-id> --stdio <remote_host:remote_port>
+inline constexpr const char *kTunnelHelp = R"(crossdeck-cli tunnel [options] -L <[bind_host:]local_port:remote_host:remote_port> [-L ...] <9-digit-device-id>
+crossdeck-cli tunnel [options] --stdio <remote_host:remote_port> <9-digit-device-id>
+crossdeck-cli tunnel [options] <9-digit-device-id> --stdio <remote_host:remote_port>
 
 Headless TCP port forwarding and OpenSSH ProxyCommand tunnel (no video/audio stream).
 
@@ -85,7 +85,7 @@ Modes (mutually exclusive):
       Relay raw TCP bytes between stdin/stdout and the remote target for OpenSSH ProxyCommand.
       Example (~/.ssh/config):
         Host remote-box
-          ProxyCommand crossdesk-cli tunnel --stdio 127.0.0.1:%p 123456789
+          ProxyCommand crossdeck-cli tunnel --stdio 127.0.0.1:%p 123456789
 
 Options:
   --password <secret>    (Deprecated: exposes secret in process lists; prefer --password-fd or interactive TTY)
@@ -93,7 +93,7 @@ Options:
   --server <host>        Signaling server host (default: api.crossdesk.cn)
   --port <1..65535>      Signaling server port (default: 9099)
   --force-relay          Force TURN relay transport
-  --proxy <url>          HTTP/SOCKS5 proxy URL (or set CROSSDESK_NETWORK_PROXY)
+  --proxy <url>          HTTP/SOCKS5 proxy URL (or set CROSSDECK_NETWORK_PROXY / CROSSDESK_NETWORK_PROXY)
   --timeout <1..300>     Connection and handshake timeout in seconds (default: 30)
   --log-dir <dir>        Directory for transport diagnostic logs
   --json                 Emit structured NDJSON status lines (for -L mode)
@@ -1187,15 +1187,17 @@ inline std::string ResolveTunnelPassword(const TunnelCliOptions &opts) {
   if (opts.password_fd.has_value()) {
     return ReadTunnelSecretFd(*opts.password_fd);
   }
-  if (const char *env_pw = std::getenv("CROSSDESK_PASSWORD");
-      env_pw && *env_pw) {
-    std::string value(env_pw);
-    crossdesk::cli::ScopedStringWipe wipe(value);
-    if (value.size() > 256 || value.find('\0') != std::string::npos) {
-      throw std::runtime_error("CROSSDESK_PASSWORD has invalid length or encoding");
+  for (const char *var : {"CROSSDECK_PASSWORD", "CROSSDESK_PASSWORD"}) {
+    if (const char *env_pw = std::getenv(var); env_pw && *env_pw) {
+      std::string value(env_pw);
+      crossdesk::cli::ScopedStringWipe wipe(value);
+      if (value.size() > 256 || value.find('\0') != std::string::npos) {
+        throw std::runtime_error(std::string(var) +
+                                 " has invalid length or encoding");
+      }
+      wipe.Release();
+      return value;
     }
-    wipe.Release();
-    return value;
   }
   // Never touch stdin (fd 0): Password() reads strictly from /dev/tty on POSIX
   // and CONIN$/CONOUT$ on Windows, throwing if no controlling terminal exists.

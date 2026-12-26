@@ -1,6 +1,9 @@
 #ifndef ASIO_STANDALONE
 #define ASIO_STANDALONE
 #endif
+#include "connect_command.h"
+#include "probe_command.h"
+#include "shell_command.h"
 #include "tunnel_command.h"
 #include "secure_wipe.h"
 #include "terminal_io.h"
@@ -27,6 +30,11 @@ std::string Env(const char *name) {
   const auto *p = std::getenv(name);
   return p ? p : "";
 }
+std::string EnvCompat(const char *primary, const char *legacy) {
+  auto v = Env(primary);
+  return v.empty() ? Env(legacy) : v;
+}
+constexpr const char *kCliVersion = "1.8.5";
 std::string DiagnosticDirectory() {
 #ifdef _WIN32
   const auto *local = _wgetenv(L"LOCALAPPDATA");
@@ -1062,57 +1070,64 @@ int Bridge(int fd, SessionOptions options, int password_fd) {
   s.Disconnect();
   return interrupted ? 130 : 0;
 }
-const char *help = R"(crossdesk-cli <9-digit-device-id> [--renderer auto|ansi|kitty|sixel] [--fps 1..30]
-               [--display 0..63] [--control] [--force-relay] [--proxy URL] [--server host] [--port 9099]
-               [--quality low|balanced|high|ultra] [--ansi-detail quadrant|half] [--zoom 1..32|native]
-               [--cell-aspect auto|0.2..2]
-crossdesk-cli view <9-digit-device-id> [options] (compatibility alias)
-crossdesk-cli doctor [--json]
-crossdesk-cli diagnostics [--server host] [--port 9099] [--last-failure]
-crossdesk-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099]
-crossdesk-cli agent --stdio [--password-fd 3] [--video-ws] [--file-root dir] [--server host] [--port 9099]
-crossdesk-cli tunnel [options] -L <[bind_host:]local_port:remote_host:remote_port> [-L ...] <9-digit-device-id>
-crossdesk-cli tunnel [options] --stdio <remote_host:remote_port> <9-digit-device-id>
+const char *help = R"(CrossDeck CLI (crossdeck-cli 1.8.5)
 
-Connect by device ID: read-only and silent by default; hidden password prompt on the local terminal.
-Read-only: c enables control; q or Ctrl+C quits; ? shows local commands.
-Ctrl+] enters persistent local mode: c selects control on return; q quits; Esc/Ctrl+C returns.
-View keys (read-only/local): +/- zoom at mouse (= also zooms in); f restores the full desktop and resets pan.
-Pan: arrows or i up, j left, k down, l right. Read-only mouse: wheel zooms at pointer; click opens native detail.
-Local mode: move the mouse to choose the zoom anchor; clicks and wheel do not change the view.
-Zoom uses the current center when no mouse position is available or the pointer is outside the picture.
-Local mode stays active after commands, paste or focus loss; remote input remains paused.
-Ctrl+T and Ctrl+C pass through in control mode; another Ctrl+] leaves local mode and forwards Ctrl+] if control is enabled.
-Default ANSI detail: quadrant. Default quality: high (1920x1080); ultra requests up to 3840x2160.
-Remote previews prioritize resolution at every frame rate.
-Cell aspect is character width/height: auto detects terminal geometry; use --cell-aspect to calibrate.
-Display index is zero-based. ANSI cannot reproduce full desktop text at fit scale.
-Auto rendering prefers Kitty, then Sixel, then ANSI. Explicit pixel renderers require a successful probe.
---force-relay uses the TURN transports supplied by the signaling server for this ID session.
---fps controls local output (default 30). Without it, remote preview adapts to measured output speed.
-Explicit --fps keeps a fixed preview request. Kitty transport fallback keeps the local target unchanged.
-Preview requests above 15 use the negotiated interactive 30 FPS stream; lower requests use 1/8/15 FPS.
-bridge: private NDJSON v1, default 8 FPS, credentials on a separate inherited descriptor.
-agent: crossdesk-automation/1, structured actions and PNG screenshots; no terminal required.
-tunnel: headless TCP port forwarding (-L, loopback bind only) or OpenSSH ProxyCommand (--stdio),
-        without video/audio streaming. Run 'crossdesk-cli tunnel --help' for full tunnel options.
-No IP direct connection, audio playback, clipboard or file transfer support.
+Usage:
+  crossdeck-cli connect <id|ip> [--headless|--shell <name>|--cwd <dir>|--term <term>] [options]
+  crossdeck-cli connect <id|ip> --gui [--view-only|--file-transfer|--port-forward|--remote-app [<name>]] [--password-fd <fd|->]
+  crossdeck-cli shell <id|ip> [--shell bash|zsh|pwsh|powershell|cmd] [--cwd <dir>] [--term <xterm-256color>] [options]
+  crossdeck-cli exec <id|ip> [--cwd <dir>] [--timeout <sec>] [--json] [options] -- <cmd...>
+  crossdeck-cli probe <id|ip> [--duration 60] [--interval-ms 1000] [--codec h264|av1] [--expect-p2p] [assertions...]
+  crossdeck-cli tunnel [options] -L <[bind_host:]local_port:remote_host:remote_port> [-L ...] <9-digit-device-id>
+  crossdeck-cli tunnel [options] --stdio <remote_host:remote_port> <9-digit-device-id>
+  crossdeck-cli <9-digit-device-id> [--renderer auto|ansi|kitty|sixel] [--fps 1..30]
+                 [--display 0..63] [--control] [--force-relay] [--proxy URL] [--server host] [--port 9099]
+                 [--quality low|balanced|high|ultra] [--ansi-detail quadrant|half] [--zoom 1..32|native]
+                 [--cell-aspect auto|0.2..2]
+  crossdeck-cli view <9-digit-device-id> [options] (terminal video viewer)
+  crossdeck-cli doctor [--json]
+  crossdeck-cli diagnostics [--server host] [--port 9099] [--last-failure]
+  crossdeck-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099]
+  crossdeck-cli agent --stdio [--password-fd 3] [--video-ws] [--file-root dir] [--server host] [--port 9099]
+  crossdeck-cli --version
+
+Commands:
+  connect:  Default headless mode opens a native SSH-like remote shell (zero video traffic);
+            pass --gui to launch or activate the CrossDeck desktop GUI window.
+  shell:    Interactive native remote login shell (POSIX raw TTY + SIGWINCH / Windows VT).
+  exec:     Non-interactive single remote command with separated stdout/stderr and exact exit code.
+  probe:    Headless real-device telemetry probe (zero pixel memcpy, NDJSON stream, threshold assertions).
+  tunnel:   Headless TCP port forwarding (-L) or OpenSSH ProxyCommand (--stdio).
+  view:     Connect by 9-digit device ID in terminal ANSI/Kitty/Sixel viewer (read-only by default).
+  bridge:   Private NDJSON v1 terminal bridge, credentials on a separate inherited descriptor.
+  agent:    crossdesk-automation/1 structured actions and PNG screenshots; no terminal required.
+
+Credentials:
+  Prefer --password-fd <fd|->, CROSSDECK_PASSWORD (or legacy CROSSDESK_PASSWORD), or interactive TTY prompt.
+  Run 'crossdeck-cli <command> --help' for full per-command options.
 )";
 } // namespace
 int main(int argc, char **argv) {
   try {
     std::setlocale(LC_ALL, "");
     InitializeIo();
-    if (argc < 2 || std::string(argv[1]) == "--help") {
+    if (argc < 2 || std::string(argv[1]) == "--help" ||
+        std::string(argv[1]) == "-h") {
       std::cout << help;
       return 0;
     }
     std::string command = argv[1];
+    if (command == "--version" || command == "-V" || command == "version") {
+      std::cout << "CrossDeck CLI " << kCliVersion << "\n";
+      return 0;
+    }
     if (command == "doctor") {
       if (argc > 3 || (argc == 3 && std::string(argv[2]) != "--json"))
         throw std::invalid_argument("doctor accepts only --json");
       auto v = Size();
       json d = {{"version", 1},
+                {"brand", "CrossDeck"},
+                {"cli_version", kCliVersion},
                 {"platform", Platform()},
                 {"stdin_tty", IsTty(0)},
                 {"stdout_tty", IsTty(1)},
@@ -1120,6 +1135,9 @@ int main(int argc, char **argv) {
                 {"terminal_program", SafeText(Env("TERM_PROGRAM"))},
                 {"input_shortcuts", "local_commands_v2"},
                 {"transport_diagnostics", true},
+                {"probe", true},
+                {"gui_connect", true},
+                {"remote_shell_protocol", "shell/1"},
                 {"utf8", v.utf8},
                 {"colors", v.colors},
                 {"cell_aspect", v.cell_aspect},
@@ -1141,22 +1159,70 @@ int main(int argc, char **argv) {
       std::cout << d.dump(argc == 3 ? -1 : 2) << "\n";
       return 0;
     }
-    int i = 2;
-    if (command == "tunnel") {
-      SessionOptions tunnel_options;
-      tunnel_options.network_proxy = Env("CROSSDESK_NETWORK_PROXY");
-      tunnel_options.proxy_username = Env("CROSSDESK_PROXY_USERNAME");
-      tunnel_options.proxy_password = Env("CROSSDESK_PROXY_PASSWORD");
-      tunnel_options.diagnostic_directory = DiagnosticDirectory();
-      tunnel_options.cache_directory =
+    auto make_base_session_options = []() {
+      SessionOptions opts;
+      opts.network_proxy =
+          EnvCompat("CROSSDECK_NETWORK_PROXY", "CROSSDESK_NETWORK_PROXY");
+      opts.proxy_username =
+          EnvCompat("CROSSDECK_PROXY_USERNAME", "CROSSDESK_PROXY_USERNAME");
+      opts.proxy_password =
+          EnvCompat("CROSSDECK_PROXY_PASSWORD", "CROSSDESK_PROXY_PASSWORD");
+      opts.diagnostic_directory = DiagnosticDirectory();
+      opts.cache_directory =
           PathToUtf8(PathManager("CrossDesk").GetCachePath());
-      std::vector<std::string> tunnel_args;
+      return opts;
+    };
+    auto collect_sub_args = [argc, argv]() {
+      std::vector<std::string> sub;
       if (argc > 2) {
-        tunnel_args.reserve(static_cast<std::size_t>(argc - 2));
-        for (int idx = 2; idx < argc; ++idx) {
-          tunnel_args.emplace_back(argv[idx]);
-        }
+        sub.reserve(static_cast<std::size_t>(argc - 2));
+        for (int idx = 2; idx < argc; ++idx)
+          sub.emplace_back(argv[idx]);
       }
+      return sub;
+    };
+    int i = 2;
+    if (command == "probe") {
+      auto sub_args = collect_sub_args();
+      crossdesk::cli::tunnel::ScrubTunnelPasswordInArgv(argc, argv, 2);
+      return crossdesk::cli::probe::RunProbeCommand(
+          sub_args, make_base_session_options());
+    }
+    if (command == "connect") {
+      auto sub_args = collect_sub_args();
+      crossdesk::cli::tunnel::ScrubTunnelPasswordInArgv(argc, argv, 2);
+      try {
+        auto parsed = crossdesk::cli::connect::ParseConnectArgs(sub_args);
+        if (parsed.show_help) {
+          std::cout << crossdesk::cli::connect::kConnectHelp;
+          return 0;
+        }
+        if (parsed.gui_mode) {
+          return crossdesk::cli::connect::LaunchDesktopGuiConnect(parsed,
+                                                                  argv[0]);
+        }
+        return crossdesk::cli::shell::RunShellCommand(
+            parsed.shell_passthrough_args, make_base_session_options());
+      } catch (const std::invalid_argument &e) {
+        std::cerr << "crossdeck-cli: " << SafeText(e.what()) << "\n";
+        return 2;
+      }
+    }
+    if (command == "shell") {
+      auto sub_args = collect_sub_args();
+      crossdesk::cli::tunnel::ScrubTunnelPasswordInArgv(argc, argv, 2);
+      return crossdesk::cli::shell::RunShellCommand(
+          sub_args, make_base_session_options());
+    }
+    if (command == "exec") {
+      auto sub_args = collect_sub_args();
+      crossdesk::cli::tunnel::ScrubTunnelPasswordInArgv(argc, argv, 2);
+      return crossdesk::cli::shell::RunExecCommand(
+          sub_args, make_base_session_options());
+    }
+    if (command == "tunnel") {
+      SessionOptions tunnel_options = make_base_session_options();
+      std::vector<std::string> tunnel_args = collect_sub_args();
       // Immediately scrub any --password secret from argv before running.
       crossdesk::cli::tunnel::ScrubTunnelPasswordInArgv(argc, argv, 2);
       struct TunnelArgsWipeGuard {
@@ -1175,12 +1241,7 @@ int main(int argc, char **argv) {
       command = "view";
       i = 1;
     }
-    SessionOptions options;
-    options.network_proxy = Env("CROSSDESK_NETWORK_PROXY");
-    options.proxy_username = Env("CROSSDESK_PROXY_USERNAME");
-    options.proxy_password = Env("CROSSDESK_PROXY_PASSWORD");
-    options.diagnostic_directory = DiagnosticDirectory();
-    options.cache_directory = PathToUtf8(PathManager("CrossDesk").GetCachePath());
+    SessionOptions options = make_base_session_options();
     bool last_failure = false;
     std::string renderer = "auto", device;
     AnsiDetail detail = AnsiDetail::Quadrant;
@@ -1320,7 +1381,7 @@ int main(int argc, char **argv) {
                                      : Bridge(output.value, options, secret_fd);
     } catch (const std::exception &e) {
       if (command == "view") {
-        std::string msg = "crossdesk-cli: " + SafeText(e.what()) + "\r\n";
+        std::string msg = "crossdeck-cli: " + SafeText(e.what()) + "\r\n";
         if (std::string(e.what()) == "connection_lost")
           msg += "The remote connection was lost after connecting.\r\n";
         msg += "Diagnostics: " + SafeText(options.log_directory) + "\r\n";
@@ -1329,7 +1390,7 @@ int main(int argc, char **argv) {
       throw;
     }
   } catch (const std::exception &e) {
-    std::cerr << "crossdesk-cli: " << SafeText(e.what()) << "\n";
+    std::cerr << "crossdeck-cli: " << SafeText(e.what()) << "\n";
     return 1;
   }
 }
