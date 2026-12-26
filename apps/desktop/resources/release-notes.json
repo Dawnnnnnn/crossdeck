@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.8.5-1 更新内容",
+    "1.8.5-2 更新内容",
+    "新增无画面原生类 SSH 远程终端（crossdeck-cli connect <id> / shell / exec）：自动按被控端系统打开原生登录终端（Linux Bash / macOS zsh·Bash / Windows ConPTY PowerShell·CMD），支持终端尺寸同步、信号透传、断连进程树回收及独立 stdout/stderr 退出码；被控端主设置页新增默认关闭的「远程终端（CLI Shell）」三档授权策略，Windows 严禁以 LocalSystem 运行。",
+    "新增桌面端有画面 CLI 直连（crossdeck --connect <id|ip> 与 crossdeck-cli connect --gui）：支持跨平台安全单实例 IPC 交接唤醒桌面端直连，密码仅经 --password-fd 或环境变量传递。",
+    "新增无头连接质量与打洞观测探针（crossdeck-cli probe）：零像素拷贝实时输出 NDJSON 路由、RTT、丢包、帧率、分辨率、隐私屏与锁屏状态，并支持阈值断言回归。",
+    "1.8.5-1 历史更新",
     "彻底根治 P2P 误降级中继并升级全平台无感静默直连：修复 UDP 中继高丢包饿死周期升级、Controlled 端状态卡死、STUN 刷新竞态、临时端口重绑误判、滞后握手误切中继，以及 libnice 遗留中继提名清理与直连候选对自动重建；新增 Windows / macOS / Linux 原生网络变更与休眠唤醒监听及 Android 网络能力指纹过滤；移除桌面端与 Android 会话内手动重打洞与切中继按钮，保留主设置页「强制使用中继服务器」开关供排障。",
     "永久默认画质优先并新增 540p 清晰度底线保护：移除弱网或卡顿时弹出切省流提示与「省流弱网」画质预设，自动将历史省流配置迁移回高清画质优先，并为非画质优先模式增加最低 540p 分辨率底线，防止极端波动下画面过度模糊。",
     "新增全平台实时锁屏状态同步与「一键解锁」兜底入口：打通 Windows / macOS / Linux 实时锁屏态同步（严格隔离 Windows UAC 提示，避免误判锁屏）与会话内可重入解锁，加固三端自动解锁前的唤醒与焦点定位逻辑；桌面端与 Android 端检测到远端锁屏时自动浮现「一键解锁」兜底条。",
@@ -183,7 +187,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.5-1",
+    "What’s New in 1.8.5-2",
+    "Added headless native SSH-like remote terminal (crossdeck-cli connect <id> / shell / exec): automatically launches the host’s native login shell (Linux Bash, macOS zsh/Bash, or Windows ConPTY PowerShell/CMD) with terminal resize sync, signal forwarding, process-tree cleanup on disconnect, and separate stdout/stderr with exit codes; added a 3-tier “Remote terminal (CLI Shell)” authorization policy in host main Settings (disabled by default) and strictly blocked running shells under Windows LocalSystem.",
+    "Added GUI CLI direct connect for desktop (crossdeck --connect <id|ip> and crossdeck-cli connect --gui): wakes an existing desktop instance via secure cross-platform single-instance IPC handoff to start a visual session directly, accepting passwords only via --password-fd or environment variables.",
+    "Added headless connection-quality and NAT-traversal probe (crossdeck-cli probe): streams live NDJSON route, RTT, packet loss, FPS, resolution, Privacy Screen, and lock-screen telemetry with zero pixel copy, supporting threshold assertions for regression checks.",
+    "Earlier in 1.8.5-1",
     "Eliminated spurious P2P-to-relay downgrades and upgraded cross-platform silent direct upgrades: fixed periodic upgrade starvation under heavy UDP relay packet loss, stuck Controlled-side ICE state, async STUN refresh races, false ephemeral port-rebind triggers, stale-handshake relay switches, and libnice stale relay nominations plus automatic pruned direct-pair rebuilds; added native network-change and wake listeners on Windows, macOS, and Linux along with Android network capability fingerprint filtering; removed manual in-session re-punch and relay-switch buttons on desktop and Android while keeping the Force Relay toggle in main Settings for troubleshooting.",
     "Locked Clarity First as the permanent default with a 540p resolution floor: removed the weak-network/stutter data-saver popup and the Data Saver preset, automatically migrated legacy data-saver device preferences back to Clarity First, and added a 540p minimum resolution floor for non-clarity modes to prevent severe blur.",
     "Added cross-platform real-time lock-screen status sync and a one-tap Unlock fallback bar: implemented live lock-screen state sync across Windows, macOS, and Linux (strictly isolating Windows UAC prompts from lock state) with re-entrant in-session unlocking, hardened wake and input-focus preparation on all three host platforms, and automatically displayed a one-tap Unlock fallback capsule on desktop and Android whenever the remote screen is locked.",
@@ -366,7 +374,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.5-1 更新內容",
+    "1.8.5-2 更新內容",
+    "新增無畫面原生類 SSH 遠端終端機（crossdeck-cli connect <id> / shell / exec）：依被控端系統自動開啟原生登入終端（Linux Bash / macOS zsh·Bash / Windows ConPTY PowerShell·CMD），支援終端尺寸同步、訊號透傳、斷線程序樹回收及獨立 stdout/stderr 與結束碼；被控端主設定頁新增預設停用的「遠端終端機（CLI Shell）」三段授權策略，Windows 嚴禁以 LocalSystem 執行。",
+    "新增桌面端有畫面 CLI 直連（crossdeck --connect <id|ip> 與 crossdeck-cli connect --gui）：支援跨平台安全單實例 IPC 交接喚醒桌面端直連，密碼僅透過 --password-fd 或環境變數傳遞。",
+    "新增無頭連線品質與打洞觀測探針（crossdeck-cli probe）：零像素拷貝即時輸出 NDJSON 路由、RTT、掉包、幀率、解析度、隱私屏與鎖屏狀態，並支援門檻斷言回歸檢測。",
+    "1.8.5-1 歷史更新",
     "徹底根治 P2P 誤降級中繼並升級全平台無感靜默直連：修復 UDP 中繼高掉包餓死週期升級、Controlled 端狀態卡死、STUN 重新整理競態、臨時埠重綁誤判、滯後交握誤切中繼，以及 libnice 遺留中繼提名清理與直連候選對自動重建；新增 Windows / macOS / Linux 原生網路變更與休眠喚醒監聽及 Android 網路能力指紋過濾；移除桌面端與 Android 工作階段內手動重打洞與切中繼按鈕，保留主設定頁「強制使用中繼伺服器」開關供排障。",
     "永久預設畫質優先並新增 540p 清晰度底線保護：移除弱網或卡頓時彈出切省流提示與「省流弱網」畫質預設，自動將歷史省流設定遷移回高畫質優先，並為非畫質優先模式增加最低 540p 解析度底線，防止極端波動下畫面過度模糊。",
     "新增全平台即時鎖屏狀態同步與「一鍵解鎖」兜底入口：打通 Windows / macOS / Linux 即時鎖屏態同步（嚴格隔離 Windows UAC 提示，避免誤判鎖屏）與工作階段內可重入解鎖，加固三端自動解鎖前的喚醒與焦點定位邏輯；桌面端與 Android 端偵測到遠端鎖屏時自動浮現「一鍵解鎖」兜底條。",
@@ -549,7 +561,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.5-1",
+    "Что нового в версии 1.8.5-2",
+    "Добавлен безэкранный системный удалённый терминал в стиле SSH (crossdeck-cli connect <id> / shell / exec): автоматически запускает родную оболочку хоста (Linux Bash, macOS zsh/Bash или Windows ConPTY PowerShell/CMD) с синхронизацией размера терминала, пробросом сигналов, очисткой дерева процессов при разрыве и раздельными stdout/stderr с кодом возврата; в основных настройках хоста добавлена трёхуровневая политика «Удалённый терминал (CLI Shell)» (по умолчанию отключена), а запуск под Windows LocalSystem строго запрещён.",
+    "Добавлено прямое GUI-подключение из CLI для настольного клиента (crossdeck --connect <id|ip> и crossdeck-cli connect --gui): пробуждает существующий экземпляр приложения через защищённый кроссплатформенный single-instance IPC, принимая пароль только через --password-fd или переменные окружения.",
+    "Добавлен безэкранный зонд качества соединения и пробития NAT (crossdeck-cli probe): без копирования пикселей в реальном времени выводит NDJSON-телеметрию маршрута, RTT, потерь пакетов, FPS, разрешения, экрана конфиденциальности и блокировки экрана с поддержкой пороговых проверок для регрессии.",
+    "Ранее в 1.8.5-1",
     "Устранены ложные откаты P2P на ретрансляцию и обновлено незаметное фоновое восстановление прямого подключения на всех платформах: исправлены голодание периодического апгрейда при высоких потерях в UDP-ретрансляции, зависание состояния Controlled-стороны, гонки обновления STUN, ложные срабатывания смены эфемерного порта, ошибочные переключения на ретрансляцию из-за запоздалых рукопожатий, а также очистка устаревших номинаций ретрансляции libnice и автопересборка прямых кандидат-пар; добавлены нативные слушатели смены сети и выхода из сна для Windows, macOS и Linux и фильтрация отпечатка сетевых возможностей на Android; из сеанса на ПК и Android убраны ручные кнопки повторного пробития NAT и переключения ретрансляции (переключатель принудительной ретрансляции сохранён в основных настройках для диагностики).",
     "Приоритет чёткости закреплён по умолчанию навсегда и добавлен нижний предел 540p: удалены всплывающее окно перехода в режим экономии трафика при слабой сети и пресет «Экономия трафика», сохранённые настройки режима экономии автоматически переведены обратно в приоритет чёткости, а для режимов без приоритета чёткости введён минимум разрешения 540p.",
     "Добавлена синхронизация состояния экрана блокировки в реальном времени (Windows, macOS, Linux) и кнопка «Разблокировать в одно нажатие»: обеспечена строгая изоляция запросов Windows UAC от состояния блокировки и повторно входимая разблокировка в рамках сеанса, усилена логика пробуждения и фокусировки перед авторазблокировкой на всех трёх ОС, а при обнаружении заблокированного удалённого экрана на ПК и Android автоматически появляется резервная панель «Разблокировать».",
@@ -732,6 +748,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.5-2 の更新内容",
+    "ヘッドレスのネイティブ SSH 風リモートターミナル（crossdeck-cli connect <id> / shell / exec）を追加：接続先 OS に応じてネイティブログインシェル（Linux Bash / macOS zsh・Bash / Windows ConPTY PowerShell・CMD）を自動起動し、端末サイズ同期・シグナル転送・切断時プロセスツリー回収・独立した stdout/stderr および終了コードに対応；ホストのメイン設定にデフォルト無効の「リモートターミナル (CLI Shell)」3 段階認可ポリシーを追加し、Windows での LocalSystem 実行を厳格に禁止。",
+    "デスクトップ向け GUI 付き CLI 直接接続（crossdeck --connect <id|ip> および crossdeck-cli connect --gui）を追加：クロスプラットフォームの安全な単一インスタンス IPC 引き継ぎでデスクトップアプリを起動・接続し、パスワードは --password-fd または環境変数経由のみで受け渡し可能。",
+    "ヘッドレス接続品質・NAT 越え観測プローブ（crossdeck-cli probe）を追加：ピクセルコピーなしで経路・RTT・パケットロス・FPS・解像度・プライバシースクリーンおよびロック画面状態をリアルタイムに NDJSON 出力し、しきい値アサーションによる回帰検証に対応。",
     "1.8.5-1 の更新内容",
     "P2P からリレーへの誤降格を根本解消し、全プラットフォームでの無感サイレント直接接続アップグレードを強化：高パケットロス UDP リレー下での定期アップグレード枯渇、Controlled 側の状態固着、STUN 更新競合、一時ポート再バインド誤判定、遅延ハンドシェイクによるリレー誤切替、および libnice の残留リレー指名クリアと直接候補ペア自動再構築を修正。Windows / macOS / Linux にネイティブなネットワーク変更・スリープ復帰監視、Android にネットワーク機能フィンガープリントフィルタを追加し、デスクトップと Android のセッション内手動再パンチ／リレー切替ボタンを削除（切り分け用の強制リレー設定はメイン設定に維持）。",
     "画質優先を恒久デフォルト化し、最低 540p の解像度下限保護を追加：弱回線・カクつき時の省データ切替ポップアップと「省データ」プリセットを廃止し、過去の省データ記憶を自動的に高画質優先へ移行。非画質優先モードにも 540p の最低解像度下限を設けて過度なぼやけを防止。",
@@ -915,7 +935,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.5-1 업데이트 내용",
+    "1.8.5-2 업데이트 내용",
+    "화면 없는 네이티브 SSH 방식 원격 터미널(crossdeck-cli connect <id> / shell / exec) 추가: 호스트 OS에 맞춰 기본 로그인 셸(Linux Bash / macOS zsh·Bash / Windows ConPTY PowerShell·CMD)을 자동 실행하며, 터미널 크기 동기화·시그널 전달·연결 해제 시 프로세스 트리 정리·독립 stdout/stderr 및 종료 코드를 지원합니다. 호스트 기본 설정에 기본 비활성화인 「원격 터미널 (CLI Shell)」 3단계 권한 정책을 추가했으며 Windows LocalSystem 실행을 엄격히 차단합니다.",
+    "데스크톱 GUI 화면 CLI 직접 연결(crossdeck --connect <id|ip> 및 crossdeck-cli connect --gui) 추가: 안전한 크로스플랫폼 단일 인스턴스 IPC 인계로 데스크톱 앱을 깨워 바로 연결하며, 비밀번호는 --password-fd 또는 환경 변수로만 전달됩니다.",
+    "헤드리스 연결 품질 및 NAT 통과 관측 프로브(crossdeck-cli probe) 추가: 픽셀 복사 없이 라우팅, RTT, 패킷 손실, FPS, 해상도, 프라이버시 스크린 및 잠금 화면 상태를 실시간 NDJSON으로 출력하고 임계값 단언 회귀 검증을 지원합니다.",
+    "1.8.5-1 이전 업데이트",
     "P2P의 잘못된 릴레이 강등을 근본 해결하고 전 플랫폼 무감지 자동 직결 업그레이드를 고도화했습니다: 높은 패킷 손실 UDP 릴레이 환경의 주기적 업그레이드 기아, Controlled 측 상태 고착, STUN 갱신 경합, 임시 포트 재바인딩 오판, 지연 핸드셰이크로 인한 릴레이 오전환 및 libnice 잔여 릴레이 지명 정리·직결 후보 쌍 자동 재구성을 수정했습니다. Windows/macOS/Linux 네이티브 네트워크 변경·절전 해제 감지와 Android 네트워크 기능 지문 필터링을 추가하고, 데스크톱 및 Android 세션 내 수동 재천공·릴레이 전환 버튼을 제거했으며 문제 해결용 메인 설정의 강제 릴레이 스위치는 유지했습니다.",
     "화질 우선을 영구 기본값으로 고정하고 540p 최저 해상도 하한 보호를 추가했습니다: 약한 네트워크/끊김 시 데이터 절약 전환 팝업과 「데이터 절약」 프리셋을 제거하고, 기존 데이터 절약 설정을 자동으로 고화질 우선으로 마이그레이션했으며 비화질 우선 모드에도 최소 540p 해상도 하한을 적용했습니다.",
     "Windows/macOS/Linux 실시간 잠금 화면 상태 동기화와 「원탭 잠금 해제」 보조 바를 추가했습니다: Windows UAC 창을 잠금 상태에서 엄격히 분리하고 세션 내 재진입 잠금 해제 및 3대 OS 자동 잠금 해제 전 깨우기·포커스 로직을 보강했으며, 데스크톱과 Android에서 원격 잠금 화면이 감지되면 「원탭 잠금 해제」 바가 자동으로 표시됩니다.",
@@ -1098,7 +1122,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.5-1",
+    "Neuerungen in 1.8.5-2",
+    "Headless-natives SSH-ähnliches Remote-Terminal hinzugefügt (crossdeck-cli connect <id> / shell / exec): startet automatisch die native Login-Shell des Hosts (Linux Bash, macOS zsh/Bash oder Windows ConPTY PowerShell/CMD) mit Terminalgrößen-Synchronisierung, Signalweiterleitung, Prozessbaum-Bereinigung bei Trennung sowie getrenntem stdout/stderr und Exit-Code; in den Host-Haupteinstellungen wurde die standardmäßig deaktivierte dreistufige Richtlinie „Remote-Terminal (CLI Shell)“ ergänzt und die Ausführung unter Windows LocalSystem strikt unterbunden.",
+    "GUI-CLI-Direktverbindung für den Desktop hinzugefügt (crossdeck --connect <id|ip> und crossdeck-cli connect --gui): weckt eine laufende Desktop-Instanz über eine sichere plattformübergreifende Single-Instance-IPC-Übergabe direkt zur Verbindung auf; Passwörter werden ausschließlich über --password-fd oder Umgebungsvariablen übergeben.",
+    "Headless-Sonde für Verbindungsqualität und NAT-Traversal hinzugefügt (crossdeck-cli probe): gibt Route, RTT, Paketverlust, FPS, Auflösung, Datenschutzbildschirm- und Sperrbildschirmstatus ohne Pixelkopie live als NDJSON aus und unterstützt Schwellenwert-Assertions für Regressionstests.",
+    "Früher in 1.8.5-1",
     "Fehlerhafte P2P-Rückfälle auf Relay behoben und plattformübergreifendes stilles Direktverbindungs-Upgrade verbessert: Verhungern periodischer Upgrades bei hohem UDP-Relay-Paketverlust, hängender Controlled-Zustand, STUN-Aktualisierungs-Races, Fehlalarme bei ephemerer Port-Neubindung, verspätete Handshake-Relay-Umschaltungen sowie bereinigte alte libnice-Relay-Nominierungen und automatischer Wiederaufbau direkter Kandidatenpaare behoben; native Netzwerkwechsel- und Aufwach-Listener für Windows, macOS und Linux sowie Android-Netzwerkfähigkeits-Fingerabdruckfilter hinzugefügt; manuelle Re-Punch- und Relay-Schaltflächen in Desktop- und Android-Sitzungen entfernt (Option „Relay erzwingen“ bleibt in den Haupteinstellungen zur Diagnose erhalten).",
     "Bildqualität zuerst dauerhaft als Standard festgelegt und 540p-Mindestauflösung ergänzt: Hinweis-Popup zum Wechsel auf Datensparmodus bei schwachem Netz sowie das Preset „Datensparmodus“ entfernt, bestehende Datenspar-Geräteeinstellungen automatisch auf hohe Bildqualität migriert und eine 540p-Untergrenze für Nicht-Qualitätsmodi ergänzt.",
     "Plattformübergreifende Echtzeit-Sperrbildschirm-Synchronisierung (Windows, macOS, Linux) und „Mit einem Klick entsperren“-Leiste hinzugefügt: Windows-UAC-Dialoge werden strikt vom Sperrstatus getrennt, wiederholtes Entsperren innerhalb einer Sitzung sowie Aufwach- und Fokus-Logik auf allen drei Host-Systemen gehärtet; Desktop und Android blenden bei erkanntem Sperrbildschirm automatisch eine Entsperr-Leiste ein.",
@@ -1281,7 +1309,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.5-1",
+    "Nouveautés de la 1.8.5-2",
+    "Ajout d’un terminal distant natif sans affichage de type SSH (crossdeck-cli connect <id> / shell / exec) : ouvre automatiquement le shell de connexion natif de l’hôte (Linux Bash, macOS zsh/Bash ou Windows ConPTY PowerShell/CMD) avec synchronisation de taille, transmission des signaux, nettoyage de l’arborescence de processus à la déconnexion et flux stdout/stderr séparés avec code de sortie ; ajout dans les paramètres principaux de l’hôte d’une politique à 3 niveaux « Terminal distant (CLI Shell) » désactivée par défaut, avec interdiction stricte d’exécution sous Windows LocalSystem.",
+    "Ajout de la connexion directe CLI avec interface graphique sur bureau (crossdeck --connect <id|ip> et crossdeck-cli connect --gui) : réveille l’instance bureau via un relais IPC mono-instance sécurisé multiplateforme, en n’acceptant les mots de passe que par --password-fd ou variables d’environnement.",
+    "Ajout d’une sonde sans affichage de qualité de connexion et de traversée NAT (crossdeck-cli probe) : diffuse en temps réel en NDJSON, sans copie de pixels, la route, le RTT, la perte de paquets, les FPS, la résolution et les états d’écran de confidentialité et de verrouillage, avec assertions de seuils pour les vérifications de régression.",
+    "Précédemment dans 1.8.5-1",
     "Élimination des bascules abusives du P2P vers le relais et mise à niveau silencieuse des connexions directes sur toutes les plateformes : correction de la famine des montées périodiques sous forte perte UDP, du blocage d’état côté Controlled, des courses de rafraîchissement STUN, des faux positifs de réattribution de port éphémère, des bascules relais sur poignées de main tardives ainsi que du nettoyage des anciennes nominations relais libnice et de la reconstruction automatique des paires directes ; ajout des écouteurs natifs réseau/réveil sous Windows, macOS et Linux et du filtrage d’empreinte réseau sous Android ; suppression des boutons manuels de reconnexion P2P/relais en session sur bureau et Android tout en conservant « Forcer le relais » dans les paramètres principaux pour le diagnostic.",
     "Priorité à la netteté fixée définitivement par défaut avec plancher de définition à 540p : suppression de la fenêtre suggérant le mode économie de données en réseau faible et du préréglage associé, migration automatique des anciennes préférences vers la priorité à la qualité et ajout d’un plancher de 540p pour les autres modes.",
     "Synchronisation en temps réel de l’état d’écran verrouillé (Windows, macOS, Linux) et barre de secours « Déverrouiller en un clic » : séparation stricte des invites Windows UAC de l’état verrouillé, déverrouillage réentrant en cours de session et renforcement du réveil et de la prise de focus sur les trois systèmes hôtes ; affichage automatique d’une barre de déverrouillage sur bureau et Android dès qu’un verrouillage distant est détecté.",
@@ -1464,7 +1496,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.5-1",
+    "Novedades de la versión 1.8.5-2",
+    "Nuevo terminal remoto nativo sin pantalla tipo SSH (crossdeck-cli connect <id> / shell / exec): inicia automáticamente el shell de inicio nativo del equipo remoto (Linux Bash, macOS zsh/Bash o Windows ConPTY PowerShell/CMD) con sincronización de tamaño, reenvío de señales, limpieza del árbol de procesos al desconectar y stdout/stderr separados con código de salida; se añade en los ajustes principales del host la política de 3 niveles «Terminal remoto (CLI Shell)» deshabilitada por defecto y se bloquea estrictamente su ejecución bajo Windows LocalSystem.",
+    "Nueva conexión directa por CLI con interfaz gráfica en escritorio (crossdeck --connect <id|ip> y crossdeck-cli connect --gui): reactiva la instancia de escritorio mediante transferencia IPC segura multiplataforma de instancia única, aceptando contraseñas solo mediante --password-fd o variables de entorno.",
+    "Nueva sonda sin pantalla de calidad de conexión y perforación NAT (crossdeck-cli probe): emite en tiempo real por NDJSON y sin copia de píxeles la ruta, RTT, pérdida de paquetes, FPS, resolución y estado de pantalla de privacidad y bloqueo, con aserciones de umbral para pruebas de regresión.",
+    "Anteriormente en 1.8.5-1",
     "Erradicadas las degradaciones erróneas de P2P a retransmisión y mejorada la actualización silenciosa a conexión directa en todas las plataformas: corregidos la inanición de mejoras periódicas bajo alta pérdida en retransmisión UDP, el bloqueo de estado en el lado Controlled, las condiciones de carrera en la actualización STUN, los falsos cambios de puerto efímero, los cambios a retransmisión por handshakes retrasados, así como la limpieza de nominaciones heredadas de libnice y la reconstrucción automática de pares directos; añadidos monitores nativos de red y reactivación en Windows, macOS y Linux junto con filtrado de huella de capacidades de red en Android; eliminados los botones manuales de reperforación y cambio de retransmisión dentro de la sesión en escritorio y Android (manteniendo el interruptor de retransmisión forzada en Ajustes principales para diagnóstico).",
     "Prioridad de calidad fijada de forma permanente por defecto con suelo mínimo de 540p: eliminados el aviso emergente de cambio a ahorro de datos ante red débil y el preajuste de ahorro de datos, migradas automáticamente las configuraciones anteriores a prioridad de calidad y añadido un mínimo de 540p para los modos no prioritarios en calidad.",
     "Sincronización en tiempo real del estado de pantalla bloqueada en Windows, macOS y Linux con barra de respaldo «Desbloquear con un toque»: aislamiento estricto de los avisos Windows UAC respecto al bloqueo, desbloqueo reentrante durante la sesión y refuerzo del despertar y enfoque en los tres sistemas; escritorio y Android muestran automáticamente la barra de desbloqueo al detectar bloqueo remoto.",
@@ -1647,7 +1683,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.5-1",
+    "Novidades da versão 1.8.5-2",
+    "Novo terminal remoto nativo sem tela no estilo SSH (crossdeck-cli connect <id> / shell / exec): abre automaticamente o shell de login nativo do host (Linux Bash, macOS zsh/Bash ou Windows ConPTY PowerShell/CMD) com sincronização de tamanho, repasse de sinais, limpeza da árvore de processos ao desconectar e stdout/stderr separados com código de saída; adicionada nas configurações principais do host a política de 3 níveis «Terminal remoto (CLI Shell)» desativada por padrão, com bloqueio estrito da execução sob Windows LocalSystem.",
+    "Nova conexão direta por CLI com interface gráfica no desktop (crossdeck --connect <id|ip> e crossdeck-cli connect --gui): aciona a instância do desktop via IPC seguro multiplataforma de instância única, aceitando senhas apenas por --password-fd ou variáveis de ambiente.",
+    "Nova sonda sem tela de qualidade de conexão e travessia NAT (crossdeck-cli probe): transmite em tempo real em NDJSON, sem cópia de pixels, rota, RTT, perda de pacotes, FPS, resolução e estados da tela de privacidade e bloqueio, com asserções de limite para testes de regressão.",
+    "Anteriormente na versão 1.8.5-1",
     "Eliminadas as quedas indevidas de P2P para retransmissão e aprimorado o upgrade silencioso para conexão direta em todas as plataformas: corrigidos a inanição de upgrades periódicos sob alta perda em retransmissão UDP, o travamento de estado no lado Controlled, corridas na atualização STUN, falsos alarmes de troca de porta efêmera, trocas para retransmissão por handshakes atrasados, além da limpeza de indicações legadas de retransmissão no libnice e reconstrução automática de pares diretos; adicionados monitores nativos de rede e despertar no Windows, macOS e Linux e filtro de impressão digital de rede no Android; removidos os botões manuais de reabertura P2P e troca de retransmissão na sessão no desktop e Android, mantendo a opção de forçar retransmissão nas configurações principais para diagnóstico.",
     "Prioridade de nitidez definida permanentemente como padrão com piso mínimo de 540p: removidos o alerta para alternar ao modo de economia de dados em rede fraca e a predefinição de economia, migrando automaticamente memórias antigas para prioridade de qualidade e garantindo resolução mínima de 540p nos demais modos.",
     "Sincronização em tempo real do estado de tela bloqueada no Windows, macOS e Linux com barra de apoio «Desbloquear com um toque»: isolamento rigoroso dos prompts de UAC do Windows em relação ao bloqueio, desbloqueio reentrante na sessão e reforço no despertar e foco nos três sistemas; desktop e Android exibem automaticamente a barra de desbloqueio ao detectar bloqueio remoto.",
@@ -1830,7 +1870,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.5-1 sürümündeki yenilikler",
+    "1.8.5-2 sürümündeki yenilikler",
+    "Ekransız yerel SSH benzeri uzak terminal eklendi (crossdeck-cli connect <id> / shell / exec): ana bilgisayarın işletim sistemine göre yerel oturum kabuğunu otomatik başlatır (Linux Bash, macOS zsh/Bash veya Windows ConPTY PowerShell/CMD); terminal boyutu eşitleme, sinyal aktarımı, bağlantı kesildiğinde işlem ağacı temizliği ve ayrı stdout/stderr ile çıkış kodu desteği sunar; ana bilgisayar ayarlarına varsayılan olarak kapalı 3 kademeli «Uzak terminal (CLI Shell)» yetkilendirme politikası eklendi ve Windows LocalSystem altında çalıştırılması kesin olarak engellendi.",
+    "Masaüstü için arayüzlü CLI doğrudan bağlantısı eklendi (crossdeck --connect <id|ip> ve crossdeck-cli connect --gui): platformlar arası güvenli tek örnekli IPC devri ile masaüstü uygulamasını uyandırıp doğrudan bağlar; parolalar yalnızca --password-fd veya ortam değişkenleri üzerinden kabul edilir.",
+    "Ekransız bağlantı kalitesi ve NAT geçiş gözlem probu eklendi (crossdeck-cli probe): piksel kopyalamadan rota, RTT, paket kaybı, FPS, çözünürlük, gizlilik ekranı ve kilit ekranı durumlarını gerçek zamanlı NDJSON olarak verir ve regresyon testleri için eşik doğrulamalarını destekler.",
+    "1.8.5-1 önceki değişiklikler",
     "Hatalı P2P’den röleye düşmeler kökten giderildi ve tüm platformlarda kesintisiz sessiz doğrudan bağlantı yükseltmesi geliştirildi: yüksek paket kayıplı UDP rölesinde periyodik yükseltme tıkanması, Controlled tarafı durum kilitlenmesi, STUN yenileme yarış durumu, geçici port yeniden bağlama yanlış tespiti, geciken el sıkışmalarla röleye geçiş ile libnice’te kalan eski röle aday temizliği ve doğrudan aday çifti otomatik yeniden kurulumu düzeltildi; Windows, macOS ve Linux için yerel ağ değişimi/uyanma dinleyicileri ile Android ağ yetenek parmak izi filtresi eklendi; masaüstü ve Android oturum içi manuel yeniden delme/röle değiştirme düğmeleri kaldırılırken sorun giderme için ana ayarlardaki Röleyi Zorla anahtarı korundu.",
     "Görüntü kalitesi önceliği kalıcı varsayılan yapıldı ve 540p alt çözünürlük sınırı eklendi: zayıf ağda veri tasarrufuna geçme açılır penceresi ve Veri Tasarrufu ön ayarı kaldırıldı, eski veri tasarrufu tercihleri otomatik olarak kalite önceliğine taşındı ve kalite önceliği dışındaki modlara minimum 540p sınırı eklendi.",
     "Windows, macOS ve Linux genelinde gerçek zamanlı kilit ekranı durumu eşitlemesi ve «Tek Dokunuşla Kilit Aç» çubuğu eklendi: Windows UAC pencereleri kilit durumundan kesin biçimde ayrıldı, oturum içi yeniden girilebilir kilit açma ile üç işletim sisteminde uyandırma ve odaklama mantığı güçlendirildi; uzak kilit ekranı algılandığında masaüstü ve Android’de tek dokunuşla kilit açma çubuğu otomatik görünür.",
@@ -2013,7 +2057,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.5-1",
+    "מה חדש בגרסה 1.8.5-2",
+    "נוסף מסוף מרוחק מקומי דמוי-SSH ללא תצוגה (crossdeck-cli connect <id> / shell / exec): פותח אוטומטית את מעטפת ההתחברות המקומית של המארח (Linux Bash,‏ macOS zsh/Bash או Windows ConPTY PowerShell/CMD) עם סנכרון גודל מסוף, העברת אותות, ניקוי עץ תהליכים בניתוק והפרדת stdout/stderr עם קוד יציאה; נוספה בהגדרות המארח מדיניות הרשאה תלת-שלבית «מסוף מרוחק (CLI Shell)» הכבויה כברירת מחדל, עם חסימה מוחלטת של הרצה תחת Windows LocalSystem.",
+    "נוסף חיבור ישיר מ-CLI עם ממשק גרפי לשולחן העבודה (crossdeck --connect <id|ip> ו-crossdeck-cli connect --gui): מעיר מופע קיים של יישום שולחן העבודה דרך מסירת IPC מאובטחת חוצת-פלטפורמות למופע יחיד, ומקבל סיסמאות רק דרך --password-fd או משתני סביבה.",
+    "נוסף גשש תצפית לאיכות חיבור וחדירת NAT ללא תצוגה (crossdeck-cli probe): מזרים בזמן אמת בפורמט NDJSON ללא העתקת פיקסלים נתוני ניתוב, RTT, אובדן מנות, FPS, רזולוציה ומצב מסך הפרטיות ומסך הנעילה, עם בדיקות סף לבדיקות רגרסיה.",
+    "קודם בגרסה 1.8.5-1",
     "תוקנו מהשורש ירידות שגויות מ-P2P לממסר ושודרג השדרוג השקט לחיבור ישיר בכל הפלטפורמות: תוקנו הרעבת שדרוג תקופתי תחת אובדן חבילות גבוה בממסר UDP, תקיעת מצב בצד ה-Controlled, תנאי מרוץ ברענון STUN, זיהוי שגוי של החלפת פורט זמני, מעבר שגוי לממסר עקב לחיצת יד מאוחרת, וכן ניקוי מינויי ממסר ישנים ב-libnice ובנייה מחדש אוטומטית של זוגות ישירים; נוספו מאזיני מערכת לשינוי רשת והתעוררות ב-Windows,‏ macOS ו-Linux וסינון טביעת יכולות רשת ב-Android; הוסרו כפתורי החדירה והחלפת הממסר הידניים מתוך השיחה בדסקטופ וב-Android, תוך שמירה על מתג «כפיית ממסר» בהגדרות הראשיות לאבחון תקלות.",
     "עדיפות איכות נקבעה כברירת מחדל קבועה ונוספה רצפת רזולוציה של 540p: הוסרו חלונית ההצעה למעבר לחיסכון בנתונים ברשת חלשה והקביעה המוגדרת «חיסכון בנתונים», העדפות חיסכון ישנות הועברו אוטומטית חזרה לעדיפות איכות, ונוסף רף מינימום של 540p למצבים שאינם בעדיפות איכות.",
     "נוסף סנכרון מצב מסך נעילה בזמן אמת ב-Windows,‏ macOS ו-Linux ופס גיבוי «שחרור נעילה בלחיצה»: בוצעה הפרדה מוחלטת בין חלונות Windows UAC למצב נעילה, שחרור נעילה חוזר בתוך השיחה וחיזוק ההשכמה והמיקוד בשלוש המערכות; כאשר מזוהה מסך נעול מרוחק, מוצג אוטומטית פס שחרור נעילה בדסקטופ וב-Android.",
@@ -2196,7 +2244,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.5-1",
+    "Có gì mới trong phiên bản 1.8.5-2",
+    "Bổ sung thiết bị đầu cuối từ xa gốc kiểu SSH không cần màn hình (crossdeck-cli connect <id> / shell / exec): tự động mở shell đăng nhập gốc theo hệ điều hành máy đích (Linux Bash, macOS zsh/Bash hoặc Windows ConPTY PowerShell/CMD), hỗ trợ đồng bộ kích thước terminal, chuyển tiếp tín hiệu, thu hồi cây tiến trình khi ngắt kết nối và tách riêng stdout/stderr kèm mã thoát; thêm chính sách cấp quyền 3 mức «Thiết bị đầu cuối từ xa (CLI Shell)» (mặc định tắt) trong cài đặt chính máy đích và chặn nghiêm ngặt việc chạy dưới Windows LocalSystem.",
+    "Bổ sung kết nối trực tiếp có giao diện từ CLI trên máy tính (crossdeck --connect <id|ip> và crossdeck-cli connect --gui): đánh thức phiên bản ứng dụng đang chạy qua bàn giao IPC đơn phiên bản an toàn đa nền tảng, chỉ nhận mật khẩu qua --password-fd hoặc biến môi trường.",
+    "Bổ sung đầu dò quan sát chất lượng kết nối và xuyên NAT không giao diện (crossdeck-cli probe): xuất trực tiếp luồng NDJSON không sao chép điểm ảnh cho tuyến kết nối, RTT, mất gói, FPS, độ phân giải cùng trạng thái màn hình riêng tư và khóa màn hình, hỗ trợ kiểm định ngưỡng cho kiểm thử hồi quy.",
+    "Trước đó trong bản 1.8.5-1",
     "Khắc phục triệt để tình trạng P2P hạ cấp nhầm về chuyển tiếp và nâng cấp cơ chế lên kết nối trực tiếp im lặng trên mọi nền tảng: sửa lỗi nâng cấp định kỳ bị bỏ đói khi chuyển tiếp UDP mất gói cao, kẹt trạng thái phía Controlled, xung đột làm mới STUN, nhận nhầm đổi cổng tạm, chuyển nhầm sang chuyển tiếp do bắt tay trễ cũng như dọn dẹp đề cử chuyển tiếp cũ của libnice và tự tái tạo cặp ứng viên trực tiếp; bổ sung trình lắng nghe đổi mạng và thức dậy gốc trên Windows, macOS, Linux cùng lọc dấu vân tay năng lực mạng trên Android; gỡ nút đục lỗ và đổi chuyển tiếp thủ công trong phiên trên máy tính và Android, giữ lại công tắc ép chuyển tiếp trong cài đặt chính để chẩn đoán.",
     "Cố định mặc định Ưu tiên chất lượng và bổ sung ngưỡng sàn độ phân giải 540p: gỡ thông báo bật chế độ tiết kiệm dữ liệu khi mạng yếu và cấu hình sẵn «Tiết kiệm dữ liệu», tự động chuyển cấu hình tiết kiệm cũ về ưu tiên chất lượng cao, đồng thời đặt ngưỡng tối thiểu 540p cho các chế độ không ưu tiên chất lượng.",
     "Bổ sung đồng bộ trạng thái khóa màn hình thời gian thực trên Windows, macOS, Linux và thanh dự phòng «Mở khóa một chạm»: tách biệt chặt chẽ hộp thoại Windows UAC khỏi trạng thái khóa, hỗ trợ mở khóa lặp lại trong phiên và gia cố đánh thức cùng lấy tiêu điểm trên cả ba hệ điều hành; máy tính và Android tự động hiện thanh «Mở khóa một chạm» khi phát hiện máy từ xa đang khóa.",
