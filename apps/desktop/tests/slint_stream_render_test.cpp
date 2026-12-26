@@ -3,6 +3,7 @@
 
 #include <slint-platform.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -280,23 +281,53 @@ int main() {
       stream->invoke_end_control_drag();
       settle();
     }
-    // With privacy visible, the toolbar is 344 px.
-    // Its logo moves to the trailing edge when docked on the right.
-    const int control_x = dock_right ? int(stream->get_video_area_width()) - 344 : 0;
-    const slint::LogicalPosition button({float(control_x + (dock_right ? 214 : 250)), top + 19});
-    stream->window().dispatch_pointer_move_event(button);
+    // With privacy visible, the compact 7-entry floating bar is 312 px
+    // (80 + 6 * 32 + 32 privacy + 8 disconnect gap). Its logo moves to the
+    // trailing edge when docked on the right.
+    const int video_width = int(stream->get_video_area_width());
+    const int control_x = dock_right ? video_width - 312 : 0;
+    const int more_btn_x = control_x + (dock_right ? 199 : 235);
+    const slint::LogicalPosition more_button({float(more_btn_x + 15), top + 19});
+    stream->window().dispatch_pointer_move_event(more_button);
     settle(35); // Include the tooltip that appears before the click.
+    stream->window().dispatch_pointer_press_event(more_button, slint::PointerEventButton::Left);
+    stream->window().dispatch_pointer_release_event(more_button, slint::PointerEventButton::Left);
+    settle();
+
+    // Open the Connection tab of the 3-tab session settings card from the More
+    // menu (rows: View-only, Clipboard, separator, Connection).
+    const int more_menu_x = std::clamp(more_btn_x + 30 - 246, 4, video_width - 246 - 4);
+    const slint::LogicalPosition connection_row({float(more_menu_x + 123), top + 46 + 90});
+    stream->window().dispatch_pointer_move_event(connection_row);
+    stream->window().dispatch_pointer_press_event(connection_row, slint::PointerEventButton::Left);
+    stream->window().dispatch_pointer_release_event(connection_row, slint::PointerEventButton::Left);
+    settle();
+    if (!stream->get_video_menu_open() || stream->get_settings_active_tab() != 2) {
+      std::cerr << "More menu Connection entry did not open Connection tab; dock_right="
+                << dock_right << ", open=" << stream->get_video_menu_open()
+                << ", tab=" << stream->get_settings_active_tab() << '\n';
+      return 1;
+    }
+
+    // Toggle the floating stats card switch inside Tab 2 (Connection).
+    const int video_btn_x = control_x + (dock_right ? 39 : 75);
+    const int video_menu_x = std::clamp(video_btn_x - 40, 4, video_width - 336 - 4);
+    const slint::LogicalPosition stats_toggle({float(video_menu_x + 302), top + 222});
+    stream->window().dispatch_pointer_move_event(stats_toggle);
+    // Sample stats-panel outside video-menu (left gutter when docked left,
+    // right gutter past video-menu's 1276 px right edge when docked right).
+    const int stats_sample_x = dock_right ? video_width - 3 : 4;
     for (bool expanded : {true, false, true, false}) {
-      stream->window().dispatch_pointer_press_event(button, slint::PointerEventButton::Left);
-      stream->window().dispatch_pointer_release_event(button, slint::PointerEventButton::Left);
+      stream->window().dispatch_pointer_press_event(stats_toggle, slint::PointerEventButton::Left);
+      stream->window().dispatch_pointer_release_event(stats_toggle, slint::PointerEventButton::Left);
       settle(); // No pointer movement: animation must finish on its own.
       if (stats_visible != expanded) {
-        std::cerr << "Network status button did not toggle the panel; dock_right="
+        std::cerr << "Floating stats card toggle did not update panel state; dock_right="
                   << dock_right << '\n';
         return 1;
       }
       for (int y : {65, 195}) {
-        const auto pixel = adapter.pixels[(int(top) + y) * 1280 + control_x + 4];
+        const auto pixel = adapter.pixels[(int(top) + y) * 1280 + stats_sample_x];
         const bool painted = pixel.r >= 240 && pixel.g >= 240 && pixel.b >= 240;
         const bool cleared = pixel.r == 0 && pixel.g == 0 && pixel.b == 0;
         if (expanded ? !painted : !cleared) {
@@ -306,11 +337,23 @@ int main() {
                     << int(pixel.g) << ',' << int(pixel.b) << '\n';
           return 1;
         }
-        if (stream->invoke_is_local_control_area(control_x + 4, y) != expanded) {
+        if (stream->invoke_is_local_control_area(stats_sample_x, y) != expanded) {
           std::cerr << "Stats input area must match the rendered panel\n";
           return 1;
         }
       }
+    }
+
+    // Dismiss the 3-tab session settings card before dragging or cursor tests.
+    const slint::LogicalPosition outside({640, top + 400});
+    stream->window().dispatch_pointer_move_event(outside);
+    stream->window().dispatch_pointer_press_event(outside, slint::PointerEventButton::Left);
+    stream->window().dispatch_pointer_release_event(outside, slint::PointerEventButton::Left);
+    settle();
+    if (stream->get_video_menu_open()) {
+      std::cerr << "Outside click did not dismiss session settings card; dock_right="
+                << dock_right << '\n';
+      return 1;
     }
   }
   // A 4:3 source in the 16:9 window produces pillarboxes.

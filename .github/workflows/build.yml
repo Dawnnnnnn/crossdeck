@@ -1164,11 +1164,10 @@ jobs:
           xmake b -vy -j4 \
             macos_keyboard_capturer_test \
             macos_keyboard_tap_state_test \
-            version_checker_test \
             update_checker_test \
             video_toolbox_admission_rate_test
 
-          for target in macos_keyboard_capturer_test macos_keyboard_tap_state_test version_checker_test update_checker_test; do
+          for target in macos_keyboard_capturer_test macos_keyboard_tap_state_test update_checker_test; do
             echo "=== Running ${target} ==="
             xmake r -w "${RUNNER_TEMP}" "${target}"
           done
@@ -1234,6 +1233,7 @@ jobs:
                       def = {}, def_seen = {},
                       ldir = {}, ldir_seen = {},
                       rpath = {}, rpath_seen = {},
+                      objfile = {}, objfile_seen = {},
                       libfile = {}, libfile_seen = {},
                       link = {}, link_seen = {},
                       fw = {}, fw_seen = {},
@@ -1273,6 +1273,14 @@ jobs:
                       table.insert(c.rpath, p)
                   end
               end
+              local function add_objfile(c, f)
+                  if not f or f == "" or not os.isfile(f) then return end
+                  local p = path.absolute(f)
+                  if not c.objfile_seen[p] then
+                      c.objfile_seen[p] = true
+                      table.insert(c.objfile, p)
+                  end
+              end
               local function add_libfile(c, f)
                   if not f or f == "" or not os.isfile(f) then return end
                   local p = path.absolute(f)
@@ -1303,6 +1311,7 @@ jobs:
                   local idir = pkg:installdir()
                   for _, d in ipairs(table.wrap(pkg:get("includedirs"))) do add_inc(c, d, idir) end
                   for _, d in ipairs(table.wrap(pkg:get("sysincludedirs"))) do add_inc(c, d, idir) end
+                  if idir then add_inc(c, "include", idir) end
                   for _, d in ipairs(table.wrap(pkg:get("defines"))) do add_def(c, d) end
                   for _, d in ipairs(table.wrap(pkg:get("linkdirs"))) do add_ldir(c, d, idir) end
                   if idir then add_ldir(c, "lib", idir) end
@@ -1336,7 +1345,7 @@ jobs:
                   for _, l in ipairs(table.wrap(pkg:get("syslinks"))) do add_link(c, l) end
                   for _, fw in ipairs(table.wrap(pkg:get("frameworks"))) do add_fw(c, fw) end
               end
-              local function collect_target(c, name, include_deps)
+              local function collect_target(c, name, include_deps, include_objects)
                   local t = assert(project.target(name), "target not found: " .. name)
                   local targets = {t}
                   if include_deps then
@@ -1347,14 +1356,59 @@ jobs:
                       for _, d in ipairs(table.wrap(cur:get("includedirs"))) do add_inc(c, d, sdir) end
                       for _, d in ipairs(table.wrap(cur:get("sysincludedirs"))) do add_inc(c, d, sdir) end
                       for _, d in ipairs(table.wrap(cur:get("linkdirs"))) do add_ldir(c, d, sdir) end
-                      if cur:kind() == "static" and os.isfile(cur:targetfile()) then
-                          add_libfile(c, cur:targetfile())
+                      if cur:kind() == "static" then
+                          local tf = cur:targetfile()
+                          assert(tf and os.isfile(tf), "missing static archive for " .. cur:name() .. ": " .. tostring(tf))
+                          add_libfile(c, tf)
+                      elseif include_objects and cur:kind() == "object" then
+                          local objs = table.wrap(cur:objectfiles())
+                          assert(#objs > 0, "no object files for " .. cur:name())
+                          for _, obj in ipairs(objs) do
+                              assert(os.isfile(obj), "missing object file for " .. cur:name() .. ": " .. tostring(obj))
+                              add_objfile(c, obj)
+                          end
                       end
                       for _, l in ipairs(table.wrap(cur:get("links"))) do add_link(c, l) end
                       for _, l in ipairs(table.wrap(cur:get("syslinks"))) do add_link(c, l) end
                       for _, fw in ipairs(table.wrap(cur:get("frameworks"))) do add_fw(c, fw) end
                       for _, pkg in ipairs(cur:orderpkgs()) do collect_pkg(c, pkg) end
                   end
+              end
+
+              -- 0) version_checker_test (collects Xmake openssl3 headers + version_checker/rd_log objects + updater_core)
+              do
+                  local c = new_collector()
+                  collect_target(c, "version_checker", true, true)
+                  local has_openssl_evp = false
+                  for _, d in ipairs(c.inc) do
+                      if os.isfile(path.join(d, "openssl/evp.h")) then
+                          has_openssl_evp = true
+                          break
+                      end
+                  end
+                  assert(has_openssl_evp, "openssl/evp.h not found in collected include dirs for version_checker_test")
+                  local args = {
+                      "-std=c++17", "-O2", "-mmacosx-version-min=" .. minver,
+                      "-I" .. path.join(root, "apps/desktop/src"),
+                      "-I" .. path.join(root, "apps/desktop/src/version_checker"),
+                      "-I" .. path.join(root, "libs/wire/include"),
+                  }
+                  for _, d in ipairs(c.inc) do table.insert(args, "-I" .. d) end
+                  for _, d in ipairs(c.def) do table.insert(args, "-D" .. d) end
+                  table.insert(args, path.join(root, "apps/desktop/tests/version_checker_test.cpp"))
+                  for _, o in ipairs(c.objfile) do table.insert(args, o) end
+                  for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
+                  for _, rp in ipairs(c.rpath) do table.insert(args, "-Wl,-rpath," .. rp) end
+                  for _, f in ipairs(c.libfile) do table.insert(args, f) end
+                  for _, l in ipairs(c.link) do table.insert(args, "-l" .. l) end
+                  for _, fw in ipairs(c.fw) do
+                      table.insert(args, "-framework")
+                      table.insert(args, fw)
+                  end
+                  table.insert(args, "-o")
+                  table.insert(args, path.join(out_dir, "version_checker_test"))
+                  print("Compiling version_checker_test...")
+                  os.vrunv(cxx, args)
               end
 
               -- 1) mac_unlock_test (real OpenSSL 3.3.2 HPKE)
@@ -1472,6 +1526,9 @@ jobs:
 
           xmake l "${OUT_DIR}/build_macos_tests.lua" "${OUT_DIR}" "${MACOSX_DEPLOYMENT_TARGET}"
 
+          echo "=== Running version_checker_test ==="
+          (cd "${OUT_DIR}/run" && "${OUT_DIR}/version_checker_test")
+
           echo "=== Running mac_unlock_test ==="
           (cd "${OUT_DIR}/run" && "${OUT_DIR}/mac_unlock_test")
 
@@ -1489,7 +1546,7 @@ jobs:
 
           if printf '%s\n' "${CAPS_OUT}" | grep -q 'HEVC_HW_ENCODE=1'; then
             echo "=== Running video_toolbox_admission_rate_test (hardware HEVC available) ==="
-            xmake r video_toolbox_admission_rate_test
+            xmake r -w "${RUNNER_TEMP}" video_toolbox_admission_rate_test
           else
             echo "[SKIP] video_toolbox_admission_rate_test: hardware HEVC encoder unavailable in macOS VM (compile & link verified)"
           fi

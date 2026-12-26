@@ -65,6 +65,11 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
     stream->set_adaptation_policy_index(policy);
     ++video_changes;
   });
+  int preset_changes = 0;
+  stream->on_select_quality_preset([&](int preset) {
+    stream->set_quality_preset_index(preset);
+    ++preset_changes;
+  });
   stream->on_select_file([&] { file_visible = true; });
   bool close_synchronously = false;
   stream->on_close_file_transfer([&] {
@@ -73,19 +78,25 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
     if (close_synchronously) stream->set_file_transfer_visible(false);
   });
   screen.Settle();
-  // New sessions start with only the logo. Reveal the toolbar through its
-  // normal gesture before testing the buttons to the right of the logo.
+  // New sessions start with only the logo. Reveal the compact 7-entry toolbar
+  // before testing the buttons to the right of the logo.
   screen.Click(19, top + 19);
-  constexpr int file_x = 139, video_x = 203;
+  constexpr int video_x = 75, file_x = 171, video_menu_x = 35;
   for (int repeat = 0; repeat < 2; ++repeat) {
     screen.Click(124, top / 2, 4);
     if (!Check(selected_display == 1, "Title bar display selection must survive live refresh")) return false;
-    screen.Click(video_x + 14, top + 19);
-    if (!Check(stream->get_video_menu_open() && screen.Light(video_x + 4, top + 210),
+    screen.Click(video_x + 15, top + 19);
+    if (!Check(stream->get_video_menu_open() && screen.Light(video_menu_x + 4, top + 210),
                "Video settings menu must fully open without pointer movement")) return false;
-    screen.Click(video_x + 41, top + 80, 4);
+    // Select a Picture preset card (Office Text) and an advanced frame-rate option.
+    screen.Click(video_menu_x + 244, top + 144, 4);
+    if (repeat == 0) {
+      screen.Click(video_menu_x + 168, top + 316, 4);
+    }
+    screen.Click(video_menu_x + (repeat == 0 ? 86 : 244), top + 428, 4);
     screen.Click(900, top + 300);
-    if (!Check(!stream->get_video_menu_open() && video_changes == repeat + 1,
+    if (!Check(!stream->get_video_menu_open() && preset_changes == repeat + 1 &&
+                   video_changes == repeat + 1,
                "Video selection and outside dismissal must respond immediately")) return false;
   }
   if (!Check(remote_presses == 0 && remote_releases == 0 && remote_scrolls == 0,
@@ -152,21 +163,27 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   screen.Click(width - 38, 20);
   screen.Click(width - 78, 56, 4);
   if (!Check(main->get_settings_open(), "Application menu must open settings on click")) return false;
-  const float settings_y = (height - 446) / 2;
-  screen.Click(width / 2 + 87, settings_y + 76, 4);
+  const float dialog_w = std::min(680.f, width - 24.f);
+  const float dialog_h = std::min(540.f, height - 20.f);
+  const float dialog_x = (width - dialog_w) / 2.f;
+  const float dialog_y = (height - dialog_h) / 2.f;
+  const float nav_x = dialog_x + 74.f;
+  const auto nav_y = [&](int tab) { return dialog_y + 58.f + tab * 40.f + 18.f; };
+  screen.Click(nav_x, nav_y(1), 4);
   if (!Check(main->get_settings_tab() == 1, "Settings tabs must switch without pointer movement")) return false;
-  screen.Click(width / 2 - 87, settings_y + 76, 4);
+  screen.Click(nav_x, nav_y(0), 4);
   if (!Check(main->get_settings_tab() == 0, "Settings tabs must switch back immediately")) return false;
-  // The first row uses the same CompactComboBox as codec/capture settings.
-  const int combo_x = int(width / 2 + 100);
-  const int combo_y = int(settings_y + 150);
+  // Language sits in Tab 0 (General), Group 1, Row 0; Codec sits in Tab 3
+  // (Advanced), Group 1, Row 0, sharing the same CompactComboBox geometry.
+  const int combo_x = int(dialog_x + dialog_w - 128.f);
+  const int combo_y = int(dialog_y + 93.f);
   const int popup_anchor_y = combo_y + 14 + 4;
-  const auto combo_closed = screen.Region(combo_x - 35, popup_anchor_y + 2, 60, 60);
+  const auto combo_closed = screen.Region(combo_x - 35, popup_anchor_y + 4, 60, 60);
   screen.Click(combo_x, combo_y);
-  if (!Check(screen.Region(combo_x - 35, popup_anchor_y + 2, 60, 60) != combo_closed,
+  if (!Check(screen.Region(combo_x - 35, popup_anchor_y + 4, 60, 60) != combo_closed,
              "Settings dropdown must animate open without pointer movement")) return false;
   screen.Key(slint::platform::key_codes::Escape);
-  if (!Check(screen.Region(combo_x - 35, popup_anchor_y + 2, 60, 60) == combo_closed,
+  if (!Check(screen.Region(combo_x - 35, popup_anchor_y + 4, 60, 60) == combo_closed,
              "Escape must dismiss the settings dropdown")) return false;
   screen.Click(combo_x, combo_y);
   // Slint moves a tall CompactComboBox popup up to fit the window.
@@ -179,15 +196,16 @@ bool VerifyWorkbenchPopups(RenderTestPlatform& platform) {
   if (!Check(main->get_language_index() == 1, "Settings dropdown must apply a selected row")) return false;
   // A session starting while a codec menu is open disables the setting.
   // Existing popup rows must not remain actionable after that transition.
-  const int codec_y = int(settings_y + 224);
-  screen.Click(combo_x, codec_y);
+  screen.Click(nav_x, nav_y(3), 4);
+  if (!Check(main->get_settings_tab() == 3, "Advanced settings tab must open immediately")) return false;
+  screen.Click(combo_x, combo_y);
   main->set_settings_session_active(true);
   screen.Settle();
-  screen.Click(combo_x, codec_y + 48, 4);
+  screen.Click(combo_x, combo_y + 56, 4);
   if (!Check(main->get_codec_index() == 0,
              "A disabled codec dropdown must close and reject its stale options")) return false;
   main->set_settings_session_active(false);
-  screen.Click(width / 2 + 32, settings_y + 412);
+  screen.Click(dialog_x + dialog_w - 162.f, dialog_y + dialog_h - 32.f);
   if (!Check(!main->get_settings_open(), "Settings Cancel must close the dialog immediately")) return false;
   screen.Click(width - 38, 20);
   screen.Click(width - 78, 86, 4);
@@ -215,10 +233,13 @@ bool VerifyAutostartSettings(RenderTestPlatform& platform) {
   main->on_refresh_autostart_status([&] { ++refreshes; });
   main->show(); main->set_settings_open(true); screen.Settle();
   if (!Check(refreshes == 1, "Opening managed autostart settings must query the system")) return false;
-  const float top = (height - 446) / 2;
-  main->window().dispatch_pointer_scroll_event(slint::LogicalPosition({width / 2, top + 260}), 0, -1200);
-  screen.Settle();
-  const float toggle_x = width / 2 + 144, toggle_y = top + 322;
+  const float dialog_w = std::min(680.f, width - 24.f);
+  const float dialog_h = std::min(540.f, height - 20.f);
+  const float dialog_x = (width - dialog_w) / 2.f;
+  const float dialog_y = (height - dialog_h) / 2.f;
+  // Autostart sits in Tab 0 (General), Group 2 (Daily), Row 2 (fits without scrolling).
+  const float toggle_x = dialog_x + dialog_w - 50.f;
+  const float toggle_y = dialog_y + 271.f;
   const auto toggle_pixels = [&] {
     return screen.Region(int(toggle_x - 18), int(toggle_y - 10), 36, 20);
   };
@@ -275,8 +296,6 @@ bool VerifyAutostartSettings(RenderTestPlatform& platform) {
   if (!Check(!main->get_autostart_guide_open(), "Closing settings must also dismiss its guide")) return false;
   main->set_autostart_system_managed(false);
   main->set_settings_open(true); screen.Settle();
-  main->window().dispatch_pointer_scroll_event(slint::LogicalPosition({width / 2, top + 260}), 0, -1200);
-  screen.Settle();
   screen.Click(toggle_x, toggle_y);
   return Check(refreshes == 2 && !main->get_autostart_enabled() && !main->get_autostart_guide_open(),
                "Other platforms toggle their autostart preference directly without querying Harmony or opening guidance");
@@ -315,11 +334,12 @@ bool VerifyGalleryPopups(RenderTestPlatform& platform) {
                "DeskHub network dialog must close completely without pointer movement")) return false;
   }
   // Open the add menu, leave the pointer on it, then select its first row.
-  const auto menu_closed = screen.Region(490, 42, 220, 60);
-  screen.Click(680, 24);
-  if (!Check(screen.Region(490, 42, 220, 60) != menu_closed,
+  // DeskHub's top-right gear button shifts the Add trigger 30 px left.
+  const auto menu_closed = screen.Region(460, 42, 220, 60);
+  screen.Click(650, 24);
+  if (!Check(screen.Region(460, 42, 220, 60) != menu_closed,
              "DeskHub add menu must appear without pointer movement")) return false;
-  screen.Click(600, 55, 4);
+  screen.Click(570, 55, 4);
   if (!Check(wall->get_gallery_adding(), "Add menu must open the device dialog")) return false;
   screen.Click(422, 421, 4);
   return Check(!wall->get_gallery_adding(), "Add dialog Cancel must respond immediately");
