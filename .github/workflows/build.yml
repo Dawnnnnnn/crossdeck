@@ -1178,13 +1178,17 @@ jobs:
           trap 'chmod -R u+w "${OUT_DIR}" 2>/dev/null || true; rm -rf "${OUT_DIR}"' EXIT
 
           cat > "${OUT_DIR}/readonly_cwd_caps_smoke.cpp" <<'CPP'
-          #include "minirtc.h"
-          #include <sys/stat.h>
-          #include <unistd.h>
+          #include <cstddef>
+          #include <cstdint>
           #include <cstdio>
           #include <filesystem>
           #include <iostream>
           #include <string>
+
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          #include "minirtc.h"
 
           int main(int argc, char** argv) {
             if (argc != 3) {
@@ -1304,10 +1308,24 @@ jobs:
                       table.insert(c.fw, f)
                   end
               end
+              local skip_build_tools = {
+                  meson = true, ninja = true, cmake = true, python = true, python3 = true,
+                  ["pkg-config"] = true, pkgconf = true, autoconf = true, automake = true,
+                  libtool = true, m4 = true, bison = true, flex = true,
+                  nasm = true, yasm = true, perl = true,
+              }
               local function collect_pkg(c, pkg)
                   if not pkg or c.pkg_seen[pkg:name()] then return end
-                  if pkg:name():lower():find("slint", 1, true) then return end
                   c.pkg_seen[pkg:name()] = true
+                  local pname = pkg:name():lower()
+                  local base_name = pname:match("^([^~]+)") or pname
+                  if pname:find("slint", 1, true) or pname:find("~host", 1, true) then return end
+                  local pkind = pkg.kind and pkg:kind() or nil
+                  if pkind == "binary" or pkind == "toolchain" then return end
+                  if (pkg.is_binary and pkg:is_binary()) or (pkg.is_toolchain and pkg:is_toolchain()) or (pkg.is_host and pkg:is_host()) then
+                      return
+                  end
+                  if skip_build_tools[base_name] then return end
                   local idir = pkg:installdir()
                   for _, d in ipairs(table.wrap(pkg:get("includedirs"))) do add_inc(c, d, idir) end
                   for _, d in ipairs(table.wrap(pkg:get("sysincludedirs"))) do add_inc(c, d, idir) end
@@ -1344,6 +1362,11 @@ jobs:
                   end
                   for _, l in ipairs(table.wrap(pkg:get("syslinks"))) do add_link(c, l) end
                   for _, fw in ipairs(table.wrap(pkg:get("frameworks"))) do add_fw(c, fw) end
+                  if pkg.orderdeps then
+                      for _, dep in ipairs(table.wrap(pkg:orderdeps())) do
+                          collect_pkg(c, dep)
+                      end
+                  end
               end
               local function collect_target(c, name, include_deps, include_objects)
                   local t = assert(project.target(name), "target not found: " .. name)
@@ -1375,8 +1398,31 @@ jobs:
                   end
               end
 
+              local build_failures = {}
+              local function run_build(name, fn)
+                  print("=== Compiling " .. name .. " ===")
+                  local failed = false
+                  try
+                  {
+                      function ()
+                          fn()
+                      end,
+                      catch
+                      {
+                          function (errors)
+                              failed = true
+                              print("[FAIL] Compiling " .. name .. ": " .. tostring(errors))
+                              table.insert(build_failures, name)
+                          end
+                      }
+                  }
+                  if not failed then
+                      print("[PASS] Compiled " .. name)
+                  end
+              end
+
               -- 0) version_checker_test (collects Xmake openssl3 headers + version_checker/rd_log objects + updater_core)
-              do
+              run_build("version_checker_test", function ()
                   local c = new_collector()
                   collect_target(c, "version_checker", true, true)
                   local has_openssl_evp = false
@@ -1407,12 +1453,11 @@ jobs:
                   end
                   table.insert(args, "-o")
                   table.insert(args, path.join(out_dir, "version_checker_test"))
-                  print("Compiling version_checker_test...")
                   os.vrunv(cxx, args)
-              end
+              end)
 
               -- 1) mac_unlock_test (real OpenSSL 3.3.2 HPKE)
-              do
+              run_build("mac_unlock_test", function ()
                   local c = new_collector()
                   collect_target(c, "private_file", false)
                   collect_target(c, "crossdesk_wire", false)
@@ -1424,6 +1469,7 @@ jobs:
                       "-I" .. path.join(root, "libs/wire/include"),
                   }
                   for _, d in ipairs(c.inc) do table.insert(args, "-I" .. d) end
+                  for _, d in ipairs(c.def) do table.insert(args, "-D" .. d) end
                   table.insert(args, path.join(root, "apps/desktop/tests/mac_unlock_test.cpp"))
                   table.insert(args, path.join(root, "apps/desktop/src/gui/runtime/unlock_exchange.cpp"))
                   table.insert(args, path.join(root, "apps/desktop/src/common/windows_unlock_credentials.cpp"))
@@ -1437,12 +1483,11 @@ jobs:
                   end
                   table.insert(args, "-o")
                   table.insert(args, path.join(out_dir, "mac_unlock_test"))
-                  print("Compiling mac_unlock_test...")
                   os.vrunv(cxx, args)
-              end
+              end)
 
               -- 2) desktop_security_hardening_test (real macOS Vault v1/v2 + runtime_daemon.mm)
-              do
+              run_build("desktop_security_hardening_test", function ()
                   local c = new_collector()
                   for _, tname in ipairs({"private_file", "crossdesk_wire", "macos_runtime_daemon", "config_center", "rd_log"}) do
                       collect_target(c, tname, false)
@@ -1489,15 +1534,17 @@ jobs:
                   end
                   table.insert(args, "-o")
                   table.insert(args, path.join(out_dir, "desktop_security_hardening_test"))
-                  print("Compiling desktop_security_hardening_test...")
                   os.vrunv(cxx, args)
-              end
+              end)
 
               -- 3) real libminirtc.a 0555 read-only CWD MiniRtcQueryVideoCapabilities smoke test
-              do
+              run_build("readonly_cwd_caps_smoke", function ()
                   local c = new_collector()
                   collect_target(c, "minirtc", true)
-                  for _, fw in ipairs({"VideoToolbox", "CoreMedia", "CoreVideo", "Security", "Foundation", "SystemConfiguration", "CoreFoundation", "AppKit", "CoreServices"}) do
+                  if project.target("video_toolbox_admission_rate_test") then
+                      collect_target(c, "video_toolbox_admission_rate_test", true)
+                  end
+                  for _, fw in ipairs({"VideoToolbox", "CoreMedia", "CoreVideo", "Security", "Foundation", "SystemConfiguration", "CoreFoundation", "AppKit", "CoreServices", "Carbon"}) do
                       add_fw(c, fw)
                   end
                   for _, l in ipairs({"objc", "iconv", "z", "resolv"}) do
@@ -1506,8 +1553,9 @@ jobs:
                   local args = {
                       "-std=c++17", "-O2", "-mmacosx-version-min=" .. minver,
                       "-I" .. path.join(root, "deps/submodules/minirtc/src/api"),
-                      path.join(out_dir, "readonly_cwd_caps_smoke.cpp"),
                   }
+                  for _, d in ipairs(c.def) do table.insert(args, "-D" .. d) end
+                  table.insert(args, path.join(out_dir, "readonly_cwd_caps_smoke.cpp"))
                   for _, d in ipairs(c.ldir) do table.insert(args, "-L" .. d) end
                   for _, rp in ipairs(c.rpath) do table.insert(args, "-Wl,-rpath," .. rp) end
                   for _, f in ipairs(c.libfile) do table.insert(args, f) end
@@ -1518,37 +1566,83 @@ jobs:
                   end
                   table.insert(args, "-o")
                   table.insert(args, path.join(out_dir, "readonly_cwd_caps_smoke"))
-                  print("Compiling readonly_cwd_caps_smoke...")
                   os.vrunv(cxx, args)
+              end)
+
+              if #build_failures > 0 then
+                  raise("macOS native test compilation failed for: " .. table.concat(build_failures, ", "))
               end
           end
           LUA
 
-          xmake l "${OUT_DIR}/build_macos_tests.lua" "${OUT_DIR}" "${MACOSX_DEPLOYMENT_TARGET}"
+          BUILD_STATUS=0
+          xmake l "${OUT_DIR}/build_macos_tests.lua" "${OUT_DIR}" "${MACOSX_DEPLOYMENT_TARGET}" || BUILD_STATUS=$?
 
-          echo "=== Running version_checker_test ==="
-          (cd "${OUT_DIR}/run" && "${OUT_DIR}/version_checker_test")
+          TEST_FAILURES=0
+          run_macos_test() {
+            local name="$1"
+            local bin="${OUT_DIR}/${name}"
+            echo "=== Running ${name} ==="
+            if [[ ! -x "${bin}" ]]; then
+              echo "[FAIL] ${name}: binary missing (compile failed)"
+              TEST_FAILURES=$((TEST_FAILURES + 1))
+              return
+            fi
+            local rc=0
+            (cd "${OUT_DIR}/run" && "${bin}") || rc=$?
+            if (( rc == 0 )); then
+              echo "[PASS] ${name}"
+            else
+              echo "[FAIL] ${name} (exit=${rc})"
+              TEST_FAILURES=$((TEST_FAILURES + 1))
+            fi
+          }
 
-          echo "=== Running mac_unlock_test ==="
-          (cd "${OUT_DIR}/run" && "${OUT_DIR}/mac_unlock_test")
-
-          echo "=== Running desktop_security_hardening_test ==="
-          (cd "${OUT_DIR}/run" && "${OUT_DIR}/desktop_security_hardening_test")
+          run_macos_test version_checker_test
+          run_macos_test mac_unlock_test
+          run_macos_test desktop_security_hardening_test
 
           echo "=== Running readonly_cwd_caps_smoke (0555 CWD) ==="
-          RO_DIR="${OUT_DIR}/readonly_cwd"
-          RW_DIR="${OUT_DIR}/writable_logs"
-          mkdir -p "${RO_DIR}" "${RW_DIR}"
-          chmod 0555 "${RO_DIR}"
-          CAPS_OUT="$("${OUT_DIR}/readonly_cwd_caps_smoke" "${RO_DIR}" "${RW_DIR}")"
-          echo "${CAPS_OUT}"
-          chmod 0755 "${RO_DIR}"
+          CAPS_OUT=""
+          if [[ ! -x "${OUT_DIR}/readonly_cwd_caps_smoke" ]]; then
+            echo "[FAIL] readonly_cwd_caps_smoke: binary missing (compile failed)"
+            TEST_FAILURES=$((TEST_FAILURES + 1))
+          else
+            RO_DIR="${OUT_DIR}/readonly_cwd"
+            RW_DIR="${OUT_DIR}/writable_logs"
+            mkdir -p "${RO_DIR}" "${RW_DIR}"
+            chmod 0555 "${RO_DIR}"
+            SMOKE_RC=0
+            CAPS_OUT="$("${OUT_DIR}/readonly_cwd_caps_smoke" "${RO_DIR}" "${RW_DIR}")" || SMOKE_RC=$?
+            chmod 0755 "${RO_DIR}"
+            if [[ -n "${CAPS_OUT}" ]]; then
+              echo "${CAPS_OUT}"
+            fi
+            if (( SMOKE_RC == 0 )); then
+              echo "[PASS] readonly_cwd_caps_smoke"
+            else
+              echo "[FAIL] readonly_cwd_caps_smoke (exit=${SMOKE_RC})"
+              TEST_FAILURES=$((TEST_FAILURES + 1))
+            fi
+          fi
 
           if printf '%s\n' "${CAPS_OUT}" | grep -q 'HEVC_HW_ENCODE=1'; then
             echo "=== Running video_toolbox_admission_rate_test (hardware HEVC available) ==="
-            xmake r -w "${RUNNER_TEMP}" video_toolbox_admission_rate_test
+            VT_RC=0
+            xmake r -w "${RUNNER_TEMP}" video_toolbox_admission_rate_test || VT_RC=$?
+            if (( VT_RC == 0 )); then
+              echo "[PASS] video_toolbox_admission_rate_test"
+            else
+              echo "[FAIL] video_toolbox_admission_rate_test (exit=${VT_RC})"
+              TEST_FAILURES=$((TEST_FAILURES + 1))
+            fi
           else
             echo "[SKIP] video_toolbox_admission_rate_test: hardware HEVC encoder unavailable in macOS VM (compile & link verified)"
+          fi
+
+          if (( BUILD_STATUS != 0 || TEST_FAILURES != 0 )); then
+            echo "ERROR: macOS arm64 native tests failed (build_status=${BUILD_STATUS}, test_failures=${TEST_FAILURES})"
+            exit 1
           fi
 
       - name: Prune macOS ${{ matrix.arch }} Xmake build.ccache (LRU cap)

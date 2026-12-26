@@ -83,7 +83,11 @@ bool VerifyStreamPopups(RenderTestPlatform& platform) {
   screen.Click(19, top + 19);
   constexpr int video_x = 75, file_x = 171, video_menu_x = 35;
   for (int repeat = 0; repeat < 2; ++repeat) {
-    screen.Click(124, top / 2, 4);
+    selected_display = -1;
+    // DisplayTabs uses scroll.x=6px, spacing=4px, and multi-display tab width
+    // max(112px, measure.preferred-width + 52px), so Tab 1 ("Display 2") starts
+    // around x=127..132px and its tab-touch extends past x=210px.
+    screen.Click(170, top / 2, 4);
     if (!Check(selected_display == 1, "Title bar display selection must survive live refresh")) return false;
     screen.Click(video_x + 15, top + 19);
     if (!Check(stream->get_video_menu_open() && screen.Light(video_menu_x + 4, top + 210),
@@ -551,12 +555,29 @@ int main() {
   auto platform = std::make_unique<RenderTestPlatform>();
   auto* backend = platform.get();
   slint::platform::set_platform(std::move(platform));
-  if (!VerifyStreamPopups(*backend)) return 1;
-  if (!VerifyWorkbenchPopups(*backend)) return 2;
-  if (!VerifyGalleryPopups(*backend)) return 3;
-  if (!VerifyServerPanel(*backend)) return 4;
-  if (!VerifyAutostartSettings(*backend)) return 5;
-  if (!VerifyUpdateRecovery(*backend)) return 6;
-  if (!VerifyExtendedDisplayConnectDialog(*backend)) return 7;
+  const struct {
+    const char* name;
+    bool (*fn)(RenderTestPlatform&);
+    int exit_code;
+  } tests[] = {
+      {"VerifyStreamPopups", VerifyStreamPopups, 1},
+      {"VerifyWorkbenchPopups", VerifyWorkbenchPopups, 2},
+      {"VerifyGalleryPopups", VerifyGalleryPopups, 3},
+      {"VerifyServerPanel", VerifyServerPanel, 4},
+      {"VerifyAutostartSettings", VerifyAutostartSettings, 5},
+      {"VerifyUpdateRecovery", VerifyUpdateRecovery, 6},
+      {"VerifyExtendedDisplayConnectDialog", VerifyExtendedDisplayConnectDialog, 7},
+  };
+  int first_failure = 0;
+  for (const auto& test : tests) {
+    if (test.fn(*backend)) {
+      std::cout << "[PASS] " << test.name << '\n';
+    } else {
+      std::cerr << "[FAIL] " << test.name << '\n';
+      if (first_failure == 0) first_failure = test.exit_code;
+    }
+  }
+  if (first_failure != 0) return first_failure;
   std::cout << "Slint popup rendering and local input passed.\n";
+  return 0;
 }
