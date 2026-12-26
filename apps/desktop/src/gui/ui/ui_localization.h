@@ -723,10 +723,8 @@ inline int ApplyStreamWindowStrings(
   strings.set_stats_degrade(Text(localization::Literal("自动降级", language)));
   strings.set_stats_firewall_blocked(
       Text(localization::Literal("防火墙拦截", language)));
-  strings.set_stats_route_auto(Text(localization::Literal("自动", language)));
-  strings.set_stats_route_relay_udp(Text(localization::Literal("UDP 中继", language)));
-  strings.set_stats_route_relay_tcp(Text(localization::Literal("TCP 中继", language)));
-  strings.set_stats_route_repunch(Text(localization::Literal("重打洞", language)));
+  strings.set_stats_route_auto_optimizing(
+      Text(localization::stats_route_auto_optimizing[language]));
 #ifdef __APPLE__
   constexpr auto hud_shortcut = "Control+Option+H";
 #else
@@ -789,7 +787,7 @@ inline int ApplyStreamWindowStrings(
   strings.set_quick_shortcuts_section(Text(localization::Literal("快捷组合键", language)));
   strings.set_gaming_peripherals_section(Text(localization::Literal("游戏与外设", language)));
   strings.set_sensitivity_section(Text(localization::Literal("灵敏度微调", language)));
-  strings.set_network_diag_section(Text(localization::Literal("专业链路诊断与路由切换", language)));
+  strings.set_network_diag_section(Text(localization::Literal("专业链路诊断", language)));
   strings.set_floating_stats_card(Text(localization::Literal("浮动网络监控卡", language)));
   strings.set_hide_floating_ball_fs(Text(localization::Literal("全屏时隐藏悬浮球", language)));
   strings.set_hide_floating_ball_fs_hint(Text(localization::Literal("鼠标停靠边缘 0.6 秒或按快捷键即可唤出", language)));
@@ -797,8 +795,6 @@ inline int ApplyStreamWindowStrings(
   strings.set_color_conflict_to_hdr(Text(localization::Literal("HDR 10-bit 与真彩模式 (4:4:4) 不可同时开启。是否立即关闭 4:4:4 并开启 HDR 10-bit？", language)));
   strings.set_color_conflict_to_444(Text(localization::Literal("真彩模式 (4:4:4) 与 HDR 10-bit 不可同时开启。是否立即关闭 HDR 10-bit 并开启真彩模式 (4:4:4)？", language)));
   strings.set_color_conflict_switch(Text(localization::Literal("一键切换", language)));
-  strings.set_reconnect_repunch(Text(localization::Literal("重新打洞", language)));
-  strings.set_reconnect_relay(Text(localization::Literal("切换中继", language)));
   strings.set_reconnect_retry_now(Text(localization::Literal("立即重试", language)));
   strings.set_stutter_dismiss(Text(localization::Literal("关闭", language)));
   strings.set_stutter_dont_show(Text(localization::Literal("不再提示", language)));

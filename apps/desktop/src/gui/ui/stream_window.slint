@@ -162,10 +162,7 @@ export global StreamStrings {
     in-out property <string> stats-port-mapping-label: "Port map";
     in-out property <string> stats-degrade: "Degrade";
     in-out property <string> stats-firewall-blocked: "Firewall blocked";
-    in-out property <string> stats-route-auto: "Auto";
-    in-out property <string> stats-route-relay-udp: "UDP Relay";
-    in-out property <string> stats-route-relay-tcp: "TCP Relay";
-    in-out property <string> stats-route-repunch: "Re-punch";
+    in-out property <string> stats-route-auto-optimizing: "Auto-optimizing direct P2P";
     in-out property <string> game-hud-label: "Fullscreen HUD overlay";
     in-out property <string> game-hud-off: "Off";
     in-out property <string> game-hud-translucent: "Translucent";
@@ -223,7 +220,7 @@ export global StreamStrings {
     in-out property <string> quick-shortcuts-section: "Quick shortcuts";
     in-out property <string> gaming-peripherals-section: "Gaming & peripherals";
     in-out property <string> sensitivity-section: "Sensitivity fine-tuning";
-    in-out property <string> network-diag-section: "Link diagnostics & routing";
+    in-out property <string> network-diag-section: "Link diagnostics";
     in-out property <string> floating-stats-card: "Floating stats card";
     in-out property <string> hide-floating-ball-fs: "Hide floating ball in fullscreen";
     in-out property <string> hide-floating-ball-fs-hint: "Move pointer to edge for 0.6s or press shortcut to reveal";
@@ -231,8 +228,6 @@ export global StreamStrings {
     in-out property <string> color-conflict-to-hdr: "HDR 10-bit cannot be enabled together with True Color (4:4:4). Turn off 4:4:4 and enable HDR 10-bit now?";
     in-out property <string> color-conflict-to-444: "True Color (4:4:4) cannot be enabled together with HDR 10-bit. Turn off HDR 10-bit and enable 4:4:4 now?";
     in-out property <string> color-conflict-switch: "Switch now";
-    in-out property <string> reconnect-repunch: "Re-punch";
-    in-out property <string> reconnect-relay: "Use relay";
     in-out property <string> reconnect-retry-now: "Retry now";
     in-out property <string> stutter-dismiss: "Dismiss";
     in-out property <string> stutter-dont-show: "Don't show again";
@@ -680,41 +675,6 @@ component MoreMenuRow inherits Rectangle {
     row-touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
-        clicked => { root.clicked(); }
-        scroll-event(event) => { accept }
-    }
-}
-
-component StatsRouteButton inherits FlatSurface {
-    in property <string> label;
-    in property <bool> selected: false;
-    callback clicked;
-    height: 24px;
-    horizontal-stretch: 1;
-    min-width: 0px;
-    border-radius: UiRadius.control;
-    background: root.selected
-        ? (touch.pressed ? ButtonStyle.selected-pressed : touch.has-hover ? ButtonStyle.selected-hover : ButtonStyle.selected)
-        : touch.pressed ? ButtonStyle.pressed
-        : touch.has-hover ? ButtonStyle.hover : ButtonStyle.surface;
-    outline-color: root.selected ? ButtonStyle.selected-pressed
-        : touch.pressed ? ButtonStyle.pressed-border
-        : touch.has-hover ? ButtonStyle.hover-border : ButtonStyle.border;
-    animate background, outline-color { duration: 120ms; }
-    Text {
-        x: 4px;
-        width: max(0px, parent.width - 8px);
-        height: parent.height;
-        text: root.label;
-        color: root.selected ? white : UiTheme.text;
-        font-size: ImGuiFontStyle.small;
-        font-weight: root.selected ? 600 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    touch := TouchArea {
-        mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
         scroll-event(event) => { accept }
     }
@@ -2300,7 +2260,6 @@ export component StreamWindow inherits Window {
     in property <string> recovery-text: "";
     in property <string> recovery-detail: "";
     in property <bool> recovery-can-retry: true;
-    in property <bool> recovery-can-route: true;
     callback reconnect-now();
     in property <string> receiving-text: "";
     // Retain the last rendered frame underneath the translucent reconnect card
@@ -2856,10 +2815,7 @@ export component StreamWindow inherits Window {
     in property <bool> stats-punch-firewall-blocked: false;
     in property <string> stats-port-mapping: "";
     in property <string> stats-degrade-summary: "";
-    in property <int> stats-route-preference: 0;
-    in property <bool> stats-route-controls-visible: false;
-    callback switch-network-route(int);
-    callback restart-p2p-punch();
+    in property <bool> stats-auto-optimizing: false;
     in property <bool> file-transfer-visible: false;
     in property <[FileTransferEntry]> file-transfers;
 
@@ -2983,19 +2939,16 @@ export component StreamWindow inherits Window {
     private property <bool> stats-has-port-mapping: root.stats-port-mapping != "";
     private property <bool> stats-has-degrade: root.stats-degrade-summary != "";
     private property <int> stats-p2p-diag-count:
-        (root.stats-has-nat ? 1 : 0)
+        (root.stats-auto-optimizing ? 1 : 0)
+        + (root.stats-has-nat ? 1 : 0)
         + (root.stats-has-punch ? 1 : 0)
         + (root.stats-has-port-mapping ? 1 : 0)
         + (root.stats-has-degrade ? 1 : 0);
     private property <length> stats-diag-row-height: 20px;
     private property <length> stats-p2p-diag-height:
         root.stats-p2p-diag-count > 0 ? root.stats-p2p-diag-count * root.stats-diag-row-height + 4px : 0px;
-    private property <bool> stats-show-route-bar:
-        root.stats-route-controls-visible || root.stats-p2p-diag-count > 0;
-    private property <length> stats-route-bar-height: root.stats-show-route-bar ? 24px : 0px;
     private property <length> stats-p2p-section-height:
-        (root.stats-p2p-diag-height > 0px ? 6px + root.stats-p2p-diag-height : 0px)
-        + (root.stats-route-bar-height > 0px ? 6px + root.stats-route-bar-height : 0px);
+        root.stats-p2p-diag-height > 0px ? 6px + root.stats-p2p-diag-height : 0px;
     private property <length> stats-content-height:
         root.stats-header-height + root.stats-rows.length * root.stats-row-height + 70px
         + root.stats-device-height + root.stats-p2p-section-height;
@@ -4317,9 +4270,6 @@ export component StreamWindow inherits Window {
                         root.stats-header-height + root.stats-rows.length * self.row-height + 70px;
                     private property <length> p2p-diag-y:
                         self.device-y + root.stats-device-height + 6px;
-                    private property <length> route-bar-y:
-                        self.device-y + root.stats-device-height
-                        + (root.stats-p2p-diag-height > 0px ? 6px + root.stats-p2p-diag-height : 0px) + 6px;
 
                     Rectangle {
                         x: 0px;
@@ -4496,8 +4446,36 @@ export component StreamWindow inherits Window {
                             padding-right: 8px;
                             padding-top: 2px;
                             padding-bottom: 2px;
+                            if root.stats-auto-optimizing: Rectangle {
+                                height: root.stats-diag-row-height;
+                                Text {
+                                    x: 0px;
+                                    width: 12px;
+                                    height: parent.height;
+                                    text: FontAwesomeIcons.rotate;
+                                    font-family: "Font Awesome 6 Free";
+                                    font-weight: 900;
+                                    font-size: 10px;
+                                    color: UiTheme.accent-text(#275188);
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                ScrollingText {
+                                    x: 18px;
+                                    width: max(0px, parent.width - self.x);
+                                    height: parent.height;
+                                    text: StreamStrings.stats-route-auto-optimizing;
+                                    text-color: UiTheme.accent-text(#275188);
+                                    font-size: ImGuiFontStyle.small;
+                                    font-weight: 600;
+                                    align-right: false;
+                                }
+                            }
                             if root.stats-has-nat: Rectangle {
                                 height: root.stats-diag-row-height;
+                                if root.stats-auto-optimizing: SurfaceSeparator {
+                                    y: 0px; width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                                }
                                 nat-label := Text {
                                     x: 0px;
                                     width: self.preferred-width;
@@ -4524,7 +4502,7 @@ export component StreamWindow inherits Window {
                                     ? min(max(0px, self.width - punch-label.width - 8px),
                                           firewall-badge-probe.preferred-width + 10px)
                                     : 0px;
-                                if root.stats-has-nat: SurfaceSeparator {
+                                if root.stats-auto-optimizing || root.stats-has-nat: SurfaceSeparator {
                                     y: 0px; width: parent.width; height: 1px; outline-color: UiSurface.separator;
                                 }
                                 punch-label := Text {
@@ -4576,7 +4554,7 @@ export component StreamWindow inherits Window {
                             }
                             if root.stats-has-port-mapping: Rectangle {
                                 height: root.stats-diag-row-height;
-                                if root.stats-has-nat || root.stats-has-punch: SurfaceSeparator {
+                                if root.stats-auto-optimizing || root.stats-has-nat || root.stats-has-punch: SurfaceSeparator {
                                     y: 0px; width: parent.width; height: 1px; outline-color: UiSurface.separator;
                                 }
                                 port-map-label := Text {
@@ -4601,7 +4579,7 @@ export component StreamWindow inherits Window {
                             }
                             if root.stats-has-degrade: Rectangle {
                                 height: root.stats-diag-row-height;
-                                if root.stats-has-nat || root.stats-has-punch || root.stats-has-port-mapping: SurfaceSeparator {
+                                if root.stats-auto-optimizing || root.stats-has-nat || root.stats-has-punch || root.stats-has-port-mapping: SurfaceSeparator {
                                     y: 0px; width: parent.width; height: 1px; outline-color: UiSurface.separator;
                                 }
                                 degrade-label := Text {
@@ -4624,33 +4602,6 @@ export component StreamWindow inherits Window {
                                     align-right: true;
                                 }
                             }
-                        }
-                    }
-
-                    if root.stats-show-route-bar: HorizontalLayout {
-                        x: 0px;
-                        y: stats-table.route-bar-y;
-                        width: parent.width;
-                        height: root.stats-route-bar-height;
-                        spacing: 4px;
-                        StatsRouteButton {
-                            label: StreamStrings.stats-route-auto;
-                            selected: root.stats-route-preference == 0;
-                            clicked => { root.close-control-menus(); root.switch-network-route(0); }
-                        }
-                        StatsRouteButton {
-                            label: StreamStrings.stats-route-relay-udp;
-                            selected: root.stats-route-preference == 2;
-                            clicked => { root.close-control-menus(); root.switch-network-route(2); }
-                        }
-                        StatsRouteButton {
-                            label: StreamStrings.stats-route-relay-tcp;
-                            selected: root.stats-route-preference == 3;
-                            clicked => { root.close-control-menus(); root.switch-network-route(3); }
-                        }
-                        StatsRouteButton {
-                            label: StreamStrings.stats-route-repunch;
-                            clicked => { root.close-control-menus(); root.restart-p2p-punch(); }
                         }
                     }
 
@@ -5803,7 +5754,35 @@ export component StreamWindow inherits Window {
                                 checked: root.stats-visible;
                                 toggled(enabled) => { root.toggle-stats(); }
                             }
-                            // Default-collapsed Professional Diagnostics & Route Switching
+                            if root.stats-auto-optimizing: FlatSurface {
+                                height: 28px;
+                                background: UiTheme.accent-fill(#edf4ff);
+                                outline-color: UiSurface.edge;
+                                border-radius: UiRadius.control;
+                                HorizontalLayout {
+                                    padding-left: 8px; padding-right: 8px; spacing: 6px;
+                                    Text {
+                                        width: 12px;
+                                        text: FontAwesomeIcons.rotate;
+                                        font-family: "Font Awesome 6 Free";
+                                        font-weight: 900;
+                                        font-size: 10.5px;
+                                        color: UiTheme.accent-text(#275188);
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: StreamStrings.stats-route-auto-optimizing;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: UiTheme.accent-text(#275188);
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            // Default-collapsed Read-only Link Diagnostics
                             CollapsibleSectionHeader {
                                 title: StreamStrings.network-diag-section;
                                 expanded <=> root.diag-section-expanded;
@@ -5849,28 +5828,15 @@ export component StreamWindow inherits Window {
                                         overflow: elide;
                                     }
                                 }
-                                if root.stats-show-route-bar: HorizontalLayout {
-                                    spacing: 4px;
-                                    StatsRouteButton {
-                                        label: StreamStrings.stats-route-auto;
-                                        selected: root.stats-route-preference == 0;
-                                        clicked => { root.switch-network-route(0); }
-                                    }
-                                    StatsRouteButton {
-                                        label: StreamStrings.stats-route-relay-udp;
-                                        selected: root.stats-route-preference == 1;
-                                        clicked => { root.switch-network-route(1); }
-                                    }
-                                    StatsRouteButton {
-                                        label: StreamStrings.stats-route-relay-tcp;
-                                        selected: root.stats-route-preference == 2;
-                                        clicked => { root.switch-network-route(2); }
-                                    }
-                                    StatsRouteButton {
-                                        label: StreamStrings.stats-route-repunch;
-                                        selected: false;
-                                        clicked => { root.restart-p2p-punch(); }
-                                    }
+                                if root.stats-has-port-mapping: HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-port-mapping-label; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text { text: root.stats-port-mapping; font-size: 10.5px; color: UiTheme.text; overflow: elide; }
+                                }
+                                if root.stats-has-degrade: HorizontalLayout {
+                                    height: 18px;
+                                    Text { text: StreamStrings.stats-degrade; font-size: 10.5px; color: UiTheme.secondary-text(#667085); horizontal-stretch: 1; }
+                                    Text { text: root.stats-degrade-summary; font-size: 10.5px; color: UiTheme.warning-text(#946015); overflow: elide; }
                                 }
                             }
                         }
@@ -7316,18 +7282,6 @@ export component StreamWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 8px; alignment: center;
-                        if root.recovery-can-route: SettingsButton {
-                            height: 30px;
-                            width: max(76px, self.label-width);
-                            text: StreamStrings.reconnect-repunch;
-                            clicked => { root.restart-p2p-punch(); }
-                        }
-                        if root.recovery-can-route: SettingsButton {
-                            height: 30px;
-                            width: max(76px, self.label-width);
-                            text: StreamStrings.reconnect-relay;
-                            clicked => { root.switch-network-route(1); }
-                        }
                         if root.recovery-can-retry: SettingsButton {
                             height: 30px; primary: true;
                             width: max(80px, self.label-width);

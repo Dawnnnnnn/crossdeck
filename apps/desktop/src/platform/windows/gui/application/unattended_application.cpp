@@ -111,6 +111,7 @@ int GuiApplication::RunUnattended(void* stop_event, UnattendedPower& power) {
     }
     if (power.ConsumeResume()) {
       devices_.OnSystemResume();
+      NotifyActivePeersNetworkChanged(true);
       if (HasRegistration() && IdConnectionsAllowed() &&
           !peer_events_->Login().IdentityRejected()) {
         signal_retry_at_ = {};

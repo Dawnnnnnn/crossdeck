@@ -356,6 +356,31 @@ int main() {
       return 1;
     }
   }
+  // Verify read-only auto-optimizing row expands stats-panel height cleanly
+  // (241px -> 271px, i.e. y in [46, 287] -> [46, 317]) with no legacy route bar.
+  {
+    const int stats_sample_x = int(stream->get_video_area_width()) - 3;
+    stats_visible = true;
+    stream->set_stats_auto_optimizing(false);
+    settle();
+    const auto outside_pixel = adapter.pixels[(int(top) + 295) * 1280 + stats_sample_x];
+    if (outside_pixel.r != 0 || outside_pixel.g != 0 || outside_pixel.b != 0 ||
+        stream->invoke_is_local_control_area(stats_sample_x, 295)) {
+      std::cerr << "Stats panel without auto-optimizing row must stop above y=295\n";
+      return 1;
+    }
+    stream->set_stats_auto_optimizing(true);
+    settle();
+    const auto expanded_pixel = adapter.pixels[(int(top) + 295) * 1280 + stats_sample_x];
+    if (expanded_pixel.r < 240 || expanded_pixel.g < 240 || expanded_pixel.b < 240 ||
+        !stream->invoke_is_local_control_area(stats_sample_x, 295)) {
+      std::cerr << "Stats panel with auto-optimizing row must cover y=295\n";
+      return 1;
+    }
+    stream->set_stats_auto_optimizing(false);
+    stats_visible = false;
+    settle();
+  }
   // A 4:3 source in the 16:9 window produces pillarboxes.
   stream->set_has_frame(true);
   stream->set_remote_cursor_active(true);

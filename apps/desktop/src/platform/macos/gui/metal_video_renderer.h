@@ -18,6 +18,10 @@ bool ConfigureDetachedDisplayTab(void* slint_view, const std::string& label,
                                  const std::string& full_name, const std::string& fullscreen_label);
 void ToggleMacDisplayWindowFullscreen(void* slint_view);
 
+// Installs a process-wide NSWorkspaceDidWakeNotification observer on first
+// call and returns true once per macOS system wake since the previous check.
+bool ConsumeMacSystemWake();
+
 // macOS video compositor used by CrossDeck. VideoToolbox CVPixelBuffers
 // (4:2:0 NV12, 4:4:4 bi-planar, BGRA, and packed 4:4:4) are sampled directly
 // through CVMetalTextureCache / Metal; packed CPU NV12 remains a fallback for

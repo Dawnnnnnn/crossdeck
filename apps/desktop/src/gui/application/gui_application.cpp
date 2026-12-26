@@ -5992,15 +5992,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     }
     view.stutter_tracker.Dismiss(now);
     clear_banner();
-    if (action == "relay") {
-      view.window->invoke_switch_network_route(1);
-      ShowStreamActionToast(
-          view, localization::Literal("已切换至中继链路", localization_language_index_));
-    } else if (action == "repunch") {
-      view.window->invoke_restart_p2p_punch();
-      ShowStreamActionToast(
-          view, localization::Literal("正在尝试重新打洞优化连接…", localization_language_index_));
-    } else if (action == "lower_fps") {
+    if (action == "lower_fps") {
       view.window->invoke_change_video_settings(
           view.window->get_video_quality_index(), 0,
           view.window->get_adaptation_policy_index());
@@ -6675,44 +6667,6 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_close_remote_app_picker([&view] {
     view.window->set_remote_app_picker_open(false);
   });
-  stream->on_switch_network_route([this, &view](int preference) {
-    const auto props = view.session;
-    if (!props || props->closing_ || props->lan_session_ || !props->peer_ ||
-        FindRemoteSession(props->remote_id_) != props) {
-      return;
-    }
-    if (preference < MiniRtcRouteAuto ||
-        preference > MiniRtcRouteForceRelayTcpTls) {
-      LOG_WARN("Ignored invalid network route preference {} for {}", preference,
-               props->remote_id_);
-      return;
-    }
-    const auto pref = static_cast<MiniRtcRoutePreference>(preference);
-    const int ret = PeerSwitchNetworkRoute(props->peer_, pref);
-    if (ret == 0) {
-      props->net_traffic_stats_.StoreRoutePreference(pref);
-      view.window->set_stats_route_preference(preference);
-      LOG_INFO("Switched network route preference to {} for {}", preference,
-               props->remote_id_);
-    } else {
-      LOG_WARN("Failed to switch network route preference to {} for {} (ret={})",
-               preference, props->remote_id_, ret);
-    }
-  });
-  stream->on_restart_p2p_punch([this, &view] {
-    const auto props = view.session;
-    if (!props || props->closing_ || props->lan_session_ || !props->peer_ ||
-        FindRemoteSession(props->remote_id_) != props) {
-      return;
-    }
-    const int ret = PeerRestartP2pPunch(props->peer_);
-    if (ret == 0) {
-      LOG_INFO("Triggered P2P hole-punch restart for {}", props->remote_id_);
-    } else {
-      LOG_WARN("Failed to restart P2P hole-punch for {} (ret={})",
-               props->remote_id_, ret);
-    }
-  });
   stream->on_toggle_fullscreen([this, &view] {
 #if defined(__APPLE__)
     if (IsStreamWindowFullscreenTransitioning(view.window->window().appkit_view())) return;
@@ -6925,7 +6879,14 @@ void GuiApplication::Tick() {
   if (ui_) {
     ui_->session_end.Start();  // Retry a transient native-window creation failure.
     if (ui_->session_end.Ending()) exit_ = true;
-    if (ui_->session_end.ConsumeResume()) devices_.OnSystemResume();
+    if (ui_->session_end.ConsumeResume()) {
+      devices_.OnSystemResume();
+      NotifyActivePeersNetworkChanged(true);
+    }
+  }
+#elif defined(__APPLE__)
+  if (ConsumeMacSystemWake()) {
+    NotifyActivePeersNetworkChanged(true);
   }
 #endif
   if (exit_) {
@@ -9635,7 +9596,6 @@ void GuiApplication::SyncStreamLiveness(StreamView& view) {
       if (props->primary_video_expected_) RequestDisplayKeyFrame(*props, props->selected_display_);
     }
     const int silence_sec = props->stream_liveness_.SilenceSeconds(now);
-    stream->set_recovery_can_route(!props->lan_session_);
     stream->set_recovery_can_retry(true);
     stream->set_recovery_text(UiText(localization::Literal("网络波动，正在等待远端响应…", language)));
     std::string detail = localization::Literal("已等待 {0} 秒 · 正在尝试自动恢复画面", language);
@@ -12984,6 +12944,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       ? ClassifySessionConnectionMode(*props, net)
       : gui_detail::ConnectionModeKind::Unknown;
   const bool direct = connected && gui_detail::IsDirectConnectionMode(mode_kind);
+  const bool relay = connected && gui_detail::IsRelayConnectionMode(mode_kind);
   const std::string connection_mode_text =
       mode_kind == gui_detail::ConnectionModeKind::Unknown
           ? std::string("—")
@@ -13000,16 +12961,14 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         " → " + remote_endpoint;
   stream->set_stats_remote_endpoint(UiText(remote_endpoint));
   const bool is_lan_session = static_cast<bool>(session);
-  const bool route_controls_visible =
-      !is_lan_session && props->peer_ != nullptr && !props->closing_;
-  stream->set_stats_route_controls_visible(route_controls_visible);
+  const bool force_relay_mode = config_center_ && config_center_->IsForceRelay();
+  stream->set_stats_auto_optimizing(!is_lan_session && relay && !force_relay_mode);
   if (is_lan_session) {
     stream->set_stats_nat_summary(UiText(""));
     stream->set_stats_punch_summary(UiText(""));
     stream->set_stats_punch_firewall_blocked(false);
     stream->set_stats_port_mapping(UiText(""));
     stream->set_stats_degrade_summary(UiText(""));
-    stream->set_stats_route_preference(MiniRtcRouteAuto);
   } else {
     stream->set_stats_nat_summary(UiText(FormatNatSummary(net)));
     stream->set_stats_punch_summary(UiText(FormatPunchSummary(net)));
@@ -13017,7 +12976,6 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_stats_port_mapping(UiText(FormatPortMapping(net)));
     stream->set_stats_degrade_summary(
         UiText(FormatDegradeSummary(net, localization_language_index_)));
-    stream->set_stats_route_preference(static_cast<int>(net.route_preference));
   }
 
   const std::string fps_text = std::to_string(props->fps_);
@@ -21867,12 +21825,11 @@ void GuiApplication::TickInSessionReconnect(StreamView& view) {
   const int attempts = view.in_session_reconnect.Attempt();
   const int max_attempts = gui_detail::InSessionReconnectBackoff::kMaxAutoAttempts;
   const int next_sec = view.in_session_reconnect.SecondsUntilNextAttempt(now);
-  stream->set_recovery_can_route(!target.is_lan);
   stream->set_recovery_can_retry(true);
 
   if (view.in_session_reconnect.Exhausted() && !target.attempt_in_flight) {
     stream->set_recovery_text(
-        UiText(localization::Literal("自动重连暂未成功，请重试或切换链路", lang)));
+        UiText(localization::Literal("自动重连暂未成功，请重试", lang)));
     std::string detail = localization::Literal("已耗时 {0} 秒 · 点击「立即重试」继续连接", lang);
     if (const auto pos = detail.find("{0}"); pos != std::string::npos) {
       detail.replace(pos, 3, std::to_string((std::max)(1, elapsed)));
@@ -21939,39 +21896,30 @@ void GuiApplication::SyncStutterAttribution(
     }
     return text;
   };
-  const bool can_route = !props->lan_session_;
   if (diag.cause == Cause::HighPacketLoss) {
     stream->set_stutter_banner_title(
         UiText(localization::Literal("当前网络丢包较高，可能导致画面卡顿", lang)));
     stream->set_stutter_banner_detail(UiText(replace_tok(
-        localization::Literal("连续监测到丢包约 {0}%，建议切换链路或降低帧率以稳定画面。", lang),
+        localization::Literal(
+            "连续监测到丢包约 {0}%，系统正在自动优化链路，可降低帧率或切换省流弱网以稳定画面。",
+            lang),
         "{0}", std::to_string(diag.loss_percent))));
-    if (can_route && !is_relay) {
-      stream->set_stutter_primary_label(UiText(localization::Literal("切换中继", lang)));
-      stream->set_stutter_primary_action("relay");
-    } else {
-      stream->set_stutter_primary_label(UiText(localization::Literal("降为 30fps", lang)));
-      stream->set_stutter_primary_action("lower_fps");
-    }
+    stream->set_stutter_primary_label(UiText(localization::Literal("降为 30fps", lang)));
+    stream->set_stutter_primary_action("lower_fps");
     stream->set_stutter_secondary_label(UiText(localization::Literal("省流弱网", lang)));
     stream->set_stutter_secondary_action("low_bandwidth");
   } else if (diag.cause == Cause::HighRtt) {
     stream->set_stutter_banner_title(
         UiText(localization::Literal("当前网络延迟较高，操控响应可能变慢", lang)));
     stream->set_stutter_banner_detail(UiText(replace_tok(
-        localization::Literal("连续监测到网络 RTT 约 {0} ms，建议重新打洞或切换中继路线。", lang),
+        localization::Literal(
+            "连续监测到网络 RTT 约 {0} ms，系统正在自动优化链路，可降低帧率或切换省流弱网。",
+            lang),
         "{0}", std::to_string(diag.rtt_ms))));
-    if (can_route) {
-      stream->set_stutter_primary_label(UiText(localization::Literal("重新打洞", lang)));
-      stream->set_stutter_primary_action("repunch");
-      stream->set_stutter_secondary_label(UiText(localization::Literal("切换中继", lang)));
-      stream->set_stutter_secondary_action("relay");
-    } else {
-      stream->set_stutter_primary_label(UiText(localization::Literal("省流弱网", lang)));
-      stream->set_stutter_primary_action("low_bandwidth");
-      stream->set_stutter_secondary_label("");
-      stream->set_stutter_secondary_action("");
-    }
+    stream->set_stutter_primary_label(UiText(localization::Literal("降为 30fps", lang)));
+    stream->set_stutter_primary_action("lower_fps");
+    stream->set_stutter_secondary_label(UiText(localization::Literal("省流弱网", lang)));
+    stream->set_stutter_secondary_action("low_bandwidth");
   } else {
     stream->set_stutter_banner_title(
         UiText(localization::Literal("当前编解码负载较高，画面帧率偏低", lang)));

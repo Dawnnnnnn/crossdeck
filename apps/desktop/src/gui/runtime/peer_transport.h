@@ -29,8 +29,7 @@ int PeerSendSignalMessage(MiniRtcPeerPtr*, const char*, size_t);
 int PeerReconnectSignal(MiniRtcPeerPtr*);
 int PeerDisconnectPeerConnection(MiniRtcPeerPtr*, const char*, const char*);
 int PeerUpdateConnectionParams(MiniRtcPeerPtr* peer, const MiniRtcConnectionParams& params);
-int PeerSwitchNetworkRoute(MiniRtcPeerPtr* peer, MiniRtcRoutePreference preference);
-int PeerRestartP2pPunch(MiniRtcPeerPtr* peer);
+int PeerNotifyNetworkChanged(MiniRtcPeerPtr* peer, bool has_active_network);
 
 }  // namespace crossdesk
 

@@ -246,6 +246,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   void TickLan();
   void BeginShutdown();
   bool ShutdownDrained();
+  void NotifyActivePeersNetworkChanged(bool has_active_network);
   void RegisterStreams(MiniRtcPeerPtr* peer, size_t display_count);
   void ConnectLan(const std::string& address, unsigned port,
                   std::string password, bool remember_password, RemoteSession::StartMode mode);

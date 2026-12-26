@@ -1191,6 +1191,7 @@ int main() {
   stream->set_stats_fps("53");
   stream->set_stats_resolution("3024x1964");
   stream->set_stats_connection_mode("Direct");
+  stream->set_stats_auto_optimizing(true);
   stream->set_stats_visible(true);
   stream->set_fullscreen_enabled(true);
   assert(stream->get_file_transfers()->row_count() == 1);
@@ -1199,6 +1200,7 @@ int main() {
   assert(std::string(stream->get_stats_fps()) == "53");
   assert(std::string(stream->get_stats_resolution()) == "3024x1964");
   assert(std::string(stream->get_stats_connection_mode()) == "Direct");
+  assert(stream->get_stats_auto_optimizing());
   assert(stream->get_stats_visible());
   assert(stream->get_fullscreen_enabled());
 
@@ -1211,9 +1213,15 @@ int main() {
   auto &stream_strings = stream->global<crossdesk::ui::StreamStrings>();
   stream_strings.set_open_display_window("Open in separate window");
   stream_strings.set_expand_control("Expand Control Bar");
+  stream_strings.set_stats_route_auto_optimizing("Auto-optimizing direct P2P");
+  stream_strings.set_network_diag_section("Link diagnostics");
   assert(std::string(stream_strings.get_open_display_window()) == "Open in separate window");
   assert(std::string(stream_strings.get_expand_control()) ==
          "Expand Control Bar");
+  assert(std::string(stream_strings.get_stats_route_auto_optimizing()) ==
+         "Auto-optimizing direct P2P");
+  assert(std::string(stream_strings.get_network_diag_section()) ==
+         "Link diagnostics");
 
   crossdesk::ui::ControllerEntry controller;
   controller.remote_id = "123456789";

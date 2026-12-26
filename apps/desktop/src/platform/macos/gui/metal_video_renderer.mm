@@ -5519,4 +5519,33 @@ bool MacMetalVideoRenderer::CopyLatestNv12(
          0;
 }
 
+bool ConsumeMacSystemWake() {
+  static std::atomic<uint64_t> g_wake_generation{0};
+  static std::atomic<uint64_t> g_consumed_generation{0};
+  static dispatch_once_t g_wake_observer_once;
+  static id<NSObject> g_wake_observer = nil;
+  dispatch_once(&g_wake_observer_once, ^{
+    NSNotificationCenter* ws_center =
+        NSWorkspace.sharedWorkspace.notificationCenter;
+    g_wake_observer =
+        [ws_center addObserverForName:NSWorkspaceDidWakeNotification
+                               object:nil
+                                queue:nil
+                           usingBlock:^(__unused NSNotification* note) {
+                             g_wake_generation.fetch_add(
+                                 1, std::memory_order_release);
+                           }];
+  });
+  const uint64_t current = g_wake_generation.load(std::memory_order_acquire);
+  uint64_t consumed = g_consumed_generation.load(std::memory_order_relaxed);
+  while (current != consumed) {
+    if (g_consumed_generation.compare_exchange_weak(
+            consumed, current, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace crossdesk

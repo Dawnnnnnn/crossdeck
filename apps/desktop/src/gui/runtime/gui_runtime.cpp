@@ -15,6 +15,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <web_clipboard_protocol.h>
@@ -2297,6 +2298,37 @@ void GuiRuntime::HandleRecentConnections() {
     uint32_t now_time = SDL_GetTicks();
     if (now_time - recent_connection_image_save_time_ >= 50) {
       ReloadRecentConnections();
+    }
+  }
+}
+
+void GuiRuntime::NotifyActivePeersNetworkChanged(bool has_active_network) {
+  std::vector<std::shared_ptr<gui_detail::RemoteSession>> active_sessions;
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    active_sessions.reserve(remote_sessions_.size());
+    for (const auto& [_, props] : remote_sessions_) {
+      if (props && !props->closing_ && !props->lan_session_ && props->peer_) {
+        active_sessions.push_back(props);
+      }
+    }
+  }
+  std::unordered_set<MiniRtcPeerPtr*> notified;
+  for (const auto& props : active_sessions) {
+    if (!props || props->closing_ || !props->peer_) continue;
+    if (notified.insert(props->peer_).second) {
+      const int ret =
+          PeerNotifyNetworkChanged(props->peer_, has_active_network);
+      if (ret != 0) {
+        LOG_WARN("PeerNotifyNetworkChanged failed for session {} (ret={})",
+                 props->remote_id_, ret);
+      }
+    }
+  }
+  if (peer_ && !IsLocalPeer(peer_) && notified.insert(peer_).second) {
+    const int ret = PeerNotifyNetworkChanged(peer_, has_active_network);
+    if (ret != 0) {
+      LOG_WARN("PeerNotifyNetworkChanged failed for host peer (ret={})", ret);
     }
   }
 }

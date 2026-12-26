@@ -184,8 +184,6 @@ class StutterAttributionTracker {
     int loss_percent = 0;
     int display_fps = 0;
     int target_fps = 0;
-    bool can_switch_relay = false;
-    bool can_repunch = false;
   };
 
   static constexpr auto kTriggerDuration = std::chrono::seconds(5);
@@ -265,8 +263,6 @@ class StutterAttributionTracker {
           static_cast<int>(std::lround(sample.loss_rate_percent));
       active_.display_fps = sample.display_fps;
       active_.target_fps = sample.target_fps;
-      active_.can_switch_relay = !sample.is_lan && !sample.is_relay;
-      active_.can_repunch = !sample.is_lan && sample.is_relay;
     }
     return active_;
   }
