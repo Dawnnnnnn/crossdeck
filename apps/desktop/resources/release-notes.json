@@ -1,6 +1,8 @@
 {
   "zh-CN": [
-    "1.8.5-2 更新内容",
+    "1.8.5-3 更新内容",
+    "修复 macOS 远控进入全屏（Direct-to-Display 硬件直扫）或退出清理时，在已签发 drawable 后修改 CAMetalLayer.maximumDrawableCount 触发 NSInvalidArgumentException 导致程序崩溃的问题：改为图层初始化时单次配置并保留单帧在途低延迟调度，同时补齐非有限缩放/尺寸边界防护与 macOS QuartzCore 回归测试。",
+    "1.8.5-2 历史更新",
     "新增无画面原生类 SSH 远程终端（crossdeck-cli connect <id> / shell / exec）：自动按被控端系统打开原生登录终端（Linux Bash / macOS zsh·Bash / Windows ConPTY PowerShell·CMD），支持终端尺寸同步、信号透传、断连进程树回收及独立 stdout/stderr 退出码；被控端主设置页新增默认关闭的「远程终端（CLI Shell）」三档授权策略，Windows 严禁以 LocalSystem 运行。",
     "新增桌面端有画面 CLI 直连（crossdeck --connect <id|ip> 与 crossdeck-cli connect --gui）：支持跨平台安全单实例 IPC 交接唤醒桌面端直连，密码仅经 --password-fd 或环境变量传递。",
     "新增无头连接质量与打洞观测探针（crossdeck-cli probe）：零像素拷贝实时输出 NDJSON 路由、RTT、丢包、帧率、分辨率、隐私屏与锁屏状态，并支持阈值断言回归。",
@@ -187,7 +189,9 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.5-2",
+    "What’s New in 1.8.5-3",
+    "Fixed a macOS crash (NSInvalidArgumentException) when entering fullscreen Direct-to-Display scanout or cleaning up on exit, caused by mutating CAMetalLayer.maximumDrawableCount after drawables had already been vended: it is now configured once at layer initialization while preserving single-in-flight low-latency pacing, along with non-finite scale/size boundary guards and a macOS QuartzCore regression test.",
+    "Earlier in 1.8.5-2",
     "Added headless native SSH-like remote terminal (crossdeck-cli connect <id> / shell / exec): automatically launches the host’s native login shell (Linux Bash, macOS zsh/Bash, or Windows ConPTY PowerShell/CMD) with terminal resize sync, signal forwarding, process-tree cleanup on disconnect, and separate stdout/stderr with exit codes; added a 3-tier “Remote terminal (CLI Shell)” authorization policy in host main Settings (disabled by default) and strictly blocked running shells under Windows LocalSystem.",
     "Added GUI CLI direct connect for desktop (crossdeck --connect <id|ip> and crossdeck-cli connect --gui): wakes an existing desktop instance via secure cross-platform single-instance IPC handoff to start a visual session directly, accepting passwords only via --password-fd or environment variables.",
     "Added headless connection-quality and NAT-traversal probe (crossdeck-cli probe): streams live NDJSON route, RTT, packet loss, FPS, resolution, Privacy Screen, and lock-screen telemetry with zero pixel copy, supporting threshold assertions for regression checks.",
@@ -374,7 +378,9 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.5-2 更新內容",
+    "1.8.5-3 更新內容",
+    "修復 macOS 遠控進入全螢幕（Direct-to-Display 硬體直掃）或退出清理時，在已簽發 drawable 後修改 CAMetalLayer.maximumDrawableCount 觸發 NSInvalidArgumentException 導致程式崩潰的問題：改為圖層初始化時單次設定並保留單幀在途低延遲排程，同時補齊非有限縮放/尺寸邊界防護與 macOS QuartzCore 回歸測試。",
+    "1.8.5-2 歷史更新",
     "新增無畫面原生類 SSH 遠端終端機（crossdeck-cli connect <id> / shell / exec）：依被控端系統自動開啟原生登入終端（Linux Bash / macOS zsh·Bash / Windows ConPTY PowerShell·CMD），支援終端尺寸同步、訊號透傳、斷線程序樹回收及獨立 stdout/stderr 與結束碼；被控端主設定頁新增預設停用的「遠端終端機（CLI Shell）」三段授權策略，Windows 嚴禁以 LocalSystem 執行。",
     "新增桌面端有畫面 CLI 直連（crossdeck --connect <id|ip> 與 crossdeck-cli connect --gui）：支援跨平台安全單實例 IPC 交接喚醒桌面端直連，密碼僅透過 --password-fd 或環境變數傳遞。",
     "新增無頭連線品質與打洞觀測探針（crossdeck-cli probe）：零像素拷貝即時輸出 NDJSON 路由、RTT、掉包、幀率、解析度、隱私屏與鎖屏狀態，並支援門檻斷言回歸檢測。",
@@ -561,7 +567,9 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.5-2",
+    "Что нового в версии 1.8.5-3",
+    "Исправлен сбой на macOS (NSInvalidArgumentException) при переходе в полноэкранный режим Direct-to-Display или очистке при выходе из-за изменения CAMetalLayer.maximumDrawableCount после выдачи drawable: теперь свойство задаётся однократно при инициализации слоя с сохранением низколатентной однокадровой очереди, а также добавлены проверки некорректных значений масштаба/размера и регрессионный тест QuartzCore для macOS.",
+    "Ранее в 1.8.5-2",
     "Добавлен безэкранный системный удалённый терминал в стиле SSH (crossdeck-cli connect <id> / shell / exec): автоматически запускает родную оболочку хоста (Linux Bash, macOS zsh/Bash или Windows ConPTY PowerShell/CMD) с синхронизацией размера терминала, пробросом сигналов, очисткой дерева процессов при разрыве и раздельными stdout/stderr с кодом возврата; в основных настройках хоста добавлена трёхуровневая политика «Удалённый терминал (CLI Shell)» (по умолчанию отключена), а запуск под Windows LocalSystem строго запрещён.",
     "Добавлено прямое GUI-подключение из CLI для настольного клиента (crossdeck --connect <id|ip> и crossdeck-cli connect --gui): пробуждает существующий экземпляр приложения через защищённый кроссплатформенный single-instance IPC, принимая пароль только через --password-fd или переменные окружения.",
     "Добавлен безэкранный зонд качества соединения и пробития NAT (crossdeck-cli probe): без копирования пикселей в реальном времени выводит NDJSON-телеметрию маршрута, RTT, потерь пакетов, FPS, разрешения, экрана конфиденциальности и блокировки экрана с поддержкой пороговых проверок для регрессии.",
@@ -748,6 +756,8 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.5-3 の更新内容",
+    "macOS のリモート操作でフルスクリーン（Direct-to-Display 直接スキャンアウト）への移行時や終了クリーンアップ時に、drawable 発行後に CAMetalLayer.maximumDrawableCount を変更して NSInvalidArgumentException でクラッシュする問題を修正：レイヤー初期化時の1回のみ設定する方式へ変更して単一フレーム進行中の低遅延制御を維持し、非有限スケール／サイズ境界ガードと macOS QuartzCore 回帰テストを追加しました。",
     "1.8.5-2 の更新内容",
     "ヘッドレスのネイティブ SSH 風リモートターミナル（crossdeck-cli connect <id> / shell / exec）を追加：接続先 OS に応じてネイティブログインシェル（Linux Bash / macOS zsh・Bash / Windows ConPTY PowerShell・CMD）を自動起動し、端末サイズ同期・シグナル転送・切断時プロセスツリー回収・独立した stdout/stderr および終了コードに対応；ホストのメイン設定にデフォルト無効の「リモートターミナル (CLI Shell)」3 段階認可ポリシーを追加し、Windows での LocalSystem 実行を厳格に禁止。",
     "デスクトップ向け GUI 付き CLI 直接接続（crossdeck --connect <id|ip> および crossdeck-cli connect --gui）を追加：クロスプラットフォームの安全な単一インスタンス IPC 引き継ぎでデスクトップアプリを起動・接続し、パスワードは --password-fd または環境変数経由のみで受け渡し可能。",
@@ -935,7 +945,9 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.5-2 업데이트 내용",
+    "1.8.5-3 업데이트 내용",
+    "macOS 원격 제어에서 전체 화면(Direct-to-Display 직출력) 진입 또는 종료 정리 시 이미 drawable이 발급된 후 CAMetalLayer.maximumDrawableCount를 변경해 NSInvalidArgumentException으로 충돌하는 문제를 수정했습니다: 레이어 초기화 시 단 한 번만 설정하도록 변경해 단일 프레임 인플라이트 저지연 스케줄링을 유지하고, 비유한 배율/크기 경계 방어와 macOS QuartzCore 회귀 테스트를 추가했습니다.",
+    "1.8.5-2 이전 업데이트",
     "화면 없는 네이티브 SSH 방식 원격 터미널(crossdeck-cli connect <id> / shell / exec) 추가: 호스트 OS에 맞춰 기본 로그인 셸(Linux Bash / macOS zsh·Bash / Windows ConPTY PowerShell·CMD)을 자동 실행하며, 터미널 크기 동기화·시그널 전달·연결 해제 시 프로세스 트리 정리·독립 stdout/stderr 및 종료 코드를 지원합니다. 호스트 기본 설정에 기본 비활성화인 「원격 터미널 (CLI Shell)」 3단계 권한 정책을 추가했으며 Windows LocalSystem 실행을 엄격히 차단합니다.",
     "데스크톱 GUI 화면 CLI 직접 연결(crossdeck --connect <id|ip> 및 crossdeck-cli connect --gui) 추가: 안전한 크로스플랫폼 단일 인스턴스 IPC 인계로 데스크톱 앱을 깨워 바로 연결하며, 비밀번호는 --password-fd 또는 환경 변수로만 전달됩니다.",
     "헤드리스 연결 품질 및 NAT 통과 관측 프로브(crossdeck-cli probe) 추가: 픽셀 복사 없이 라우팅, RTT, 패킷 손실, FPS, 해상도, 프라이버시 스크린 및 잠금 화면 상태를 실시간 NDJSON으로 출력하고 임계값 단언 회귀 검증을 지원합니다.",
@@ -1122,7 +1134,9 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.5-2",
+    "Neuerungen in 1.8.5-3",
+    "Absturz unter macOS (NSInvalidArgumentException) beim Wechsel in den Vollbildmodus (Direct-to-Display-Scanout) oder beim Bereinigen beim Beenden behoben, der durch das Ändern von CAMetalLayer.maximumDrawableCount nach bereits ausgegebenen Drawables ausgelöst wurde: Die Eigenschaft wird nun einmalig bei der Layer-Initialisierung gesetzt, während die latenzarme Single-in-Flight-Steuerung erhalten bleibt; zusätzlich wurden Grenzprüfungen für nicht-endliche Skalierungs-/Größenwerte und ein macOS-QuartzCore-Regressionstest ergänzt.",
+    "Früher in 1.8.5-2",
     "Headless-natives SSH-ähnliches Remote-Terminal hinzugefügt (crossdeck-cli connect <id> / shell / exec): startet automatisch die native Login-Shell des Hosts (Linux Bash, macOS zsh/Bash oder Windows ConPTY PowerShell/CMD) mit Terminalgrößen-Synchronisierung, Signalweiterleitung, Prozessbaum-Bereinigung bei Trennung sowie getrenntem stdout/stderr und Exit-Code; in den Host-Haupteinstellungen wurde die standardmäßig deaktivierte dreistufige Richtlinie „Remote-Terminal (CLI Shell)“ ergänzt und die Ausführung unter Windows LocalSystem strikt unterbunden.",
     "GUI-CLI-Direktverbindung für den Desktop hinzugefügt (crossdeck --connect <id|ip> und crossdeck-cli connect --gui): weckt eine laufende Desktop-Instanz über eine sichere plattformübergreifende Single-Instance-IPC-Übergabe direkt zur Verbindung auf; Passwörter werden ausschließlich über --password-fd oder Umgebungsvariablen übergeben.",
     "Headless-Sonde für Verbindungsqualität und NAT-Traversal hinzugefügt (crossdeck-cli probe): gibt Route, RTT, Paketverlust, FPS, Auflösung, Datenschutzbildschirm- und Sperrbildschirmstatus ohne Pixelkopie live als NDJSON aus und unterstützt Schwellenwert-Assertions für Regressionstests.",
@@ -1309,7 +1323,9 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.5-2",
+    "Nouveautés de la 1.8.5-3",
+    "Correction d’un plantage sur macOS (NSInvalidArgumentException) lors du passage en plein écran (Direct-to-Display) ou du nettoyage à la fermeture, causé par la modification de CAMetalLayer.maximumDrawableCount après l’émission de drawables : la propriété est désormais configurée une seule fois à l’initialisation du calque tout en conservant l’ordonnancement basse latence à une seule image en vol, avec ajout de gardes contre les valeurs non finies d’échelle/taille et d’un test de régression QuartzCore pour macOS.",
+    "Précédemment dans 1.8.5-2",
     "Ajout d’un terminal distant natif sans affichage de type SSH (crossdeck-cli connect <id> / shell / exec) : ouvre automatiquement le shell de connexion natif de l’hôte (Linux Bash, macOS zsh/Bash ou Windows ConPTY PowerShell/CMD) avec synchronisation de taille, transmission des signaux, nettoyage de l’arborescence de processus à la déconnexion et flux stdout/stderr séparés avec code de sortie ; ajout dans les paramètres principaux de l’hôte d’une politique à 3 niveaux « Terminal distant (CLI Shell) » désactivée par défaut, avec interdiction stricte d’exécution sous Windows LocalSystem.",
     "Ajout de la connexion directe CLI avec interface graphique sur bureau (crossdeck --connect <id|ip> et crossdeck-cli connect --gui) : réveille l’instance bureau via un relais IPC mono-instance sécurisé multiplateforme, en n’acceptant les mots de passe que par --password-fd ou variables d’environnement.",
     "Ajout d’une sonde sans affichage de qualité de connexion et de traversée NAT (crossdeck-cli probe) : diffuse en temps réel en NDJSON, sans copie de pixels, la route, le RTT, la perte de paquets, les FPS, la résolution et les états d’écran de confidentialité et de verrouillage, avec assertions de seuils pour les vérifications de régression.",
@@ -1496,7 +1512,9 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.5-2",
+    "Novedades de la versión 1.8.5-3",
+    "Corregido un cierre inesperado en macOS (NSInvalidArgumentException) al entrar en pantalla completa (salida directa Direct-to-Display) o al limpiar al salir, causado por modificar CAMetalLayer.maximumDrawableCount después de haber emitido drawables: ahora se configura una única vez al inicializar la capa manteniendo el control de baja latencia con un solo fotograma en vuelo, junto con protecciones de límites para escalas/tamaños no finitos y una prueba de regresión QuartzCore para macOS.",
+    "Anteriormente en 1.8.5-2",
     "Nuevo terminal remoto nativo sin pantalla tipo SSH (crossdeck-cli connect <id> / shell / exec): inicia automáticamente el shell de inicio nativo del equipo remoto (Linux Bash, macOS zsh/Bash o Windows ConPTY PowerShell/CMD) con sincronización de tamaño, reenvío de señales, limpieza del árbol de procesos al desconectar y stdout/stderr separados con código de salida; se añade en los ajustes principales del host la política de 3 niveles «Terminal remoto (CLI Shell)» deshabilitada por defecto y se bloquea estrictamente su ejecución bajo Windows LocalSystem.",
     "Nueva conexión directa por CLI con interfaz gráfica en escritorio (crossdeck --connect <id|ip> y crossdeck-cli connect --gui): reactiva la instancia de escritorio mediante transferencia IPC segura multiplataforma de instancia única, aceptando contraseñas solo mediante --password-fd o variables de entorno.",
     "Nueva sonda sin pantalla de calidad de conexión y perforación NAT (crossdeck-cli probe): emite en tiempo real por NDJSON y sin copia de píxeles la ruta, RTT, pérdida de paquetes, FPS, resolución y estado de pantalla de privacidad y bloqueo, con aserciones de umbral para pruebas de regresión.",
@@ -1683,7 +1701,9 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.5-2",
+    "Novidades da versão 1.8.5-3",
+    "Corrigida uma falha no macOS (NSInvalidArgumentException) ao entrar em tela cheia (Direct-to-Display) ou durante a limpeza ao sair, causada pela alteração de CAMetalLayer.maximumDrawableCount após a emissão de drawables: a configuração agora ocorre uma única vez na inicialização da camada mantendo o controle de baixa latência com apenas um quadro em voo, além de adicionar proteções contra escala/tamanho não finitos e um teste de regressão QuartzCore para macOS.",
+    "Anteriormente na versão 1.8.5-2",
     "Novo terminal remoto nativo sem tela no estilo SSH (crossdeck-cli connect <id> / shell / exec): abre automaticamente o shell de login nativo do host (Linux Bash, macOS zsh/Bash ou Windows ConPTY PowerShell/CMD) com sincronização de tamanho, repasse de sinais, limpeza da árvore de processos ao desconectar e stdout/stderr separados com código de saída; adicionada nas configurações principais do host a política de 3 níveis «Terminal remoto (CLI Shell)» desativada por padrão, com bloqueio estrito da execução sob Windows LocalSystem.",
     "Nova conexão direta por CLI com interface gráfica no desktop (crossdeck --connect <id|ip> e crossdeck-cli connect --gui): aciona a instância do desktop via IPC seguro multiplataforma de instância única, aceitando senhas apenas por --password-fd ou variáveis de ambiente.",
     "Nova sonda sem tela de qualidade de conexão e travessia NAT (crossdeck-cli probe): transmite em tempo real em NDJSON, sem cópia de pixels, rota, RTT, perda de pacotes, FPS, resolução e estados da tela de privacidade e bloqueio, com asserções de limite para testes de regressão.",
@@ -1870,7 +1890,9 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.5-2 sürümündeki yenilikler",
+    "1.8.5-3 sürümündeki yenilikler",
+    "macOS’te tam ekrana (Direct-to-Display doğrudan tarama) geçerken veya çıkış temizliği sırasında drawable verildikten sonra CAMetalLayer.maximumDrawableCount değiştirilmesinin tetiklediği NSInvalidArgumentException çökmesi giderildi: ayar artık katman başlatılırken yalnızca bir kez yapılandırılıyor ve tek kare uçuş içi düşük gecikmeli akış korunuyor; ayrıca sonlu olmayan ölçek/boyut sınır korumaları ve macOS QuartzCore regresyon testi eklendi.",
+    "1.8.5-2 önceki değişiklikler",
     "Ekransız yerel SSH benzeri uzak terminal eklendi (crossdeck-cli connect <id> / shell / exec): ana bilgisayarın işletim sistemine göre yerel oturum kabuğunu otomatik başlatır (Linux Bash, macOS zsh/Bash veya Windows ConPTY PowerShell/CMD); terminal boyutu eşitleme, sinyal aktarımı, bağlantı kesildiğinde işlem ağacı temizliği ve ayrı stdout/stderr ile çıkış kodu desteği sunar; ana bilgisayar ayarlarına varsayılan olarak kapalı 3 kademeli «Uzak terminal (CLI Shell)» yetkilendirme politikası eklendi ve Windows LocalSystem altında çalıştırılması kesin olarak engellendi.",
     "Masaüstü için arayüzlü CLI doğrudan bağlantısı eklendi (crossdeck --connect <id|ip> ve crossdeck-cli connect --gui): platformlar arası güvenli tek örnekli IPC devri ile masaüstü uygulamasını uyandırıp doğrudan bağlar; parolalar yalnızca --password-fd veya ortam değişkenleri üzerinden kabul edilir.",
     "Ekransız bağlantı kalitesi ve NAT geçiş gözlem probu eklendi (crossdeck-cli probe): piksel kopyalamadan rota, RTT, paket kaybı, FPS, çözünürlük, gizlilik ekranı ve kilit ekranı durumlarını gerçek zamanlı NDJSON olarak verir ve regresyon testleri için eşik doğrulamalarını destekler.",
@@ -2057,7 +2079,9 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.5-2",
+    "מה חדש בגרסה 1.8.5-3",
+    "תוקנה קריסה ב-macOS (NSInvalidArgumentException) בעת מעבר למסך מלא (Direct-to-Display) או בניקוי ביציאה, שנגרמה משינוי CAMetalLayer.maximumDrawableCount לאחר שכבר הונפקו drawables: הערך מוגדר כעת פעם אחת בלבד באתחול השכבה תוך שמירה על תזמון השהיה נמוכה עם פריים אחד בלבד בתהליך, בנוסף להגנות גבול לערכי קנה מידה/גודל לא סופיים ולבדיקת רגרסיה של QuartzCore ב-macOS.",
+    "קודם בגרסה 1.8.5-2",
     "נוסף מסוף מרוחק מקומי דמוי-SSH ללא תצוגה (crossdeck-cli connect <id> / shell / exec): פותח אוטומטית את מעטפת ההתחברות המקומית של המארח (Linux Bash,‏ macOS zsh/Bash או Windows ConPTY PowerShell/CMD) עם סנכרון גודל מסוף, העברת אותות, ניקוי עץ תהליכים בניתוק והפרדת stdout/stderr עם קוד יציאה; נוספה בהגדרות המארח מדיניות הרשאה תלת-שלבית «מסוף מרוחק (CLI Shell)» הכבויה כברירת מחדל, עם חסימה מוחלטת של הרצה תחת Windows LocalSystem.",
     "נוסף חיבור ישיר מ-CLI עם ממשק גרפי לשולחן העבודה (crossdeck --connect <id|ip> ו-crossdeck-cli connect --gui): מעיר מופע קיים של יישום שולחן העבודה דרך מסירת IPC מאובטחת חוצת-פלטפורמות למופע יחיד, ומקבל סיסמאות רק דרך --password-fd או משתני סביבה.",
     "נוסף גשש תצפית לאיכות חיבור וחדירת NAT ללא תצוגה (crossdeck-cli probe): מזרים בזמן אמת בפורמט NDJSON ללא העתקת פיקסלים נתוני ניתוב, RTT, אובדן מנות, FPS, רזולוציה ומצב מסך הפרטיות ומסך הנעילה, עם בדיקות סף לבדיקות רגרסיה.",
@@ -2244,7 +2268,9 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.5-2",
+    "Có gì mới trong phiên bản 1.8.5-3",
+    "Khắc phục sự cố thoát đột ngột trên macOS (NSInvalidArgumentException) khi vào chế độ toàn màn hình (xuất trực tiếp Direct-to-Display) hoặc dọn dẹp khi thoát do thay đổi CAMetalLayer.maximumDrawableCount sau khi đã cấp phát drawable: nay chỉ cấu hình một lần khi khởi tạo lớp trong khi vẫn giữ điều tiết độ trễ thấp một khung hình đang xử lý, đồng thời bổ sung bảo vệ biên cho tỷ lệ/kích thước không hữu hạn và bài kiểm thử hồi quy QuartzCore cho macOS.",
+    "Trước đó trong bản 1.8.5-2",
     "Bổ sung thiết bị đầu cuối từ xa gốc kiểu SSH không cần màn hình (crossdeck-cli connect <id> / shell / exec): tự động mở shell đăng nhập gốc theo hệ điều hành máy đích (Linux Bash, macOS zsh/Bash hoặc Windows ConPTY PowerShell/CMD), hỗ trợ đồng bộ kích thước terminal, chuyển tiếp tín hiệu, thu hồi cây tiến trình khi ngắt kết nối và tách riêng stdout/stderr kèm mã thoát; thêm chính sách cấp quyền 3 mức «Thiết bị đầu cuối từ xa (CLI Shell)» (mặc định tắt) trong cài đặt chính máy đích và chặn nghiêm ngặt việc chạy dưới Windows LocalSystem.",
     "Bổ sung kết nối trực tiếp có giao diện từ CLI trên máy tính (crossdeck --connect <id|ip> và crossdeck-cli connect --gui): đánh thức phiên bản ứng dụng đang chạy qua bàn giao IPC đơn phiên bản an toàn đa nền tảng, chỉ nhận mật khẩu qua --password-fd hoặc biến môi trường.",
     "Bổ sung đầu dò quan sát chất lượng kết nối và xuyên NAT không giao diện (crossdeck-cli probe): xuất trực tiếp luồng NDJSON không sao chép điểm ảnh cho tuyến kết nối, RTT, mất gói, FPS, độ phân giải cùng trạng thái màn hình riêng tư và khóa màn hình, hỗ trợ kiểm định ngưỡng cho kiểm thử hồi quy.",
