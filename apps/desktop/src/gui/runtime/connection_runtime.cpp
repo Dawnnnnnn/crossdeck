@@ -1483,6 +1483,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         MiniRtcAddAudioStreamWithContentType(
             props->peer_, props->audio_label_.c_str(),
             MiniRtcAudioContentTypeSystemAudio);
+        MiniRtcSetAudioOutputChannels(props->peer_, kHostAudioStream, 2);
         MiniRtcSetAudioOutputChannels(
             props->peer_, props->audio_label_.c_str(), 2);
         MiniRtcAddAudioStream(props->peer_, kMicrophoneStream);

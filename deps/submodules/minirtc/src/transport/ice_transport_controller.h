@@ -27,6 +27,7 @@
 #include "audio_decoder.h"
 #include "audio_encoder.h"
 #include "audio_jitter_buffer.h"
+#include "audio_output_channel_policy.h"
 #include "bitrate_prober.h"
 #include "clock/system_clock.h"
 #include "congestion_control.h"
@@ -730,7 +731,7 @@ class IceTransportController
   std::mutex srtcp_receiver_mutex_;
 
   std::map<uint32_t, std::string> ssrc_to_name_;
-  std::map<std::string, int> audio_output_channels_;
+  AudioOutputChannelPolicy audio_output_channels_;
 
   MediaCodecConfig media_config_;
   StartingBitrates starting_bitrates_;

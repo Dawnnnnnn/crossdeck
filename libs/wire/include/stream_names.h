@@ -11,6 +11,9 @@
 
 namespace crossdesk {
 
+// Desktop hosts publish system audio on "audio"; controllers also register
+// "control_audio" for controller-originated/legacy streams.
+inline constexpr char kHostAudioStream[] = "audio";
 inline constexpr char kAudioStream[] = "control_audio";
 inline constexpr char kMicrophoneStream[] = "microphone";
 inline constexpr char kDataStream[] = "data";

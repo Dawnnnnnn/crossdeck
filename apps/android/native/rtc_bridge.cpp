@@ -1152,6 +1152,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   if (!ctrl) return false;
   MiniRtcSetDiagnosticDirectory(ctrl, (std::filesystem::path(s->log_path).parent_path() / "diagnostics").c_str());
   MiniRtcAddAudioStream(ctrl, kAudioStream);
+  MiniRtcSetAudioOutputChannels(ctrl, kHostAudioStream, 2);
   MiniRtcSetAudioOutputChannels(ctrl, kAudioStream, 2);
   MiniRtcAddAudioStream(ctrl, kMicrophoneStream);
   MiniRtcAddDataStream(ctrl, kDataStream, false);

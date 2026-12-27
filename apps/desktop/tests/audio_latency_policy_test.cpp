@@ -1,9 +1,15 @@
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "audio_jitter_buffer.h"
@@ -1350,6 +1356,153 @@ bool TestWasapiPcmConverter() {
   return ok;
 }
 
+bool TestDesktopStereoStreamNameContracts() {
+  bool ok = true;
+  auto read_text = [](const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  auto strip_comments = [](const std::string& src) -> std::string {
+    std::string out;
+    out.reserve(src.size());
+    for (size_t i = 0; i < src.size();) {
+      if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+        while (i < src.size() && src[i] != '\n') ++i;
+      } else if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*') {
+        i += 2;
+        while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+        i = std::min(src.size(), i + 2);
+      } else {
+        out.push_back(src[i++]);
+      }
+    }
+    return out;
+  };
+  auto trim = [](std::string s) -> std::string {
+    auto is_ws = [](unsigned char c) { return std::isspace(c) != 0; };
+    while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
+    return s;
+  };
+  auto extract_set_channel_calls = [&](const std::string& raw) {
+    const std::string src = strip_comments(raw);
+    std::vector<std::pair<std::string, std::string>> calls;
+    const std::string needle = "MiniRtcSetAudioOutputChannels(";
+    size_t pos = 0;
+    while ((pos = src.find(needle, pos)) != std::string::npos) {
+      size_t start = pos + needle.size();
+      int depth = 1;
+      size_t end = start;
+      while (end < src.size() && depth > 0) {
+        if (src[end] == '(') ++depth;
+        else if (src[end] == ')') --depth;
+        ++end;
+      }
+      if (depth != 0) break;
+      const std::string args_str = src.substr(start, end - start - 1);
+      std::vector<std::string> parts;
+      size_t seg_start = 0;
+      int paren = 0;
+      for (size_t i = 0; i <= args_str.size(); ++i) {
+        if (i < args_str.size() && args_str[i] == '(') ++paren;
+        else if (i < args_str.size() && args_str[i] == ')') --paren;
+        else if (i == args_str.size() || (args_str[i] == ',' && paren == 0)) {
+          parts.push_back(trim(args_str.substr(seg_start, i - seg_start)));
+          seg_start = i + 1;
+        }
+      }
+      if (parts.size() == 3) {
+        calls.emplace_back(parts[1], parts[2]);
+      }
+      pos = end;
+    }
+    return calls;
+  };
+
+  const auto desktop_root =
+      std::filesystem::path(__FILE__).parent_path().parent_path();
+  const auto repo_root = desktop_root.parent_path().parent_path();
+
+  const std::string stream_names =
+      read_text(repo_root / "libs/wire/include/stream_names.h");
+  ok &= Expect(stream_names.find("kHostAudioStream[] = \"audio\"") !=
+                   std::string::npos,
+               "stream_names.h must define kHostAudioStream = \"audio\"");
+  ok &= Expect(stream_names.find("kAudioStream[] = \"control_audio\"") !=
+                   std::string::npos,
+               "stream_names.h must preserve kAudioStream = \"control_audio\"");
+  ok &= Expect(stream_names.find("kMicrophoneStream[] = \"microphone\"") !=
+                   std::string::npos,
+               "stream_names.h must preserve kMicrophoneStream = \"microphone\"");
+
+  const std::string runtime_state =
+      read_text(desktop_root / "src/gui/runtime/runtime_state.h");
+  ok &= Expect(runtime_state.find("std::string audio_label_ = kHostAudioStream;") !=
+                   std::string::npos,
+               "runtime_state.h must bind host audio_label_ to kHostAudioStream");
+
+  const std::string remote_session =
+      read_text(desktop_root / "src/gui/runtime/remote_session.h");
+  ok &= Expect(remote_session.find("std::string audio_label_ = kAudioStream;") !=
+                   std::string::npos,
+               "remote_session.h must keep viewer audio_label_ bound to kAudioStream");
+
+  // Cloud ID viewer (connection_runtime.cpp): must set 2ch on BOTH kHostAudioStream
+  // and kAudioStream (via props->audio_label_.c_str() or kAudioStream), never microphone.
+  const auto conn_calls = extract_set_channel_calls(
+      read_text(desktop_root / "src/gui/runtime/connection_runtime.cpp"));
+  bool conn_host_2ch = false;
+  bool conn_ctrl_2ch = false;
+  bool conn_mic_2ch = false;
+  for (const auto& [stream_arg, ch_arg] : conn_calls) {
+    if (stream_arg == "kHostAudioStream" && ch_arg == "2") conn_host_2ch = true;
+    if ((stream_arg == "kAudioStream" ||
+         stream_arg == "props->audio_label_.c_str()") &&
+        ch_arg == "2") {
+      conn_ctrl_2ch = true;
+    }
+    if (stream_arg.find("kMicrophoneStream") != std::string::npos && ch_arg == "2") {
+      conn_mic_2ch = true;
+    }
+  }
+  ok &= Expect(conn_host_2ch,
+               "connection_runtime.cpp must configure 2ch for kHostAudioStream");
+  ok &= Expect(conn_ctrl_2ch,
+               "connection_runtime.cpp must configure 2ch for kAudioStream/props->audio_label_");
+  ok &= Expect(!conn_mic_2ch,
+               "connection_runtime.cpp must never configure 2ch for kMicrophoneStream");
+
+  // LAN peer (lan_runtime.cpp): must set 2ch on BOTH kHostAudioStream
+  // (via audio_label_.c_str() or kHostAudioStream) and kAudioStream, never microphone.
+  const auto lan_calls = extract_set_channel_calls(
+      read_text(desktop_root / "src/gui/runtime/lan_runtime.cpp"));
+  bool lan_host_2ch = false;
+  bool lan_ctrl_2ch = false;
+  bool lan_mic_2ch = false;
+  for (const auto& [stream_arg, ch_arg] : lan_calls) {
+    if ((stream_arg == "kHostAudioStream" ||
+         stream_arg == "audio_label_.c_str()") &&
+        ch_arg == "2") {
+      lan_host_2ch = true;
+    }
+    if (stream_arg == "kAudioStream" && ch_arg == "2") lan_ctrl_2ch = true;
+    if (stream_arg.find("kMicrophoneStream") != std::string::npos && ch_arg == "2") {
+      lan_mic_2ch = true;
+    }
+  }
+  ok &= Expect(lan_host_2ch,
+               "lan_runtime.cpp must configure 2ch for kHostAudioStream/audio_label_");
+  ok &= Expect(lan_ctrl_2ch,
+               "lan_runtime.cpp must configure 2ch for kAudioStream");
+  ok &= Expect(!lan_mic_2ch,
+               "lan_runtime.cpp must never configure 2ch for kMicrophoneStream");
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1364,6 +1517,7 @@ int main() {
   ok &= TestAudioJitterBufferFastDecay();
   ok &= TestAudioJitterBufferReorderRedPlcAndAge();
   ok &= TestWasapiPcmConverter();
+  ok &= TestDesktopStereoStreamNameContracts();
   if (!ok) {
     std::cerr << "audio_latency_policy_test FAILED\n";
     return 1;

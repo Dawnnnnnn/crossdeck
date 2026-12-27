@@ -89,7 +89,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             g++ ccache meson ninja-build pkg-config patch \
             libglib2.0-dev libssl-dev libspdlog-dev libfmt-dev \
-            nlohmann-json3-dev libasio-dev
+            libopus-dev nlohmann-json3-dev libasio-dev
 
       - name: Restore patched ABI=5 libnice cache
         id: libnice-cache

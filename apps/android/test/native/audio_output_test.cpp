@@ -1,11 +1,18 @@
 #define CROSSDESK_AUDIO_OUTPUT_NO_DLSYM
 #include "audio_output.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Mock AAudio implementation for deterministic host unit testing.
@@ -366,6 +373,93 @@ int main() {
     output.RenderFrames(rendered.data(), 480);
     assert(rendered[0] == 7777 && rendered[959] == 7777);
     output.Stop();
+  }
+
+  // 7. Source contract guard: Android rtc_bridge.cpp must request 2ch output for
+  //    both kHostAudioStream ("audio") and kAudioStream ("control_audio"), and
+  //    never for kMicrophoneStream ("microphone").
+  {
+    auto read_text = [](const std::filesystem::path& path) -> std::string {
+      std::ifstream in(path, std::ios::binary);
+      if (!in.good()) return {};
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      return ss.str();
+    };
+    auto strip_comments = [](const std::string& src) -> std::string {
+      std::string out;
+      out.reserve(src.size());
+      for (size_t i = 0; i < src.size();) {
+        if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+          while (i < src.size() && src[i] != '\n') ++i;
+        } else if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*') {
+          i += 2;
+          while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+          i = std::min(src.size(), i + 2);
+        } else {
+          out.push_back(src[i++]);
+        }
+      }
+      return out;
+    };
+    auto trim = [](std::string s) -> std::string {
+      auto is_ws = [](unsigned char c) { return std::isspace(c) != 0; };
+      while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+      while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
+      return s;
+    };
+
+    const auto android_root =
+        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    const auto repo_root = android_root.parent_path().parent_path();
+
+    const std::string stream_names =
+        read_text(repo_root / "libs/wire/include/stream_names.h");
+    assert(stream_names.find("kHostAudioStream[] = \"audio\"") != std::string::npos);
+
+    const std::string bridge_src =
+        strip_comments(read_text(android_root / "native/rtc_bridge.cpp"));
+    assert(!bridge_src.empty());
+
+    bool has_host_2ch = false;
+    bool has_ctrl_2ch = false;
+    bool has_mic_2ch = false;
+    const std::string needle = "MiniRtcSetAudioOutputChannels(";
+    size_t pos = 0;
+    while ((pos = bridge_src.find(needle, pos)) != std::string::npos) {
+      size_t start = pos + needle.size();
+      int depth = 1;
+      size_t end = start;
+      while (end < bridge_src.size() && depth > 0) {
+        if (bridge_src[end] == '(') ++depth;
+        else if (bridge_src[end] == ')') --depth;
+        ++end;
+      }
+      assert(depth == 0);
+      const std::string args_str = bridge_src.substr(start, end - start - 1);
+      std::vector<std::string> parts;
+      size_t seg_start = 0;
+      int paren = 0;
+      for (size_t i = 0; i <= args_str.size(); ++i) {
+        if (i < args_str.size() && args_str[i] == '(') ++paren;
+        else if (i < args_str.size() && args_str[i] == ')') --paren;
+        else if (i == args_str.size() || (args_str[i] == ',' && paren == 0)) {
+          parts.push_back(trim(args_str.substr(seg_start, i - seg_start)));
+          seg_start = i + 1;
+        }
+      }
+      if (parts.size() == 3) {
+        if (parts[1] == "kHostAudioStream" && parts[2] == "2") has_host_2ch = true;
+        if (parts[1] == "kAudioStream" && parts[2] == "2") has_ctrl_2ch = true;
+        if (parts[1].find("kMicrophoneStream") != std::string::npos && parts[2] == "2") {
+          has_mic_2ch = true;
+        }
+      }
+      pos = end;
+    }
+    assert(has_host_2ch);
+    assert(has_ctrl_2ch);
+    assert(!has_mic_2ch);
   }
 
   return 0;

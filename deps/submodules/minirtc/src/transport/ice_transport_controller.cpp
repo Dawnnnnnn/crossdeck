@@ -5006,12 +5006,7 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
 
 int IceTransportController::OutputChannelsForStreamLocked(
     const std::string& channel_name) const {
-  auto it = audio_output_channels_.find(channel_name);
-  if (it != audio_output_channels_.end() &&
-      (it->second == 1 || it->second == 2)) {
-    return it->second;
-  }
-  return 1;
+  return audio_output_channels_.Resolve(channel_name);
 }
 
 int IceTransportController::SetAudioOutputChannels(
@@ -5023,7 +5018,9 @@ int IceTransportController::SetAudioOutputChannels(
   bool needs_rebuild = false;
   {
     std::unique_lock lock(stream_receivers_mutex_);
-    audio_output_channels_[channel_name] = channels;
+    if (audio_output_channels_.Set(channel_name, channels) != 0) {
+      return -1;
+    }
     auto it = stream_receivers_.find(channel_name);
     if (it != stream_receivers_.end() && it->second &&
         it->second->type == StreamType::kAudio && it->second->codec) {
@@ -5069,7 +5066,6 @@ int IceTransportController::ConfigureStreamCodecs(
   video_codec_hardware_ = hardware_acceleration;
   video_codec_configured_ = true;
   bool audio_sender_init_first_time = true;
-  bool audio_receiver_init_first_time = true;
 
   {
     std::unique_lock lock(stream_senders_mutex_);
@@ -5119,11 +5115,9 @@ int IceTransportController::ConfigureStreamCodecs(
         context->audio_jitter_buffer->SetLowLatencyMode(
             IsLowLatencyDirectPath());
       }
-      if (audio_receiver_init_first_time) {
-        LOG_INFO("Create audio decoder [{}] finish",
-                 context->codec->GetDecoderName());
-        audio_receiver_init_first_time = false;
-      }
+      LOG_INFO("Create audio decoder [{}] for channel [{}] ({}ch)",
+               context->codec->GetDecoderName(), channel_name,
+               output_channels);
     }
   }
 

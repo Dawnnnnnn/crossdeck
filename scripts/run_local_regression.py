@@ -621,6 +621,45 @@ def run_turn_policy_test(ctx: BuildContext) -> CaseResult:
 # =============================================================================
 
 
+def run_audio_e2e_stereo_test(ctx: BuildContext) -> CaseResult:
+    t0 = time.monotonic()
+    try:
+        opus_cflags, opus_libs = ctx.pkg_config(("opus",))
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        return CaseResult(
+            "audio_e2e_stereo_test",
+            "qos",
+            "FAIL",
+            time.monotonic() - t0,
+            "pkg-config opus unavailable (install libopus-dev)",
+            str(exc),
+        )
+    flags = [
+        *ctx.qos_common_flags(),
+        *opus_cflags,
+        f"-I{WIRE_DIR / 'include'}",
+        f"-I{DESKTOP_DIR / 'src'}",
+        f"-I{DESKTOP_DIR / 'src/gui'}",
+    ]
+    sources = [
+        MINIRTC_DIR / "tests/audio_e2e_stereo_test.cpp",
+        MINIRTC_DIR / "src/media/audio/encode/audio_encoder.cpp",
+        MINIRTC_DIR / "src/media/audio/decode/audio_decoder.cpp",
+        MINIRTC_DIR / "src/rtp/rtp_packet/rtp_packet.cpp",
+        MINIRTC_DIR / "src/frame/video_frame.cpp",
+        MINIRTC_DIR / "src/frame/native_nv12_frame.cpp",
+        MINIRTC_DIR / "src/log/log.cpp",
+    ]
+    return ctx.build_and_run_cpp(
+        name="audio_e2e_stereo_test",
+        suite="qos",
+        sources=sources,
+        cflags=flags,
+        ldflags=[*opus_libs, "-lspdlog", "-lfmt", "-lpthread"],
+        timeout=90,
+    )
+
+
 def run_qos_low_latency_test(ctx: BuildContext) -> CaseResult:
     t0 = time.monotonic()
     ok, qos_lib, err = ctx.ensure_qos_lib()
@@ -2150,6 +2189,13 @@ def build_registry() -> List[TestCase]:
                 suite="qos",
                 description="QoS/GCC/ALR/CCFB low-latency suite",
                 runner=run_qos_low_latency_test,
+            ),
+            TestCase(
+                name="audio_e2e_stereo_test",
+                suite="qos",
+                also_in=("video",),
+                description="Real libopus 2ch stereo E2E waveform, RED/JB/ring underrun & 1ch isolation",
+                runner=run_audio_e2e_stereo_test,
             ),
             TestCase(
                 name="lan_low_latency_pacer_test",
