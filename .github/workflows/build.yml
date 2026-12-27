@@ -1569,6 +1569,26 @@ jobs:
                   os.vrunv(cxx, args)
               end)
 
+              -- 4) macos_metal_layer_mode_test (real QuartzCore CAMetalLayer post-nextDrawable DirectScanout & detach)
+              run_build("macos_metal_layer_mode_test", function ()
+                  local args = {
+                      "-std=c++17", "-O2", "-ObjC++", "-fobjc-arc",
+                      "-Wall", "-Wextra",
+                      "-mmacosx-version-min=" .. minver,
+                      "-I" .. path.join(root, "apps/desktop/src"),
+                      path.join(root, "apps/desktop/tests/macos_metal_layer_mode_test.mm"),
+                      "-framework", "Metal",
+                      "-framework", "QuartzCore",
+                      "-framework", "AppKit",
+                      "-framework", "CoreGraphics",
+                      "-framework", "CoreFoundation",
+                      "-framework", "Foundation",
+                      "-lobjc",
+                      "-o", path.join(out_dir, "macos_metal_layer_mode_test"),
+                  }
+                  os.vrunv(cxx, args)
+              end)
+
               if #build_failures > 0 then
                   raise("macOS native test compilation failed for: " .. table.concat(build_failures, ", "))
               end
@@ -1601,6 +1621,7 @@ jobs:
           run_macos_test version_checker_test
           run_macos_test mac_unlock_test
           run_macos_test desktop_security_hardening_test
+          run_macos_test macos_metal_layer_mode_test
 
           echo "=== Running readonly_cwd_caps_smoke (0555 CWD) ==="
           CAPS_OUT=""

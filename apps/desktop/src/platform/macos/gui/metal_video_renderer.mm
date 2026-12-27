@@ -1,5 +1,6 @@
 #include "platform/macos/gui/metal_video_renderer.h"
 #include "platform/macos/gui/metal_display_link_policy.h"
+#include "platform/macos/gui/metal_layer_policy.h"
 #include "platform/macos/gui/video_frame_scheduler.h"
 #include "platform/macos/gui/window_colors.h"
 
@@ -588,8 +589,8 @@ CrossDeskControlHandlePlacement ComputeMacControlHandlePlacement(
       overlay.scale_factor > 0.01f
           ? static_cast<CGFloat>(overlay.scale_factor)
           : backing_scale;
-  const CGFloat scale =
-      (std::max)(static_cast<CGFloat>(1.0), raw_scale);
+  const CGFloat scale = static_cast<CGFloat>(
+      crossdesk::SanitizeMetalContentsScale(static_cast<double>(raw_scale)));
 
   const CGFloat h_left = static_cast<CGFloat>(overlay.x) / scale;
   const CGFloat h_top = static_cast<CGFloat>(overlay.y) / scale;
@@ -1956,33 +1957,6 @@ void OnGpuCompleted(const std::shared_ptr<SharedFrameState>& frames,
 }
 
 const void* const kRenderQueueSpecificKey = &kRenderQueueSpecificKey;
-constexpr NSUInteger kWindowedMaximumDrawableCount = 3;
-constexpr NSUInteger kDirectScanoutMaximumDrawableCount = 2;
-
-void ApplyMetalLayerModeOnRenderQueue(CAMetalLayer* layer, bool direct_scanout,
-                                      double contents_scale) {
-  if (layer == nil) return;
-  const BOOL desired_sync = direct_scanout ? NO : YES;
-  const NSUInteger desired_drawables =
-      direct_scanout ? kDirectScanoutMaximumDrawableCount
-                     : kWindowedMaximumDrawableCount;
-  const CGFloat desired_scale =
-      std::max<CGFloat>(1.0, static_cast<CGFloat>(contents_scale));
-  const bool needs_update =
-      (layer.opaque != YES) || (layer.framebufferOnly != YES) ||
-      (layer.displaySyncEnabled != desired_sync) ||
-      (layer.maximumDrawableCount != desired_drawables) ||
-      (layer.contentsScale != desired_scale);
-  if (!needs_update) return;
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  layer.opaque = YES;
-  layer.framebufferOnly = YES;
-  layer.maximumDrawableCount = desired_drawables;
-  layer.displaySyncEnabled = desired_sync;
-  layer.contentsScale = desired_scale;
-  [CATransaction commit];
-}
 
 void DispatchLayerConfigSync(const std::shared_ptr<SharedFrameState>& frames) {
   if (!frames || frames->render_queue == nil) return;
@@ -2105,10 +2079,11 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     }
   }
 
-  // Apply DirectScanout / VSync / drawable count / contentsScale strictly on
-  // render_queue so CAMetalLayer is never mutated concurrently from main thread.
-  // Even on early_return, apply pending layer transitions (e.g., restoring
-  // VSync when exiting DirectScanout).
+  // Apply DirectScanout / VSync / contentsScale strictly on render_queue so
+  // CAMetalLayer is never mutated concurrently from the main thread (never
+  // touch maximumDrawableCount after initial layer creation). Even on
+  // early_return, apply pending layer transitions (e.g., restoring VSync when
+  // exiting DirectScanout).
   if (early_return) {
     if (sync_layer_mode) {
       ApplyMetalLayerModeOnRenderQueue(layer, desired_direct_scanout,
@@ -2170,9 +2145,8 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
   // onto a Retina panel) when windowed, hovering UI controls, or exiting
   // DirectScanout, while preserving 1:1 physical alignment for DirectScanout
   // and Integer / Original scaling modes.
-  const CGSize physical_drawable_size = CGSizeMake(
-      std::max<CGFloat>(1.0, std::round(raster_width)),
-      std::max<CGFloat>(1.0, std::round(raster_height)));
+  const CGSize physical_drawable_size =
+      SanitizeMetalDrawableSize(raster_width, raster_height);
   const bool size_changed =
       !CGSizeEqualToSize(layer.drawableSize, physical_drawable_size);
   if (size_changed) {
@@ -3626,9 +3600,8 @@ struct MacMetalVideoRenderer::Impl {
               ? [parent convertRectToScreen:
                     [content convertRect:content.bounds toView:nil]]
               : parent.frame;
-      const CGFloat backing_scale = (std::max)(
-          static_cast<CGFloat>(1.0),
-          static_cast<CGFloat>(parent.backingScaleFactor));
+      const CGFloat backing_scale = static_cast<CGFloat>(
+          SanitizeMetalContentsScale(static_cast<double>(parent.backingScaleFactor)));
       const CrossDeskControlHandlePlacement placement =
           ComputeMacControlHandlePlacement(anchor_screen, overlay,
                                            backing_scale);
@@ -4089,19 +4062,8 @@ struct MacMetalVideoRenderer::Impl {
         [frame_view layoutSubtreeIfNeeded];
       }
       if (metal_layer != nil) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        metal_layer.displaySyncEnabled = YES;
-        metal_layer.maximumDrawableCount = kWindowedMaximumDrawableCount;
-        metal_layer.presentsWithTransaction = NO;
-        if (@available(macOS 10.11, *)) {
-          metal_layer.wantsExtendedDynamicRangeContent = NO;
-        }
-        if (frames && frames->srgb_colorspace != nullptr) {
-          metal_layer.colorspace = frames->srgb_colorspace;
-        }
-        [CATransaction commit];
+        ResetMetalLayerForDetach(
+            metal_layer, frames ? frames->srgb_colorspace : nullptr);
       }
       video_top = nil;
       video_view = nil;
@@ -4264,10 +4226,10 @@ struct MacMetalVideoRenderer::Impl {
       LOG_INFO("macOS Metal Direct-to-Display scanout disabled");
     }
     [CATransaction commit];
-    // Defer CAMetalLayer displaySyncEnabled / maximumDrawableCount transitions
-    // to render_queue so CAMetalLayer is never mutated concurrently from the
-    // main thread; exiting DirectScanout symmetrically restores VSync and
-    // regular triple-buffering.
+    // Defer CAMetalLayer displaySyncEnabled transitions to render_queue so
+    // CAMetalLayer is never mutated concurrently from the main thread; exiting
+    // DirectScanout symmetrically restores VSync while keeping
+    // maximumDrawableCount immutable after creation.
     if (frames) {
       bool should_sync = false;
       std::shared_ptr<MacMetalDisplayLinkScheduler> display_link;
@@ -4336,11 +4298,10 @@ struct MacMetalVideoRenderer::Impl {
     geometry_dirty |= ApplyDirectScanoutOnMainThread(want_direct_scanout);
     geometry_dirty |= RestoreVideoViewOrder();
 
-    const CGFloat scale = (std::max)(
-        static_cast<CGFloat>(1.0),
-        static_cast<CGFloat>(slint_view.window
-                                 ? slint_view.window.backingScaleFactor
-                                 : 1.0));
+    const CGFloat scale = static_cast<CGFloat>(SanitizeMetalContentsScale(
+        slint_view.window
+            ? static_cast<double>(slint_view.window.backingScaleFactor)
+            : 1.0));
 
     bool hdr_capable = false;
     float edr_headroom = 1.0f;
@@ -5100,22 +5061,16 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         [[CrossDeskMetalVideoView alloc] initWithFrame:requested_view.frame];
     impl_->video_view.translatesAutoresizingMaskIntoConstraints = NO;
     impl_->metal_layer = impl_->video_view.surface;
-    impl_->metal_layer.device = impl_->device;
-    impl_->metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    impl_->metal_layer.framebufferOnly = YES;
-    impl_->metal_layer.opaque = YES;
+    const CGFloat initial_scale = static_cast<CGFloat>(
+        SanitizeMetalContentsScale(static_cast<double>(window.backingScaleFactor)));
+    // Fix maximumDrawableCount strictly once before any drawable is vended
+    // (QuartzCore raises NSInvalidArgumentException if mutated after
+    // -nextDrawable). Application-level single-in-flight pacing bounds queuing
+    // delay to <=1 frame while avoiding WindowServer compositor stalls.
+    ConfigureInitialMetalLayer(
+        impl_->metal_layer, impl_->device, static_cast<double>(initial_scale),
+        impl_->frames ? impl_->frames->srgb_colorspace : nullptr);
     impl_->metal_layer.backgroundColor = NSColor.blackColor.CGColor;
-    // Start in regular windowed presentation mode (VSync enabled, standard
-    // triple buffering). DirectScanout switches to displaySyncEnabled=NO and
-    // maximumDrawableCount=2 and restores these symmetrically on exit.
-    impl_->metal_layer.maximumDrawableCount = kWindowedMaximumDrawableCount;
-    impl_->metal_layer.displaySyncEnabled = YES;
-    impl_->metal_layer.allowsNextDrawableTimeout = YES;
-    impl_->metal_layer.presentsWithTransaction = NO;
-    impl_->metal_layer.contentsGravity = kCAGravityResize;
-    const CGFloat initial_scale = std::max<CGFloat>(
-        1.0, window.backingScaleFactor);
-    impl_->metal_layer.contentsScale = initial_scale;
 
     NSView* video = impl_->video_view;
     if (main_window) {

@@ -884,6 +884,20 @@ def run_mac_privacy_sck_policy_test(ctx: BuildContext) -> CaseResult:
     )
 
 
+def run_macos_metal_layer_policy_test(ctx: BuildContext) -> CaseResult:
+    return ctx.build_and_run_cpp(
+        name="macos_metal_layer_policy_test",
+        suite="video",
+        sources=[DESKTOP_DIR / "tests/macos_metal_layer_policy_test.cpp"],
+        cflags=[
+            "-std=c++17",
+            "-O2",
+            f"-I{DESKTOP_DIR / 'src'}",
+        ],
+        run_in_repo_root=True,
+    )
+
+
 def run_mac_remote_app_popup_test(ctx: BuildContext) -> CaseResult:
     return ctx.build_and_run_cpp(
         name="mac_remote_app_popup_test",
@@ -2187,6 +2201,7 @@ def build_registry() -> List[TestCase]:
             TestCase("wgc_window_family_compositor_test", "video", "WGC window family compositor", run_wgc_window_family_compositor_test),
             TestCase("crossdeck_vda_backend_test", "video", "CrossDeck VDA backend policy", run_crossdeck_vda_backend_test),
             TestCase("mac_privacy_sck_policy_test", "video", "macOS privacy & SCK capture policy", run_mac_privacy_sck_policy_test),
+            TestCase("macos_metal_layer_policy_test", "video", "macOS Metal layer immutability & scale policy", run_macos_metal_layer_policy_test),
             TestCase("mac_remote_app_popup_test", "video", "macOS remote app popup capture", run_mac_remote_app_popup_test),
             TestCase("video_callback_lifetime_test", "video", "Video callback lifetime safety", run_video_callback_lifetime_test),
             TestCase("cursor_position_test", "video", "Cursor & display geometry", run_cursor_position_test),
