@@ -15,6 +15,120 @@
 
 namespace crossdesk {
 
+// Transport-status mirror independent of MiniRTC headers so connection-phase
+// classification remains pure and unit-testable without transport dependencies.
+enum class HomeRemoteUpdateTransportStatus {
+  Connecting = 0,
+  Connected,
+  Gathering,
+  Disconnected,
+  Failed,
+  Closed,
+  IncorrectPassword,
+  NoSuchTransmissionId,
+  RemoteUnavailable,
+  ProxyRelayUnavailable,
+};
+
+enum class HomeRemoteUpdateConnectionPhase {
+  Connected = 0,
+  Connecting,
+  TerminalFailure,
+};
+
+struct HomeRemoteUpdateConnectionState {
+  bool session_exists = false;
+  bool closing = false;
+  bool established = false;
+  bool pending_cleanup = false;
+  bool lan_connecting = false;
+  bool auth_in_progress = false;
+  int64_t elapsed_ms = 0;
+  int64_t handshake_elapsed_ms = 0;
+  HomeRemoteUpdateTransportStatus status =
+      HomeRemoteUpdateTransportStatus::Closed;
+};
+
+inline constexpr int64_t kHomeRemoteUpdateConnectGraceMs = 300;
+inline constexpr int64_t kHomeRemoteUpdateHandshakeTimeoutMs = 15000;
+inline constexpr int64_t kHomeRemoteUpdateConnectTimeoutMs = 45000;
+
+inline HomeRemoteUpdateConnectionPhase ClassifyHomeRemoteUpdateConnection(
+    const HomeRemoteUpdateConnectionState& state) noexcept {
+  // 1. Healthy established connection.
+  if (state.session_exists && !state.closing && state.established &&
+      state.status == HomeRemoteUpdateTransportStatus::Connected) {
+    return HomeRemoteUpdateConnectionPhase::Connected;
+  }
+
+  // 2. Active teardown/reconnect handoff or LAN handshake still in flight.
+  if (state.pending_cleanup || state.lan_connecting) {
+    return state.elapsed_ms > kHomeRemoteUpdateConnectTimeoutMs
+               ? HomeRemoteUpdateConnectionPhase::TerminalFailure
+               : HomeRemoteUpdateConnectionPhase::Connecting;
+  }
+
+  // 3. No session object remains (and no pending cleanup / LAN handshake).
+  if (!state.session_exists) {
+    return HomeRemoteUpdateConnectionPhase::TerminalFailure;
+  }
+
+  // 4. Explicit close without pending reconnect or LAN handoff.
+  if (state.closing) {
+    return state.elapsed_ms <= kHomeRemoteUpdateConnectGraceMs
+               ? HomeRemoteUpdateConnectionPhase::Connecting
+               : HomeRemoteUpdateConnectionPhase::TerminalFailure;
+  }
+
+  // 5. Interactive password prompt, throttle cooldown, or rejoin validation
+  //    in flight: never fail on stale IncorrectPassword while auth is active.
+  if (state.auth_in_progress) {
+    return state.elapsed_ms > kHomeRemoteUpdateConnectTimeoutMs
+               ? HomeRemoteUpdateConnectionPhase::TerminalFailure
+               : HomeRemoteUpdateConnectionPhase::Connecting;
+  }
+
+  // 6. Bounded overall connection timeout so stalled negotiations never spin
+  //    indefinitely.
+  if (state.elapsed_ms > kHomeRemoteUpdateConnectTimeoutMs) {
+    return HomeRemoteUpdateConnectionPhase::TerminalFailure;
+  }
+
+  // 7. ICE/DTLS is connected while host_info handshake finalization is still
+  //    in flight: never treat Connected as an immediate failure, but enforce
+  //    a bounded handshake timeout if finalization stalls.
+  if (state.status == HomeRemoteUpdateTransportStatus::Connected) {
+    return state.handshake_elapsed_ms > kHomeRemoteUpdateHandshakeTimeoutMs
+               ? HomeRemoteUpdateConnectionPhase::TerminalFailure
+               : HomeRemoteUpdateConnectionPhase::Connecting;
+  }
+
+  // 8. Transport is still negotiating (bounded by step 6 overall timeout).
+  if (state.status == HomeRemoteUpdateTransportStatus::Connecting ||
+      state.status == HomeRemoteUpdateTransportStatus::Gathering) {
+    return HomeRemoteUpdateConnectionPhase::Connecting;
+  }
+
+  // 9. Short startup grace window before surfacing transient transport states.
+  if (state.elapsed_ms <= kHomeRemoteUpdateConnectGraceMs) {
+    return HomeRemoteUpdateConnectionPhase::Connecting;
+  }
+
+  // 10. True terminal disconnect / failure statuses.
+  return HomeRemoteUpdateConnectionPhase::TerminalFailure;
+}
+
+inline HomeRemoteUpdateTransportStatus NormalizeHomeRemoteUpdateFailureStatus(
+    HomeRemoteUpdateTransportStatus status, bool closing) noexcept {
+  if (status == HomeRemoteUpdateTransportStatus::Connected ||
+      status == HomeRemoteUpdateTransportStatus::Connecting ||
+      status == HomeRemoteUpdateTransportStatus::Gathering) {
+    return closing ? HomeRemoteUpdateTransportStatus::Closed
+                   : HomeRemoteUpdateTransportStatus::Failed;
+  }
+  return status;
+}
+
 // Tracks controller-side automatic backoff reconnect while a remote host is
 // applying an upgrade and restarting. Keeps reconnect policy pure and testable
 // independent of Slint or MiniRTC transport state.

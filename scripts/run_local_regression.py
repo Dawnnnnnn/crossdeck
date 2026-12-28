@@ -1154,6 +1154,27 @@ def run_update_checker_test(ctx: BuildContext) -> CaseResult:
     )
 
 
+def run_update_controller_remote_test(ctx: BuildContext) -> CaseResult:
+    return ctx.build_and_run_cpp(
+        name="update_controller_remote_test",
+        suite="security",
+        sources=[
+            DESKTOP_DIR / "tests/update_controller_remote_test.cpp",
+            DESKTOP_DIR / "src/updater/update_controller.cpp",
+            DESKTOP_DIR / "src/common/private_file.cpp",
+        ],
+        cflags=[
+            "-std=c++17",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            f"-I{DESKTOP_DIR / 'src'}",
+            f"-I{DESKTOP_DIR / 'src/common'}",
+        ],
+        ldflags=["-lcrypto", "-lpthread"],
+    )
+
+
 def run_wire_test(ctx: BuildContext) -> CaseResult:
     t0 = time.monotonic()
     ok, wire_lib, err = ctx.ensure_wire_lib()
@@ -2293,6 +2314,7 @@ def build_registry() -> List[TestCase]:
             ),
             TestCase("mac_unlock_test", "security", "macOS/Windows HPKE unlock exchange & vault CRUD", run_mac_unlock_test),
             TestCase("update_checker_test", "security", "Desktop update checker state machine", run_update_checker_test),
+            TestCase("update_controller_remote_test", "security", "Updater remote check_only concurrency & conflict guards", run_update_controller_remote_test),
             TestCase("wire_test", "security", "CrossDeck wire protocol codec", run_wire_test),
             TestCase("keyboard_state_wire_test", "security", "Keyboard state wire codec", run_keyboard_state_wire_test),
             TestCase("repository_structure_test", "security", "Repository structure contract", run_repository_structure_test),

@@ -157,7 +157,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
   if (source_id == kTunnelStream) {
     if (viewer) {
       if (!viewer->closing_.load() && !viewer->view_only_.load() &&
-          viewer->connection_established_) {
+          viewer->connection_established_.load(std::memory_order_acquire)) {
         runtime->port_forward_.OnClientFrame(remote_id, data, size);
       }
     } else if (!runtime->UsesHostMirror(remote_id) &&

@@ -479,7 +479,7 @@ HeadlessRemoteUpdateConnectResult GuiRuntime::OpenHeadlessRemoteUpdateSession(
 bool GuiRuntime::DowngradeHeadlessRemoteUpdateSession(
     const std::shared_ptr<RemoteSession>& props) {
   if (!props || !props->peer_ || props->closing_.load() ||
-      !props->connection_established_) {
+      !props->connection_established_.load(std::memory_order_acquire)) {
     return false;
   }
   // Keep stream_window_open_ == false and remote_update_only_ == true so UI
@@ -532,7 +532,7 @@ bool GuiRuntime::DowngradeHeadlessRemoteUpdateSession(
 bool GuiRuntime::PromoteReusedNoScreenSessionForRemoteUpdate(
     const std::shared_ptr<RemoteSession>& props) {
   if (!props || !props->peer_ || props->closing_.load() ||
-      !props->connection_established_) {
+      !props->connection_established_.load(std::memory_order_acquire)) {
     return false;
   }
   auto info = BuildHostInformation(true, {});
@@ -666,20 +666,31 @@ RemoteUpdateSessionSnapshot GuiRuntime::GetRemoteUpdateSessionSnapshot(
   if (!props) return snap;
   snap.session_exists = true;
   snap.session_id = props->remote_id_;
-  snap.closing = props->closing_.load();
-  const auto conn = props->connection_status_.load();
-  snap.connected = props->connection_established_ &&
-                   conn == MiniRtcConnectionConnected && !snap.closing;
+  const bool established =
+      props->connection_established_.load(std::memory_order_acquire);
+  const auto conn = props->connection_status_.load(std::memory_order_acquire);
+  snap.closing = props->closing_.load(std::memory_order_acquire);
+  snap.connection_established = established;
+  snap.connection_status = conn;
+  snap.connected =
+      established && conn == MiniRtcConnectionConnected && !snap.closing;
   snap.connecting =
       !snap.closing &&
       (conn == MiniRtcConnectionConnecting ||
-       conn == MiniRtcConnectionGathering);
+       conn == MiniRtcConnectionGathering ||
+       (conn == MiniRtcConnectionConnected && !established));
   snap.remote_update_only = props->remote_update_only_.load();
   snap.supports_headless_remote_update =
       props->supports_headless_remote_update_.load(std::memory_order_acquire);
   snap.legacy_downgraded =
       props->remote_update_legacy_downgraded_.load(std::memory_order_acquire);
-  snap.password_required = props->connection_auth_.Get().password_required;
+  const auto auth = props->connection_auth_.Get();
+  snap.password_required = !snap.closing && auth.password_required;
+  snap.auth_retry_after = snap.closing ? 0 : auth.retry_after;
+  snap.auth_in_progress =
+      !snap.closing &&
+      (auth.password_required || auth.retry_after > 0 || props->rejoin_ ||
+       (auth.validating && conn == MiniRtcConnectionIncorrectPassword));
   if (props->join_error_ != nullptr) {
     snap.join_error = props->join_error_;
   }

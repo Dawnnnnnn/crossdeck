@@ -1477,6 +1477,284 @@ int main() {
                        crossdesk::ExtendedDisplayDpiScaleIndex(300) == 8,
                    "ExtendedDisplayDpiScaleIndex mapping mismatch");
     }
+
+    // 10. ClassifyHomeRemoteUpdateConnection & failure status normalization.
+    {
+      using Status = crossdesk::HomeRemoteUpdateTransportStatus;
+      using Phase = crossdesk::HomeRemoteUpdateConnectionPhase;
+      using State = crossdesk::HomeRemoteUpdateConnectionState;
+
+      // Exact Issue #5 repro: ICE/DTLS reports Connected while host_info
+      // handshake finalization is still running (established=false) past the
+      // 300ms grace window -> MUST stay Connecting, NEVER TerminalFailure.
+      State repro{};
+      repro.session_exists = true;
+      repro.closing = false;
+      repro.established = false;
+      repro.elapsed_ms = 800;
+      repro.handshake_elapsed_ms = 60;
+      repro.status = Status::Connected;
+      ok &= Expect(
+          crossdesk::ClassifyHomeRemoteUpdateConnection(repro) ==
+              Phase::Connecting,
+          "Connected + !established past 300ms must stay Connecting, never TerminalFailure");
+      repro.elapsed_ms = 5000;
+      repro.handshake_elapsed_ms = 5000;
+      ok &= Expect(
+          crossdesk::ClassifyHomeRemoteUpdateConnection(repro) ==
+              Phase::Connecting,
+          "Connected + !established within handshake timeout must stay Connecting");
+      repro.elapsed_ms = 20000;
+      repro.handshake_elapsed_ms =
+          crossdesk::kHomeRemoteUpdateHandshakeTimeoutMs;
+      ok &= Expect(
+          crossdesk::ClassifyHomeRemoteUpdateConnection(repro) ==
+              Phase::Connecting,
+          "Connected + !established at exact handshake timeout boundary must stay Connecting");
+      repro.handshake_elapsed_ms =
+          crossdesk::kHomeRemoteUpdateHandshakeTimeoutMs + 1;
+      ok &= Expect(
+          crossdesk::ClassifyHomeRemoteUpdateConnection(repro) ==
+              Phase::TerminalFailure,
+          "stalled Connected + !established past handshake timeout must enter TerminalFailure");
+      repro.elapsed_ms = 800;
+      repro.handshake_elapsed_ms = 60;
+      repro.established = true;
+      ok &= Expect(
+          crossdesk::ClassifyHomeRemoteUpdateConnection(repro) ==
+              Phase::Connected,
+          "Connected + established must transition cleanly to Connected");
+      // Active established session must stay Connected regardless of total elapsed_ms.
+      repro.elapsed_ms = crossdesk::kHomeRemoteUpdateConnectTimeoutMs + 60000;
+      ok &= Expect(
+          crossdesk::ClassifyHomeRemoteUpdateConnection(repro) ==
+              Phase::Connected,
+          "established Connected session must never time out during long upgrade");
+
+      // Normal negotiation states remain Connecting up to the overall connect
+      // timeout, then enter TerminalFailure so the dialog never spins forever.
+      for (const auto negotiating : {Status::Connecting, Status::Gathering}) {
+        State st{};
+        st.session_exists = true;
+        st.elapsed_ms = 5000;
+        st.status = negotiating;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(st) ==
+                Phase::Connecting,
+            "Connecting/Gathering must stay Connecting before overall timeout");
+        st.elapsed_ms = crossdesk::kHomeRemoteUpdateConnectTimeoutMs;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(st) ==
+                Phase::Connecting,
+            "Connecting/Gathering at exact overall timeout boundary must stay Connecting");
+        st.elapsed_ms = crossdesk::kHomeRemoteUpdateConnectTimeoutMs + 1;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(st) ==
+                Phase::TerminalFailure,
+            "stalled Connecting/Gathering past overall timeout must enter TerminalFailure");
+      }
+
+      // Auth in progress (password prompt, throttle cooldown, or rejoin
+      // validation after password submit): stale IncorrectPassword must NEVER
+      // trigger TerminalFailure while auth is active.
+      {
+        State auth_rejoin{};
+        auth_rejoin.session_exists = true;
+        auth_rejoin.closing = false;
+        auth_rejoin.established = false;
+        auth_rejoin.auth_in_progress = true;
+        auth_rejoin.elapsed_ms = 800;
+        auth_rejoin.status = Status::IncorrectPassword;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(auth_rejoin) ==
+                Phase::Connecting,
+            "auth_in_progress with stale IncorrectPassword must stay Connecting");
+
+        // Even after a long throttle / rejoin wait within overall timeout.
+        auth_rejoin.elapsed_ms = crossdesk::kHomeRemoteUpdateConnectTimeoutMs;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(auth_rejoin) ==
+                Phase::Connecting,
+            "auth_in_progress at overall timeout boundary must stay Connecting");
+
+        // Bounded if auth validation itself somehow stalls indefinitely.
+        auth_rejoin.elapsed_ms = crossdesk::kHomeRemoteUpdateConnectTimeoutMs + 1;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(auth_rejoin) ==
+                Phase::TerminalFailure,
+            "stalled auth_in_progress past overall timeout must enter TerminalFailure");
+
+        // Explicit user cancel of password prompt sets closing=true.
+        State auth_cancelled{};
+        auth_cancelled.session_exists = true;
+        auth_cancelled.closing = true;
+        auth_cancelled.auth_in_progress = false;
+        auth_cancelled.elapsed_ms = 800;
+        auth_cancelled.status = Status::IncorrectPassword;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(auth_cancelled) ==
+                Phase::TerminalFailure,
+            "cancelled auth session (closing=true) past grace must enter TerminalFailure");
+      }
+
+      // All true terminal disconnect/failure statuses enter TerminalFailure
+      // after the 300ms startup grace window, and remain Connecting within it.
+      for (const auto terminal : {
+               Status::Disconnected,
+               Status::Failed,
+               Status::Closed,
+               Status::IncorrectPassword,
+               Status::NoSuchTransmissionId,
+               Status::RemoteUnavailable,
+               Status::ProxyRelayUnavailable,
+           }) {
+        State within_grace{};
+        within_grace.session_exists = true;
+        within_grace.elapsed_ms = 300;
+        within_grace.status = terminal;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(within_grace) ==
+                Phase::Connecting,
+            "terminal status within 300ms startup grace must stay Connecting");
+
+        State after_grace = within_grace;
+        after_grace.elapsed_ms = 301;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(after_grace) ==
+                Phase::TerminalFailure,
+            "terminal status past 300ms grace must enter TerminalFailure");
+
+        State long_after = within_grace;
+        long_after.elapsed_ms = 800;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(long_after) ==
+                Phase::TerminalFailure,
+            "terminal status at 800ms must enter TerminalFailure");
+      }
+
+      // Quick close + reopen: pending_cleanup or lan_connecting keeps dialog
+      // in Connecting even while the previous session is closing/absent.
+      {
+        State cleanup_closing{};
+        cleanup_closing.session_exists = true;
+        cleanup_closing.closing = true;
+        cleanup_closing.pending_cleanup = true;
+        cleanup_closing.elapsed_ms = 800;
+        cleanup_closing.status = Status::Closed;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(cleanup_closing) ==
+                Phase::Connecting,
+            "closing with pending_cleanup must stay Connecting");
+
+        State lan_closing{};
+        lan_closing.session_exists = true;
+        lan_closing.closing = true;
+        lan_closing.lan_connecting = true;
+        lan_closing.elapsed_ms = 800;
+        lan_closing.status = Status::Closed;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(lan_closing) ==
+                Phase::Connecting,
+            "closing with lan_connecting must stay Connecting");
+
+        State stalled_cleanup = cleanup_closing;
+        stalled_cleanup.elapsed_ms =
+            crossdesk::kHomeRemoteUpdateConnectTimeoutMs + 1;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(stalled_cleanup) ==
+                Phase::TerminalFailure,
+            "stalled pending_cleanup past overall timeout must enter TerminalFailure");
+
+        State unexpected_close_grace{};
+        unexpected_close_grace.session_exists = true;
+        unexpected_close_grace.closing = true;
+        unexpected_close_grace.elapsed_ms = 200;
+        unexpected_close_grace.status = Status::Closed;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(unexpected_close_grace) ==
+                Phase::Connecting,
+            "closing without pending/lan within grace must stay Connecting");
+
+        State unexpected_close{};
+        unexpected_close.session_exists = true;
+        unexpected_close.closing = true;
+        unexpected_close.elapsed_ms = 800;
+        unexpected_close.status = Status::Closed;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(unexpected_close) ==
+                Phase::TerminalFailure,
+            "closing without pending/lan past grace must enter TerminalFailure");
+
+        // Even if closing raced ahead of status update to Closed.
+        State closing_still_connected = unexpected_close;
+        closing_still_connected.status = Status::Connected;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(closing_still_connected) ==
+                Phase::TerminalFailure,
+            "closing session past grace must fail even if status is still Connected");
+
+        // Missing session object without pending cleanup / LAN handshake.
+        State missing{};
+        missing.session_exists = false;
+        missing.elapsed_ms = 100;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(missing) ==
+                Phase::TerminalFailure,
+            "missing session without pending_cleanup/lan_connecting must fail");
+        missing.pending_cleanup = true;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(missing) ==
+                Phase::Connecting,
+            "missing session with pending_cleanup must stay Connecting");
+        missing.pending_cleanup = false;
+        missing.lan_connecting = true;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(missing) ==
+                Phase::Connecting,
+            "missing session with lan_connecting must stay Connecting");
+      }
+
+      // Interleaved disconnect: established=true but status already switched
+      // to Disconnected/Failed/Closed must enter TerminalFailure.
+      for (const auto interleaved :
+           {Status::Disconnected, Status::Failed, Status::Closed}) {
+        State st{};
+        st.session_exists = true;
+        st.closing = false;
+        st.established = true;
+        st.elapsed_ms = 800;
+        st.status = interleaved;
+        ok &= Expect(
+            crossdesk::ClassifyHomeRemoteUpdateConnection(st) ==
+                Phase::TerminalFailure,
+            "interleaved established=true with Disconnected/Failed/Closed must enter TerminalFailure");
+      }
+
+      // Failure status normalization never allows Connected/Connecting/Gathering
+      // to be rendered as a red error string.
+      ok &= Expect(
+          crossdesk::NormalizeHomeRemoteUpdateFailureStatus(Status::Connected,
+                                                            true) ==
+                  Status::Closed &&
+              crossdesk::NormalizeHomeRemoteUpdateFailureStatus(
+                  Status::Connected, false) == Status::Failed &&
+              crossdesk::NormalizeHomeRemoteUpdateFailureStatus(
+                  Status::Connecting, true) == Status::Closed &&
+              crossdesk::NormalizeHomeRemoteUpdateFailureStatus(
+                  Status::Gathering, false) == Status::Failed &&
+              crossdesk::NormalizeHomeRemoteUpdateFailureStatus(
+                  Status::Disconnected, false) == Status::Disconnected &&
+              crossdesk::NormalizeHomeRemoteUpdateFailureStatus(
+                  Status::RemoteUnavailable, false) ==
+                  Status::RemoteUnavailable &&
+              crossdesk::NormalizeHomeRemoteUpdateFailureStatus(
+                  Status::NoSuchTransmissionId, false) ==
+                  Status::NoSuchTransmissionId &&
+              crossdesk::NormalizeHomeRemoteUpdateFailureStatus(
+                  Status::ProxyRelayUnavailable, false) ==
+                  Status::ProxyRelayUnavailable,
+          "NormalizeHomeRemoteUpdateFailureStatus must sanitize non-error statuses and preserve terminal ones");
+    }
   }
   return ok ? 0 : 1;
 }

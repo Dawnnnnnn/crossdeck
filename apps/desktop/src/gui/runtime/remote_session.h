@@ -273,7 +273,7 @@ struct RemoteSession {
   bool exit_ = false;
   bool signal_connected_ = false;
   MiniRtcSignalStatus signal_status_ = MiniRtcSignalClosed;
-  bool connection_established_ = false;
+  std::atomic<bool> connection_established_{false};
   std::atomic<bool> was_connected_{false};
   // Transport callbacks publish changes; the UI thread persists history.
   std::atomic<bool> recent_connection_dirty_{false};

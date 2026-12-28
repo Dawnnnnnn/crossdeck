@@ -77,6 +77,8 @@ struct RemoteUpdateSessionSnapshot {
   bool connected = false;
   bool connecting = false;
   bool closing = false;
+  bool connection_established = false;
+  MiniRtcConnectionStatus connection_status = MiniRtcConnectionClosed;
   bool host_info_received = false;
   bool remote_update_only = false;
   bool supports_headless_remote_update = false;
@@ -86,6 +88,8 @@ struct RemoteUpdateSessionSnapshot {
   bool legacy_downgraded = false;
   bool restarting_pending = false;
   bool password_required = false;
+  bool auth_in_progress = false;
+  int auth_retry_after = 0;
   std::string session_id;
   std::string current_version;
   std::string latest_version;
@@ -153,7 +157,7 @@ class GuiRuntime : protected gui_detail::GuiState {
       const std::string& remote_id, const std::string& password = {},
       bool remember_password = false, bool is_lan = false,
       const std::string& lan_address = {}, unsigned lan_port = 0,
-      bool bypass_presence_check = false);
+      bool bypass_presence_check = true);
   bool SendRemoteUpdateCommandToSession(const std::string& session_id,
                                         RemoteUpdateAction command_action);
   RemoteUpdateSessionSnapshot GetRemoteUpdateSessionSnapshot(

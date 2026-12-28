@@ -182,7 +182,8 @@ bool PortForwardRuntime::EnsureClientSession(const std::string& remote_id,
     if (it == owner.remote_sessions_.end() || !it->second) return -1;
     const auto props = it->second;
     if (props->closing_.load() || props->view_only_.load() ||
-        !props->connection_established_ || !props->peer_ ||
+        !props->connection_established_.load(std::memory_order_acquire) ||
+        !props->peer_ ||
         !props->peer_events_ || !props->port_forward_supported_.load()) {
       return -1;
     }

@@ -111,6 +111,21 @@ class Controller {
   RemoteUpdateSnapshot RemoteSnapshot() const;
   bool remote_update_active() const;
 
+  static bool AllowsRemoteUpdateTrigger(
+      bool check_only, bool remote_active, bool has_remote_check,
+      bool has_remote_prefetch, bool has_service_trigger, bool service_active,
+      bool local_busy, bool local_downloading_in_background,
+      bool local_ready) noexcept {
+    if (remote_active || has_remote_check || has_remote_prefetch ||
+        has_service_trigger || service_active || local_ready) {
+      return false;
+    }
+    if (local_busy && !(check_only && local_downloading_in_background)) {
+      return false;
+    }
+    return true;
+  }
+
  private:
   enum class Action { Download, IdleInstall, ManualInstall };
   struct RemotePrefetchOutcome {

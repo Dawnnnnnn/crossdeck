@@ -603,7 +603,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         if (ret != 0) {
           LOG_WARN("Host information send failed, ret={}", ret);
         }
-        props->connection_established_ = true;
+        props->connection_established_.store(true, std::memory_order_release);
         props->was_connected_ = true;
         if (!remote_update_only) {
           props->recent_connection_dirty_ = true;
@@ -617,7 +617,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         runtime->port_forward_.DetachClientSession(remote_id, /*async_stop=*/true);
         runtime->keyboard_.ReleaseRemotePressedKeys(remote_id,
                                                     "connection_closed");
-        props->connection_established_ = false;
+        props->connection_established_.store(false, std::memory_order_release);
         {
           std::lock_guard lock(props->remote_version_mutex_);
           props->remote_host_info_received_ = false;

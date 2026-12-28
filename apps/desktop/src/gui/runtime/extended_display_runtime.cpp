@@ -2559,8 +2559,9 @@ ExtendedDisplayClientSnapshot ExtendedDisplayRuntime::GetClientSnapshot(
   if (!props || props->closing_.load()) return snap;
   snap.session_exists = true;
   snap.connected =
-      props->connection_established_ &&
-      props->connection_status_.load() == MiniRtcConnectionConnected;
+      props->connection_established_.load(std::memory_order_acquire) &&
+      props->connection_status_.load(std::memory_order_acquire) ==
+          MiniRtcConnectionConnected;
   snap.extended_display_only = props->extended_display_only_.load();
   snap.host_supported = props->host_supports_extended_display_.load();
   snap.host_driver_ready = props->host_extended_display_driver_ready_.load();

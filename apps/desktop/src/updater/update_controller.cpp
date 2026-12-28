@@ -517,9 +517,13 @@ bool Controller::StartRemoteUpdate(const RemoteUpdateRequest& request) {
 
 bool Controller::TriggerRemoteUpdate(const RemoteUpdateRequest& request) {
   // Reject re-entrant remote updates or conflicts with an active local update.
-  if (remote_update_active() || remote_check_future_.valid() ||
-      remote_prefetch_future_.valid() || remote_service_trigger_future_.valid() ||
-      remote_service_active_ || busy() || state_ == State::Ready) {
+  // A read-only manifest check does not touch local download state or cached
+  // package files, so allow it while a passive background prefetch is running.
+  if (!AllowsRemoteUpdateTrigger(
+          request.check_only, remote_update_active(),
+          remote_check_future_.valid(), remote_prefetch_future_.valid(),
+          remote_service_trigger_future_.valid(), remote_service_active_,
+          busy(), downloading_in_background(), state_ == State::Ready)) {
     return false;
   }
 

@@ -944,7 +944,8 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
   }
   if (owner_.unattended_host_ || !peer || !events || events.get() != handler ||
       !events->DataAllowed() ||
-      (props ? (props->closing_ || props->view_only_ || !props->connection_established_)
+      (props ? (props->closing_ || props->view_only_ ||
+                !props->connection_established_.load(std::memory_order_acquire))
              : !owner_.IsAuthorizedController(remote))) {
     return {};
   }
@@ -1043,7 +1044,8 @@ void FileTransferManager::WriteIncoming() {
       const auto events = props ? props->peer_events_ : owner_.ControllerEvents(chunk.remote);
       if (!owner_.unattended_host_ && events && events == chunk.events &&
           events->DataAllowed() &&
-          (props ? (!props->closing_ && !props->view_only_ && props->connection_established_)
+          (props ? (!props->closing_ && !props->view_only_ &&
+                    props->connection_established_.load(std::memory_order_acquire))
                  : owner_.IsAuthorizedController(chunk.remote))) {
         chunk.receiver->SetOutputDir(chunk.directory);
         chunk.receiver->OnData(chunk.bytes.data(), chunk.bytes.size());
@@ -1242,7 +1244,8 @@ bool FileTransferManager::OpenBrowser(const std::string& remote) {
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
   if (!events || !events->DataAllowed() || owner_.unattended_host_ ||
-      (props ? props->view_only_ || props->closing_ || !props->connection_established_
+      (props ? props->view_only_ || props->closing_ ||
+                   !props->connection_established_.load(std::memory_order_acquire)
              : !owner_.IsAuthorizedController(remote))) return false;
   std::lock_guard lock(browser_mutex_);
   if (const auto previous = browser_peers_.find(remote);
@@ -1451,7 +1454,8 @@ bool FileTransferManager::BrowserConnected(const std::string& remote) {
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
   if (!events || !events->DataAllowed() || owner_.unattended_host_ ||
-      (props ? props->view_only_ || props->closing_ || !props->connection_established_
+      (props ? props->view_only_ || props->closing_ ||
+                   !props->connection_established_.load(std::memory_order_acquire)
              : !owner_.IsAuthorizedController(remote))) return false;
   std::lock_guard lock(browser_mutex_);
   const auto it = browser_peers_.find(remote);
@@ -1526,7 +1530,8 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);
   if (owner_.unattended_host_ || !events || events.get() != handler || !events->DataAllowed() ||
-      (props ? props->view_only_ || props->closing_ || !props->connection_established_
+      (props ? props->view_only_ || props->closing_ ||
+                   !props->connection_established_.load(std::memory_order_acquire)
              : !owner_.IsAuthorizedController(remote))) return true;
   bool opened;
   HostPlatform sender = HostPlatform::Unknown;

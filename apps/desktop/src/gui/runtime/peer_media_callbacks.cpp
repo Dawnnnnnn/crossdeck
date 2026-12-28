@@ -56,7 +56,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     return;
   }
 
-  if (props->connection_established_) {
+  if (props->connection_established_.load(std::memory_order_acquire)) {
     const auto source = src_id ? std::string_view(src_id, src_id_size) : std::string_view{};
     const auto* received_native = GetNativeVideoFrame(video_frame);
     const auto width = received_native ? received_native->width : video_frame->width;
@@ -226,7 +226,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         {
           std::unique_lock lock(props->video_frame_mutex_);
           if (sequence <= props->video_frame_sequence_ ||
-              !props->connection_established_) return;
+              !props->connection_established_.load(std::memory_order_acquire)) return;
           const bool first_frame =
               !props->streaming_ || props->video_width_ == 0 ||
               props->video_height_ == 0;
@@ -278,7 +278,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     {
       std::unique_lock lock(props->video_frame_mutex_);
       if (sequence <= props->video_frame_sequence_ ||
-          !props->connection_established_) return;
+          !props->connection_established_.load(std::memory_order_acquire)) return;
       const auto now = std::chrono::steady_clock::now();
       if (background_snapshot_only && props->thumbnail_frame_ &&
           !props->thumbnail_frame_->empty() &&
@@ -309,7 +309,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
 
       lock.lock();
       if (sequence <= props->video_frame_sequence_ ||
-          !props->connection_established_) return;
+          !props->connection_established_.load(std::memory_order_acquire)) return;
       const bool size_changed = (props->video_width_ != video_frame->width) ||
                                 (props->video_height_ != video_frame->height);
       if (size_changed) {

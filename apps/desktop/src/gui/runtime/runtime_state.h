@@ -218,6 +218,7 @@ struct ConnectionState {
     std::string password;
     bool remember_password = false;
     RemoteSession::StartMode mode;
+    bool bypass_presence_check = false;
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
   };

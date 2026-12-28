@@ -691,6 +691,62 @@ std::string ConnectionStatusText(MiniRtcConnectionStatus status, int language) {
   }
 }
 
+HomeRemoteUpdateTransportStatus ToHomeRemoteUpdateTransportStatus(
+    MiniRtcConnectionStatus status) noexcept {
+  switch (status) {
+    case MiniRtcConnectionConnecting:
+      return HomeRemoteUpdateTransportStatus::Connecting;
+    case MiniRtcConnectionConnected:
+      return HomeRemoteUpdateTransportStatus::Connected;
+    case MiniRtcConnectionGathering:
+      return HomeRemoteUpdateTransportStatus::Gathering;
+    case MiniRtcConnectionDisconnected:
+      return HomeRemoteUpdateTransportStatus::Disconnected;
+    case MiniRtcConnectionClosed:
+      return HomeRemoteUpdateTransportStatus::Closed;
+    case MiniRtcConnectionIncorrectPassword:
+      return HomeRemoteUpdateTransportStatus::IncorrectPassword;
+    case MiniRtcConnectionNoSuchTransmissionId:
+      return HomeRemoteUpdateTransportStatus::NoSuchTransmissionId;
+    case MiniRtcConnectionRemoteUnavailable:
+      return HomeRemoteUpdateTransportStatus::RemoteUnavailable;
+    case MiniRtcConnectionProxyRelayUnavailable:
+      return HomeRemoteUpdateTransportStatus::ProxyRelayUnavailable;
+    case MiniRtcConnectionFailed:
+    default:
+      return HomeRemoteUpdateTransportStatus::Failed;
+  }
+}
+
+MiniRtcConnectionStatus FromHomeRemoteUpdateTransportStatus(
+    HomeRemoteUpdateTransportStatus status) noexcept {
+  switch (status) {
+    case HomeRemoteUpdateTransportStatus::Connecting:
+      return MiniRtcConnectionConnecting;
+    case HomeRemoteUpdateTransportStatus::Connected:
+      return MiniRtcConnectionConnected;
+    case HomeRemoteUpdateTransportStatus::Gathering:
+      return MiniRtcConnectionGathering;
+    case HomeRemoteUpdateTransportStatus::Disconnected:
+      return MiniRtcConnectionDisconnected;
+    case HomeRemoteUpdateTransportStatus::Closed:
+      return MiniRtcConnectionClosed;
+    case HomeRemoteUpdateTransportStatus::IncorrectPassword:
+      return MiniRtcConnectionIncorrectPassword;
+    case HomeRemoteUpdateTransportStatus::NoSuchTransmissionId:
+      return MiniRtcConnectionNoSuchTransmissionId;
+    case HomeRemoteUpdateTransportStatus::RemoteUnavailable:
+      return MiniRtcConnectionRemoteUnavailable;
+    case HomeRemoteUpdateTransportStatus::ProxyRelayUnavailable:
+      return MiniRtcConnectionProxyRelayUnavailable;
+    case HomeRemoteUpdateTransportStatus::Failed:
+    default:
+      return MiniRtcConnectionFailed;
+  }
+}
+
+std::string FormatHomeRemoteUpdateReason(const std::string& reason, int lang);
+
 const char* PlatformLabel(HostPlatform platform) {
   const char* name = "—";
   switch (platform) {
@@ -2782,6 +2838,7 @@ struct GuiApplication::SlintUi {
     int progress = -1;
     Phase phase = Phase::Idle;
     std::chrono::steady_clock::time_point started_at{};
+    std::chrono::steady_clock::time_point handshake_started_at{};
     std::chrono::steady_clock::time_point connected_at{};
   } home_remote_update;
   struct ExtendedDisplayConnectState {
@@ -4515,6 +4572,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
         ui_->home_remote_update.reused_existing_session =
             res.reused_existing_session;
         ui_->home_remote_update.awaiting_lan_password = false;
+        ui_->home_remote_update.started_at = std::chrono::steady_clock::now();
+        ui_->home_remote_update.handshake_started_at = {};
         ui_->home_remote_update.phase =
             SlintUi::HomeRemoteUpdateState::Phase::Connecting;
         ui_->home_remote_update.error_message.clear();
@@ -5213,6 +5272,11 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     props->remember_password_ = remember && !temporary;
     props->rejoin_ = true;
     need_to_rejoin_ = true;
+    if (ui_->home_remote_update.open &&
+        ui_->home_remote_update.session_id == props->remote_id_) {
+      ui_->home_remote_update.started_at = std::chrono::steady_clock::now();
+      ui_->home_remote_update.handshake_started_at = {};
+    }
   });
   main->on_open_permissions([this, main] {
 #ifdef __APPLE__
@@ -5951,7 +6015,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_toggle_mouse_control([this, &view] {
     const auto& props = view.session;
-    if (!props->connection_established_) {
+    if (!props->connection_established_.load(std::memory_order_acquire)) {
       return;
     }
     SetSessionViewOnly(props, props->control_mouse_);
@@ -6261,7 +6325,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_toggle_audio([this, &view] {
     const auto& props = view.session;
-    if (!props->connection_established_) {
+    if (!props->connection_established_.load(std::memory_order_acquire)) {
       return;
     }
     if (props->audio_capture_button_pressed_)
@@ -12448,20 +12512,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         break;
       case RemoteUpdateStage::failed:
         btn_text = localization::Literal("重试远程升级", lang);
-        if (ru_reason == "remote_update_disabled") {
-          status_text = localization::Literal("被控端已禁止远程升级。", lang);
-        } else if (ru_reason == "portable_build") {
-          status_text = localization::Literal("绿色便携版暂不支持远程自动升级。", lang);
-        } else if (ru_reason == "non_interactive_elevation") {
-          status_text = localization::Literal("无图形授权环境暂不支持远程升级。", lang);
-        } else if (ru_reason == "already_running") {
-          status_text = localization::Literal("被控端已有升级任务正在进行中。", lang);
-        } else if (!ru_reason.empty()) {
-          status_text = replace_placeholder(
-              localization::Literal("远程升级失败：{0}", lang), "{0}", ru_reason);
-        } else {
-          status_text = localization::Literal("远程升级失败，请稍后重试。", lang);
-        }
+        status_text = FormatHomeRemoteUpdateReason(ru_reason, lang);
         is_failed = true;
         show_toast = !view.remote_update_toast_dismissed;
         toast_text = status_text;
@@ -13994,8 +14045,10 @@ void GuiApplication::SyncFileTransferSessions() {
   }
   std::vector<std::string> to_disconnect;
   for (const auto& props : sessions) {
-    const bool connected = props->connection_established_ &&
-        props->connection_status_ == MiniRtcConnectionConnected;
+    const bool connected =
+        props->connection_established_.load(std::memory_order_acquire) &&
+        props->connection_status_.load(std::memory_order_acquire) ==
+            MiniRtcConnectionConnected;
     if (!connected) {
       props->file_browser_connected_at_ = {};
       props->file_browser_unsupported_prompt_ = false;
@@ -14116,9 +14169,10 @@ void GuiApplication::OpenPortForwardingWindow(const std::string& remote) {
 
   PortForwardWindowSnapshot snapshot{};
   snapshot.exists = true;
-  snapshot.connected = props->connection_established_ &&
-                       props->connection_status_.load() ==
-                           MiniRtcConnectionConnected;
+  snapshot.connected =
+      props->connection_established_.load(std::memory_order_acquire) &&
+      props->connection_status_.load(std::memory_order_acquire) ==
+          MiniRtcConnectionConnected;
   snapshot.host_supported = props->port_forward_supported_.load();
   snapshot.host_policy_allowed = props->port_forward_allowed_.load();
   snapshot.allow_lan_targets = props->port_forward_lan_allowed_.load();
@@ -14195,9 +14249,10 @@ void GuiApplication::SyncPortForwardingSessions() {
     }
   }
   for (const auto& props : sessions) {
-    const bool connected = props->connection_established_ &&
-                           props->connection_status_.load() ==
-                               MiniRtcConnectionConnected;
+    const bool connected =
+        props->connection_established_.load(std::memory_order_acquire) &&
+        props->connection_status_.load(std::memory_order_acquire) ==
+            MiniRtcConnectionConnected;
     if (!connected) {
       props->port_forward_connected_at_ = {};
       props->port_forward_unsupported_prompt_ = false;
@@ -14259,9 +14314,10 @@ void GuiApplication::SyncPortForwardingSessions() {
     PortForwardWindowSnapshot snapshot{};
     snapshot.exists = props && !props->closing_ && !props->view_only_.load();
     if (snapshot.exists) {
-      snapshot.connected = props->connection_established_ &&
-                           props->connection_status_.load() ==
-                               MiniRtcConnectionConnected;
+      snapshot.connected =
+          props->connection_established_.load(std::memory_order_acquire) &&
+          props->connection_status_.load(std::memory_order_acquire) ==
+              MiniRtcConnectionConnected;
       snapshot.host_supported = props->port_forward_supported_.load();
       snapshot.host_policy_allowed = props->port_forward_allowed_.load();
       snapshot.allow_lan_targets = props->port_forward_lan_allowed_.load();
@@ -14320,7 +14376,8 @@ void GuiApplication::PromoteSessionToDesktop(const std::shared_ptr<RemoteSession
     session->preview_needs_sync_ = true;
     session->received_display_ = -1;
     ui_->gallery_synced = {};
-    if (session->peer_ && session->connection_established_) {
+    if (session->peer_ &&
+        session->connection_established_.load(std::memory_order_acquire)) {
       bool auto_match_enabled = false;
       {
         std::lock_guard lock(session->display_resolution_mutex_);
@@ -15637,7 +15694,8 @@ void GuiApplication::ConnectFromUi(const std::string& input, bool view_only,
   if (input.rfind("lan-", 0) == 0) {
     if (!LanAvailable()) return;
     if (auto existing = FindRemoteSession(input);
-        existing && !existing->closing_ && existing->connection_established_) {
+        existing && !existing->closing_ &&
+        existing->connection_established_.load(std::memory_order_acquire)) {
       if (port_forward) {
         if (!existing->stream_window_open_ && existing->view_only_)
           SetSessionViewOnly(existing, false);
@@ -15690,7 +15748,7 @@ void GuiApplication::ConnectFromUi(const std::string& input, bool view_only,
   }
   ui_->main->set_connection_input_error("");
   if (auto existing = FindRemoteSession(remote_id); existing && !existing->closing_) {
-    if (existing->connection_established_) {
+    if (existing->connection_established_.load(std::memory_order_acquire)) {
       if (port_forward) {
         if (!existing->stream_window_open_ && existing->view_only_)
           SetSessionViewOnly(existing, false);
@@ -15820,7 +15878,8 @@ void GuiApplication::DispatchCliConnectRequest(
     }
 
     auto existing = FindRemoteSession(compact_id);
-    if ((existing && !existing->closing_ && existing->connection_established_) ||
+    if ((existing && !existing->closing_ &&
+         existing->connection_established_.load(std::memory_order_acquire)) ||
         request.connect_password.empty()) {
       ConnectFromUi(compact_id, effective_view_only, request.file_transfer,
                     request.port_forward, remote_app);
@@ -15869,7 +15928,8 @@ void GuiApplication::DispatchCliConnectRequest(
 
   ui_->main->set_connection_input_error("");
   if (auto existing = FindActiveSessionForDevice("", host, port);
-      existing && !existing->closing_ && existing->connection_established_) {
+      existing && !existing->closing_ &&
+      existing->connection_established_.load(std::memory_order_acquire)) {
     if (request.port_forward) {
       if (!existing->stream_window_open_ && existing->view_only_)
         SetSessionViewOnly(existing, false);
@@ -16853,9 +16913,13 @@ void GuiApplication::HandleHostRemoteUpdateCommands() {
       reply.download_percent = (std::clamp)(current.progress, 0, 100);
       reply.silent_capable = caps.silent_capable;
       reply.requires_local_auth = caps.requires_local_auth;
-      reply.reason = !current.error_code.empty() ? current.error_code
-                     : updater_->remote_update_active() ? "already_running"
-                     : "rejected";
+      const bool already_busy =
+          updater_->remote_update_active() || updater_->busy() ||
+          updater_->state() == updater::Controller::State::Ready;
+      reply.reason = already_busy
+                         ? "already_running"
+                         : !current.error_code.empty() ? current.error_code
+                                                       : "rejected";
       SendRemoteUpdateStatus(item.remote_id, reply);
     }
 #else
@@ -17073,7 +17137,8 @@ std::string FormatHomeRemoteUpdateReason(const std::string& reason, int lang) {
   if (reason == "already_running") {
     return localization::Literal("被控端已有升级任务正在进行中。", lang);
   }
-  if (reason == "unauthorized_session") {
+  if (reason == "unauthorized_session" ||
+      reason == "temporary_password_not_allowed") {
     return localization::Literal(
         "当前会话未获远程升级授权，请重试或打开远控桌面。", lang);
   }
@@ -17269,8 +17334,8 @@ void GuiApplication::TriggerHomeRemoteUpdateUpgrade() {
   hru.legacy_local_result = false;
   hru.check_sent = true;
   hru.error_message.clear();
-  hru.progress = 0;
-  hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Downloading;
+  hru.progress = -1;
+  hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Checking;
   if (!SendRemoteUpdateCommandToSession(hru.session_id,
                                         RemoteUpdateAction::start_upgrade)) {
     hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Failed;
@@ -17379,8 +17444,39 @@ void GuiApplication::SyncHomeRemoteUpdateDialog() {
       }
     } else {
       const auto snap = GetRemoteUpdateSessionSnapshot(hru.session_id);
+      if (snap.session_exists && !snap.closing &&
+          snap.connection_status == MiniRtcConnectionConnected &&
+          !snap.connection_established) {
+        if (hru.handshake_started_at == std::chrono::steady_clock::time_point{}) {
+          hru.handshake_started_at = now;
+        }
+      } else {
+        hru.handshake_started_at = {};
+      }
+      const bool pending_cleanup = pending_reconnects_.count(hru.session_id) > 0;
+      const bool lan_connecting_active =
+          hru.is_lan && lan_connecting_ && !lan_connecting_->closing;
+      HomeRemoteUpdateConnectionState conn_state{};
+      conn_state.session_exists = snap.session_exists;
+      conn_state.closing = snap.closing;
+      conn_state.established = snap.connection_established;
+      conn_state.pending_cleanup = pending_cleanup;
+      conn_state.lan_connecting = lan_connecting_active;
+      conn_state.auth_in_progress = snap.auth_in_progress;
+      conn_state.elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - hru.started_at)
+              .count();
+      conn_state.handshake_elapsed_ms =
+          hru.handshake_started_at != std::chrono::steady_clock::time_point{}
+              ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - hru.handshake_started_at)
+                    .count()
+              : 0;
+      conn_state.status =
+          ToHomeRemoteUpdateTransportStatus(snap.connection_status);
+      const auto conn_phase = ClassifyHomeRemoteUpdateConnection(conn_state);
       if (!snap.session_exists) {
-        const bool pending_cleanup = pending_reconnects_.count(hru.session_id) > 0;
         if (remote_update_reconnect_.Active() &&
             remote_update_reconnect_.Matches(hru.session_id)) {
           hru.waiting_reconnect = true;
@@ -17391,7 +17487,8 @@ void GuiApplication::SyncHomeRemoteUpdateDialog() {
           hru.phase = Phase::Failed;
           hru.progress = -1;
           hru.error_message = localization::Literal(err_it->second.message, lang);
-        } else if (!pending_cleanup && !lan_connecting_) {
+        } else if (conn_phase ==
+                   HomeRemoteUpdateConnectionPhase::TerminalFailure) {
           if (hru.phase != Phase::UpToDate) {
             hru.phase = Phase::Failed;
             hru.progress = -1;
@@ -17414,12 +17511,14 @@ void GuiApplication::SyncHomeRemoteUpdateDialog() {
           hru.progress = -1;
           hru.error_message =
               localization::Literal(snap.join_error.c_str(), lang);
-        } else if (snap.password_required) {
+        } else if (snap.password_required || snap.auth_retry_after > 0) {
           hru.phase = Phase::Connecting;
           hru.progress = -1;
+          hru.started_at = now;
+          hru.handshake_started_at = {};
           connection_dialog_target_ = hru.session_id;
           show_connection_status_window_ = true;
-        } else if (snap.connected) {
+        } else if (conn_phase == HomeRemoteUpdateConnectionPhase::Connected) {
           if (hru.connected_at == std::chrono::steady_clock::time_point{}) {
             hru.connected_at = now;
           }
@@ -17557,23 +17656,26 @@ void GuiApplication::SyncHomeRemoteUpdateDialog() {
               }
             }
           }
-        } else if (!snap.connecting &&
-                   now - hru.started_at > std::chrono::milliseconds(300)) {
+        } else if (conn_phase ==
+                   HomeRemoteUpdateConnectionPhase::TerminalFailure) {
           if (remote_update_reconnect_.Active() &&
               remote_update_reconnect_.Matches(hru.session_id)) {
             hru.waiting_reconnect = true;
             hru.phase = Phase::VerifyingReconnect;
             hru.progress = -1;
+          } else if (auto err_it = reconnect_errors_.find(hru.session_id);
+                     err_it != reconnect_errors_.end()) {
+            hru.phase = Phase::Failed;
+            hru.progress = -1;
+            hru.error_message =
+                localization::Literal(err_it->second.message, lang);
           } else if (hru.phase != Phase::UpToDate) {
-            auto props = FindRemoteSession(hru.session_id);
-            const auto st = props ? props->connection_status_.load()
-                                  : MiniRtcConnectionFailed;
-            if (st != MiniRtcConnectionConnecting &&
-                st != MiniRtcConnectionGathering) {
-              hru.phase = Phase::Failed;
-              hru.progress = -1;
-              hru.error_message = ConnectionStatusText(st, lang);
-            }
+            hru.phase = Phase::Failed;
+            hru.progress = -1;
+            const auto err_status = FromHomeRemoteUpdateTransportStatus(
+                NormalizeHomeRemoteUpdateFailureStatus(conn_state.status,
+                                                       snap.closing));
+            hru.error_message = ConnectionStatusText(err_status, lang);
           }
         }
       }
@@ -18152,7 +18254,7 @@ void GuiApplication::ConfirmExtendedDisplayConnect(
           existing->extended_display_initial_cmd_ = cmd;
         }
         CancelExtendedDisplayConnect();
-        if (existing->connection_established_) {
+        if (existing->connection_established_.load(std::memory_order_acquire)) {
           SendExtendedDisplayCommand(existing->remote_id_, cmd);
         }
         ShowStreamWindow(existing);
@@ -18190,7 +18292,7 @@ void GuiApplication::ConfirmExtendedDisplayConnect(
         existing->extended_display_initial_cmd_ = cmd;
       }
       CancelExtendedDisplayConnect();
-      if (existing->connection_established_) {
+      if (existing->connection_established_.load(std::memory_order_acquire)) {
         SendExtendedDisplayCommand(existing->remote_id_, cmd);
       }
       ShowStreamWindow(existing);
@@ -21740,7 +21842,8 @@ bool GuiApplication::HandleFunctionShortcutAction(const std::string& action_id,
     return true;
   }
   if (action_id == "toggle_view_only") {
-    if (!props || !props->connection_established_) return false;
+    if (!props || !props->connection_established_.load(std::memory_order_acquire))
+      return false;
     SetSessionViewOnly(props, props->control_mouse_);
     ShowStreamActionToast(
         *view, localization::Literal(

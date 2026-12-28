@@ -927,7 +927,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   if (!props) return;
   if (microphone_target_ == props) StopMicrophone();
   if (props->extended_display_only_.load() && props->peer_ &&
-      props->connection_established_) {
+      props->connection_established_.load(std::memory_order_acquire)) {
     // Explicit user close: request immediate virtual display teardown on host
     // instead of waiting for the 10-second unexpected-disconnect grace period.
     RemoteAction stop_action{};
@@ -955,7 +955,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
     transfers_.Cancel(props->peer_events_.get());
   }
   transfers_.ArchiveSession(props);
-  props->connection_established_ = false;
+  props->connection_established_.store(false, std::memory_order_release);
   props->streaming_ = false;
   props->connection_status_.store(MiniRtcConnectionClosed);
   std::shared_ptr<std::vector<unsigned char>> frame_snapshot;
@@ -1215,8 +1215,8 @@ void GuiRuntime::HandleSessionCleanup() {
     it = pending_reconnects_.erase(it);
   }
   for (const auto& [id, request] : reconnects) {
-    ConnectTo(id, request.password.c_str(), request.remember_password, false,
-              request.mode);
+    ConnectTo(id, request.password.c_str(), request.remember_password,
+              request.bypass_presence_check, request.mode);
   }
 }
 
@@ -1351,9 +1351,11 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   }
   if (close || session_cleanup_tasks_.count(remote_id) || pending_reconnects_.count(remote_id)) {
     pending_reconnects_.try_emplace(remote_id, PendingReconnect{
-        password ? password : "", remember_password, mode});
+        password ? password : "", remember_password, mode, bypass_presence_check});
+    auto& queued = pending_reconnects_.at(remote_id);
+    queued.bypass_presence_check =
+        queued.bypass_presence_check || bypass_presence_check;
     if (!background) {
-      auto& queued = pending_reconnects_.at(remote_id);
       queued.mode.background = false;
       queued.mode.view_only = mode.view_only && !mode.file_transfer &&
                               !mode.port_forward && !mode.remote_update;
@@ -1393,7 +1395,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       }
     }
     if (exists && !stale->closing_.load() &&
-        !stale->connection_established_) {
+        !stale->connection_established_.load(std::memory_order_acquire)) {
       const auto status = stale->connection_status_.load();
       const bool rejected = stale->join_attempt_ &&
           MiniRtcPollTrackedJoin(stale->peer_, stale->join_attempt_) == MiniRtcJoinProgressRejected;
@@ -1401,7 +1403,9 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           status == MiniRtcConnectionProxyRelayUnavailable ||
           status == MiniRtcConnectionFailed ||
           status == MiniRtcConnectionClosed) {
-        pending_reconnects_[remote_id] = {password ? password : "", remember_password, mode};
+        pending_reconnects_[remote_id] = {
+            password ? password : "", remember_password, mode,
+            bypass_presence_check};
         CloseRemoteSession(stale);
         LOG_INFO("Reconnecting after terminal peer status {}",
                  static_cast<int>(status));
@@ -1586,7 +1590,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       }
     }
   }
-  if (!props->connection_established_) {
+  if (!props->connection_established_.load(std::memory_order_acquire)) {
     if (!background && !mode.remote_update) show_connection_status_window_ = true;
 
     if (props->join_attempt_) return 0;  // A duplicate click shares the original deadline.
