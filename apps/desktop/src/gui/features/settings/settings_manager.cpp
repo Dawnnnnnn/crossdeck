@@ -19,7 +19,6 @@
 #if defined(_WIN32)
 #include <io.h>
 #include <windows.h>
-#include <wincrypt.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -28,6 +27,7 @@
 
 #include "credential_store.h"
 #include "common/build_flavor.h"
+#include "common/credential_cache_codec.h"
 #include "common/filesystem_utf8.h"
 #include "common/private_file.h"
 #include "localization.h"
@@ -41,60 +41,6 @@ namespace crossdesk {
 namespace {
 
 #if defined(_WIN32)
-constexpr char kDpapiCacheMagic[8] = {'C', 'D', 'D', 'P', 'A', 'P', 'I', '1'};
-
-bool ProtectCachePayloadWindows(const void *data, size_t size,
-                                std::string &encoded) {
-  DATA_BLOB input{static_cast<DWORD>(size),
-                  const_cast<BYTE *>(static_cast<const BYTE *>(data))};
-  DATA_BLOB output{};
-  if (!CryptProtectData(&input, L"CrossDeck credential cache", nullptr, nullptr,
-                        nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) {
-    return false;
-  }
-  encoded.assign(kDpapiCacheMagic, sizeof(kDpapiCacheMagic));
-  encoded.append(reinterpret_cast<const char *>(output.pbData), output.cbData);
-  SecureZeroMemory(output.pbData, output.cbData);
-  LocalFree(output.pbData);
-  return true;
-}
-
-bool UnprotectCachePayloadWindows(const std::string &raw, void *out,
-                                  size_t expected_size, bool *was_dpapi,
-                                  const char **failure_reason = nullptr) {
-  if (was_dpapi) *was_dpapi = false;
-  if (failure_reason) *failure_reason = nullptr;
-  if (raw.size() > sizeof(kDpapiCacheMagic) &&
-      std::memcmp(raw.data(), kDpapiCacheMagic, sizeof(kDpapiCacheMagic)) == 0) {
-    if (was_dpapi) *was_dpapi = true;
-    const size_t cipher_size = raw.size() - sizeof(kDpapiCacheMagic);
-    DATA_BLOB input{
-        static_cast<DWORD>(cipher_size),
-        reinterpret_cast<BYTE *>(const_cast<char *>(raw.data() + sizeof(kDpapiCacheMagic)))};
-    DATA_BLOB output{};
-    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
-                            CRYPTPROTECT_UI_FORBIDDEN, &output)) {
-      if (failure_reason) *failure_reason = "DPAPI decryption failed";
-      return false;
-    }
-    const bool ok = output.cbData == expected_size;
-    if (ok) {
-      std::memcpy(out, output.pbData, expected_size);
-    } else if (failure_reason) {
-      *failure_reason = "decrypted cache payload size mismatch";
-    }
-    SecureZeroMemory(output.pbData, output.cbData);
-    LocalFree(output.pbData);
-    return ok;
-  }
-  if (raw.size() == expected_size) {
-    std::memcpy(out, raw.data(), expected_size);
-    return true;
-  }
-  if (failure_reason) *failure_reason = "unexpected cache payload size";
-  return false;
-}
-
 bool ReadWindowsPrivateCache(const std::filesystem::path &path,
                              std::string &content,
                              bool *needs_hardening = nullptr) {
@@ -113,12 +59,16 @@ bool WriteWindowsProtectedCache(const std::filesystem::path &target,
   try {
     private_file::EnsureDirectory(target.parent_path(), true);
     std::string payload;
-    if (!ProtectCachePayloadWindows(data, size, payload)) {
+    credential_cache::ScopedStringCleanse cleanse_payload(payload);
+    bool used_dpapi = false;
+    if (!credential_cache::EncodeWindowsPayloadWithFallback(
+            data, size, payload, &used_dpapi)) {
+      return false;
+    }
+    if (!used_dpapi) {
       LOG_WARN("DPAPI CryptProtectData unavailable for credential cache; falling back to private_file ACL storage");
-      payload.assign(static_cast<const char *>(data), size);
     }
     private_file::Write(target, payload);
-    SecureZeroMemory(payload.data(), payload.size());
     return true;
   } catch (const std::exception &e) {
     LOG_ERROR("Failed to write protected credential cache '{}': {}",
@@ -515,8 +465,10 @@ bool SettingsManager::ReadV3Locked(bool *upgraded_from_legacy,
   if (upgraded_from_legacy) *upgraded_from_legacy = false;
   if (acl_needs_hardening) *acl_needs_hardening = false;
   CacheV3 loaded{};
+  credential_cache::ScopedCleanse<CacheV3> cleanse_loaded(loaded);
 #if defined(_WIN32)
   std::string raw;
+  credential_cache::ScopedStringCleanse cleanse_raw(raw);
   bool legacy_acl = false;
   const auto path = PathFromUtf8(owner_.cache_path_) / "secure_cache_v3.enc";
   if (!ReadWindowsPrivateCache(path, raw, &legacy_acl)) {
@@ -524,9 +476,8 @@ bool SettingsManager::ReadV3Locked(bool *upgraded_from_legacy,
   }
   bool was_dpapi = false;
   const char *decode_error = nullptr;
-  const bool decoded = UnprotectCachePayloadWindows(
+  const bool decoded = credential_cache::DecodeWindowsPayloadExact(
       raw, &loaded, sizeof(loaded), &was_dpapi, &decode_error);
-  SecureZeroMemory(raw.data(), raw.size());
   if (!decoded) {
     LOG_WARN("Ignore corrupted v3 credential cache ({})",
              decode_error ? decode_error : "invalid payload");
@@ -573,16 +524,18 @@ bool SettingsManager::ReadV3Locked(bool *upgraded_from_legacy,
 }
 
 bool SettingsManager::ReadV2Locked() {
+  CacheV2 loaded{};
+  credential_cache::ScopedCleanse<CacheV2> cleanse_loaded(loaded);
 #if defined(_WIN32)
   std::string raw;
+  credential_cache::ScopedStringCleanse cleanse_raw(raw);
   const auto path = PathFromUtf8(owner_.cache_path_) / "secure_cache_v2.enc";
   if (!ReadWindowsPrivateCache(path, raw)) {
     return false;
   }
   const char *decode_error = nullptr;
-  const bool decoded = UnprotectCachePayloadWindows(
-      raw, &cache_v2_, sizeof(cache_v2_), nullptr, &decode_error);
-  SecureZeroMemory(raw.data(), raw.size());
+  const bool decoded = credential_cache::DecodeWindowsPayloadExact(
+      raw, &loaded, sizeof(loaded), nullptr, &decode_error);
   if (!decoded) {
     LOG_WARN("Ignore corrupted v2 credential cache ({})",
              decode_error ? decode_error : "invalid payload");
@@ -590,7 +543,7 @@ bool SettingsManager::ReadV2Locked() {
   }
 #elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   if (!ReadCredentialCache(owner_.cache_path_ + "/secure_cache_v2.enc",
-                           &cache_v2_, sizeof(cache_v2_))) {
+                           &loaded, sizeof(loaded))) {
     return false;
   }
 #else
@@ -599,16 +552,16 @@ bool SettingsManager::ReadV2Locked() {
   if (!cache_v2_file) {
     return false;
   }
-  cache_v2_file.read(reinterpret_cast<char *>(&cache_v2_), sizeof(cache_v2_));
+  cache_v2_file.read(reinterpret_cast<char *>(&loaded), sizeof(loaded));
   if (cache_v2_file.gcount() !=
-      static_cast<std::streamsize>(sizeof(cache_v2_))) {
+      static_cast<std::streamsize>(sizeof(loaded))) {
     return false;
   }
 #endif
-  cache_v2_
-      .client_id_with_password[sizeof(cache_v2_.client_id_with_password) - 1] =
+  loaded.client_id_with_password[sizeof(loaded.client_id_with_password) - 1] =
       '\0';
-  cache_v2_.self_hosted_id[sizeof(cache_v2_.self_hosted_id) - 1] = '\0';
+  loaded.self_hosted_id[sizeof(loaded.self_hosted_id) - 1] = '\0';
+  cache_v2_ = loaded;
   return true;
 }
 
@@ -628,12 +581,12 @@ bool SettingsManager::LoadDeviceStatus() {
   } else if (std::filesystem::exists(cache / "secure_cache.enc")) {
 #ifdef _WIN32
     std::string raw;
+    credential_cache::ScopedStringCleanse cleanse_raw(raw);
     if (!ReadWindowsPrivateCache(cache / "secure_cache.enc", raw) ||
-        !UnprotectCachePayloadWindows(raw, &cache_v1_, sizeof(cache_v1_), nullptr)) {
-      SecureZeroMemory(raw.data(), raw.size());
+        !credential_cache::DecodeWindowsPayloadExact(
+            raw, &cache_v1_, sizeof(cache_v1_), nullptr)) {
       return false;
     }
-    SecureZeroMemory(raw.data(), raw.size());
 #else
     if (!ReadCredentialCache(cache / "secure_cache.enc", &cache_v1_, sizeof(cache_v1_)))
       return false;
@@ -687,13 +640,13 @@ int SettingsManager::Load() {
   } else {
 #if defined(_WIN32)
     std::string raw_v1;
+    credential_cache::ScopedStringCleanse cleanse_raw_v1(raw_v1);
     const auto cache_dir = PathFromUtf8(owner_.cache_path_);
     bool loaded_v1 = false;
     if (ReadWindowsPrivateCache(cache_dir / "secure_cache.enc", raw_v1)) {
       const char *decode_error = nullptr;
-      loaded_v1 = UnprotectCachePayloadWindows(
+      loaded_v1 = credential_cache::DecodeWindowsPayloadExact(
           raw_v1, &cache_v1_, sizeof(cache_v1_), nullptr, &decode_error);
-      SecureZeroMemory(raw_v1.data(), raw_v1.size());
       if (!loaded_v1) {
         LOG_WARN("Ignore corrupted v1 credential cache ({})",
                  decode_error ? decode_error : "invalid payload");

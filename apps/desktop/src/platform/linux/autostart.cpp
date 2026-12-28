@@ -3,11 +3,15 @@
 #include <limits.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+
+#include "rd_log.h"
 
 namespace crossdesk::platform {
 namespace {
@@ -33,6 +37,7 @@ std::string LoginCommand(const std::string& executable) {
 }
 
 std::filesystem::path AutostartPath(const std::string& app_name) {
+  if (app_name.empty()) return {};
   const char* config = std::getenv("XDG_CONFIG_HOME");
   if (config && *config) return std::filesystem::path(config) / "autostart" / (app_name + ".desktop");
   const char* home = std::getenv("HOME");
@@ -46,19 +51,32 @@ bool WriteDesktopEntry(const std::filesystem::path& path,
   // In particular, a failed migration must leave the previous entry intact.
   std::string temporary = path.string() + ".XXXXXX";
   const int fd = mkstemp(temporary.data());
-  if (fd < 0) return false;
+  if (fd < 0) {
+    const int err = errno;
+    LOG_ERROR("Cannot create temporary Linux autostart entry '{}': {} ({})",
+              temporary, std::strerror(err), err);
+    return false;
+  }
   std::FILE* file = fdopen(fd, "w");
   if (!file) {
+    const int err = errno;
     close(fd);
     std::remove(temporary.c_str());
+    LOG_ERROR("Cannot open temporary Linux autostart entry '{}': {} ({})",
+              temporary, std::strerror(err), err);
     return false;
   }
   const bool written =
       std::fwrite(contents.data(), 1, contents.size(), file) == contents.size();
+  const int write_err = written ? 0 : errno;
   const bool closed = std::fclose(file) == 0;
+  const int close_err = closed ? 0 : errno;
   if (written && closed && std::rename(temporary.c_str(), path.c_str()) == 0)
     return true;
+  const int err = !written ? write_err : (!closed ? close_err : errno);
   std::remove(temporary.c_str());
+  LOG_ERROR("Cannot persist Linux autostart entry '{}': {} ({})",
+            path.string(), std::strerror(err), err);
   return false;
 }
 
@@ -78,12 +96,23 @@ std::string GetAutostartExecutablePath() {
 
 bool EnableAutostart(const std::string& app_name,
                      const std::string& executable_path) {
+  if (executable_path.empty()) {
+    LOG_ERROR("Cannot enable Linux autostart: executable path is empty");
+    return false;
+  }
   const std::filesystem::path path = AutostartPath(app_name);
-  if (path.empty()) return false;
+  if (path.empty()) {
+    LOG_ERROR("Cannot enable Linux autostart: XDG_CONFIG_HOME/HOME is unavailable");
+    return false;
+  }
 
   std::error_code error;
   std::filesystem::create_directories(path.parent_path(), error);
-  if (error) return false;
+  if (error) {
+    LOG_ERROR("Cannot create Linux autostart directory '{}': {} ({})",
+              path.parent_path().string(), error.message(), error.value());
+    return false;
+  }
 
   return WriteDesktopEntry(path,
       "[Desktop Entry]\n"
@@ -98,19 +127,39 @@ bool EnableAutostart(const std::string& app_name,
 
 bool MigrateLegacyAutostart(const std::string& app_name) {
   const auto launcher = GetAutostartExecutablePath();
-  if (launcher.empty()) return false;
+  if (launcher.empty()) {
+    LOG_ERROR("Cannot migrate Linux autostart: executable path is unavailable");
+    return false;
+  }
   const std::filesystem::path path = AutostartPath(app_name);
-  if (path.empty()) return false;
+  if (path.empty()) {
+    LOG_ERROR("Cannot migrate Linux autostart: XDG_CONFIG_HOME/HOME is unavailable");
+    return false;
+  }
   std::error_code error;
   const bool exists = std::filesystem::exists(path, error);
-  if (error) return false;
+  if (error) {
+    LOG_ERROR("Cannot inspect Linux autostart entry '{}': {} ({})",
+              path.string(), error.message(), error.value());
+    return false;
+  }
   if (!exists) return true;
-  if (!std::filesystem::is_regular_file(path, error) || error) return false;
+  if (!std::filesystem::is_regular_file(path, error) || error) {
+    LOG_ERROR("Cannot migrate non-regular Linux autostart entry '{}'{}",
+              path.string(), error ? (": " + error.message()) : "");
+    return false;
+  }
 
   std::ifstream file(path);
-  if (!file.is_open()) return false;
+  if (!file.is_open()) {
+    LOG_ERROR("Cannot open Linux autostart entry '{}' for migration", path.string());
+    return false;
+  }
   std::string contents((std::istreambuf_iterator<char>(file)), {});
-  if (file.bad()) return false;
+  if (file.bad()) {
+    LOG_ERROR("Cannot read Linux autostart entry '{}' for migration", path.string());
+    return false;
+  }
   file.close();
 
   bool desktop_entry = false;
@@ -140,14 +189,31 @@ bool MigrateLegacyAutostart(const std::string& app_name) {
 
 bool DisableAutostart(const std::string& app_name) {
   const std::filesystem::path path = AutostartPath(app_name);
-  if (path.empty()) return false;
+  if (path.empty()) {
+    LOG_ERROR("Cannot disable Linux autostart: XDG_CONFIG_HOME/HOME is unavailable");
+    return false;
+  }
   std::error_code error;
-  return std::filesystem::remove(path, error) && !error;
+  std::filesystem::remove(path, error);
+  if (error) {
+    LOG_ERROR("Cannot remove Linux autostart entry '{}': {} ({})",
+              path.string(), error.message(), error.value());
+    return false;
+  }
+  return true;
 }
 
 bool IsAutostartEnabled(const std::string& app_name) {
   const std::filesystem::path path = AutostartPath(app_name);
-  return !path.empty() && std::filesystem::is_regular_file(path);
+  if (path.empty()) return false;
+  std::error_code error;
+  const bool enabled = std::filesystem::is_regular_file(path, error);
+  if (error && error != std::errc::no_such_file_or_directory &&
+      error != std::errc::not_a_directory) {
+    LOG_ERROR("Cannot inspect Linux autostart entry '{}': {} ({})",
+              path.string(), error.message(), error.value());
+  }
+  return !error && enabled;
 }
 
 }  // namespace crossdesk::platform

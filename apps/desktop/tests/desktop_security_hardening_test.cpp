@@ -24,6 +24,8 @@
 #include <vector>
 
 #include "autostart/autostart.h"
+#include "common/credential_cache.h"
+#include "common/credential_cache_codec.h"
 #include "common/desktop_automation.h"
 #include "common/private_file.h"
 #include "config_center/config_center.h"
@@ -2613,6 +2615,378 @@ bool TestUx3QualityPresetsAndPrivacyControlState() {
   return ok;
 }
 
+bool TestCredentialCacheCodecAndSharedIdentityFlow() {
+  using namespace crossdesk::credential_cache;
+  bool ok = true;
+
+  auto make_v3 = [](const char* client_id, unsigned char key_seed,
+                    unsigned char iv_seed) {
+    CacheV3 cache{};
+    cache.magic = kMagic;
+    cache.version = kVersion;
+    const size_t id_len = std::strlen(client_id);
+    const size_t copy_len =
+        id_len < (sizeof(cache.base.client_id_with_password) - 1)
+            ? id_len
+            : (sizeof(cache.base.client_id_with_password) - 1);
+    std::memcpy(cache.base.client_id_with_password, client_id, copy_len);
+    for (size_t i = 0; i < sizeof(cache.base.key); ++i) {
+      cache.base.key[i] = static_cast<unsigned char>(key_seed + i);
+      cache.base.iv[i] = static_cast<unsigned char>(iv_seed + i);
+    }
+    cache.checksum = Checksum(&cache, offsetof(CacheV3, checksum));
+    return cache;
+  };
+
+  auto mock_protect = [](const void* data, size_t size,
+                         std::string& ciphertext) -> bool {
+    const auto* src = static_cast<const unsigned char*>(data);
+    ciphertext.resize(size + 4);
+    ciphertext[0] = 'M';
+    ciphertext[1] = 'O';
+    ciphertext[2] = 'C';
+    ciphertext[3] = 'K';
+    for (size_t i = 0; i < size; ++i) {
+      ciphertext[4 + i] = static_cast<char>(src[i] ^ static_cast<unsigned char>(0xA5u + (i & 0x1Fu)));
+    }
+    return true;
+  };
+
+  auto mock_unprotect = [](const void* cipher, size_t cipher_size,
+                           std::string& plaintext) -> bool {
+    if (cipher_size < 4 || std::memcmp(cipher, "MOCK", 4) != 0) {
+      return false;
+    }
+    const auto* src = static_cast<const unsigned char*>(cipher) + 4;
+    const size_t plain_size = cipher_size - 4;
+    plaintext.resize(plain_size);
+    for (size_t i = 0; i < plain_size; ++i) {
+      plaintext[i] = static_cast<char>(src[i] ^ static_cast<unsigned char>(0xA5u + (i & 0x1Fu)));
+    }
+    return true;
+  };
+
+  auto unavailable_protect = [](const void*, size_t, std::string&) -> bool {
+    return false;
+  };
+
+  // 1. CDDPAPI1 wrap/unwrap roundtrip for CacheV3, CacheV2, and CacheV1.
+  {
+    const CacheV3 v3 = make_v3("123456789@abc123", 0x10u, 0x80u);
+    std::string encoded;
+    ok &= Expect(EncodeProtectedPayload(&v3, sizeof(v3), encoded, mock_protect),
+                 "EncodeProtectedPayload must succeed for CacheV3");
+    ok &= Expect(HasDpapiMagicPrefix(encoded) &&
+                     encoded.size() > kDpapiCacheMagicSize + sizeof(v3),
+                 "encoded payload must carry CDDPAPI1 magic prefix");
+    ok &= Expect(encoded.find("123456789@abc123") == std::string::npos,
+                 "protected payload must not contain plaintext device credentials");
+
+    CacheV3 decoded{};
+    bool was_dpapi = false;
+    const char* reason = "stale";
+    ok &= Expect(DecodePayloadExact(encoded, &decoded, sizeof(decoded),
+                                    &was_dpapi, &reason, mock_unprotect) &&
+                     was_dpapi && reason == nullptr && Valid(decoded) &&
+                     std::memcmp(&decoded, &v3, sizeof(v3)) == 0,
+                 "DecodePayloadExact must roundtrip CDDPAPI1 CacheV3");
+
+    CacheV2 v2 = v3.base;
+    std::string encoded_v2;
+    CacheV2 decoded_v2{};
+    ok &= Expect(EncodeProtectedPayload(&v2, sizeof(v2), encoded_v2, mock_protect) &&
+                     DecodePayloadExact(encoded_v2, &decoded_v2, sizeof(decoded_v2),
+                                        &was_dpapi, &reason, mock_unprotect) &&
+                     was_dpapi && std::memcmp(&decoded_v2, &v2, sizeof(v2)) == 0,
+                 "DecodePayloadExact must roundtrip CDDPAPI1 CacheV2");
+
+    CacheV1 v1{};
+    const char* v1_id = "987654321@xyz789";
+    std::memcpy(v1.client_id_with_password, v1_id, std::strlen(v1_id));
+    std::memcpy(v1.key, v3.base.key, sizeof(v1.key));
+    std::memcpy(v1.iv, v3.base.iv, sizeof(v1.iv));
+    std::string encoded_v1;
+    CacheV1 decoded_v1{};
+    ok &= Expect(EncodeProtectedPayload(&v1, sizeof(v1), encoded_v1, mock_protect) &&
+                     DecodePayloadExact(encoded_v1, &decoded_v1, sizeof(decoded_v1),
+                                        &was_dpapi, &reason, mock_unprotect) &&
+                     was_dpapi && std::memcmp(&decoded_v1, &v1, sizeof(v1)) == 0,
+                 "DecodePayloadExact must roundtrip CDDPAPI1 CacheV1");
+  }
+
+  // 2. Legacy raw plaintext fallback (without invoking unprotect_fn).
+  {
+    const CacheV3 legacy_v3 = make_v3("555666777@legacy", 0x22u, 0x99u);
+    const std::string raw(reinterpret_cast<const char*>(&legacy_v3), sizeof(legacy_v3));
+    bool unprotect_called = false;
+    bool was_dpapi = true;
+    const char* reason = "stale";
+    CacheV3 decoded{};
+    ok &= Expect(!HasDpapiMagicPrefix(raw) &&
+                     DecodePayloadExact(raw, &decoded, sizeof(decoded), &was_dpapi, &reason,
+                                        [&](const void*, size_t, std::string&) {
+                                          unprotect_called = true;
+                                          return false;
+                                        }) &&
+                     !was_dpapi && !unprotect_called && reason == nullptr &&
+                     Valid(decoded) && std::memcmp(&decoded, &legacy_v3, sizeof(legacy_v3)) == 0,
+                 "legacy raw plaintext CacheV3 must decode without calling DPAPI unprotect");
+  }
+
+  // 3. Reject truncated CDDPAPI1 header, corrupt ciphertext, size mismatch, and bad raw size.
+  {
+    const std::string truncated_magic(kDpapiCacheMagic, kDpapiCacheMagicSize);
+    bool unprotect_called = false;
+    bool was_dpapi = false;
+    const char* reason = nullptr;
+    CacheV3 decoded{};
+    ok &= Expect(!DecodePayloadExact(truncated_magic, &decoded, sizeof(decoded),
+                                     &was_dpapi, &reason,
+                                     [&](const void*, size_t, std::string&) {
+                                       unprotect_called = true;
+                                       return true;
+                                     }) &&
+                     was_dpapi && !unprotect_called &&
+                     reason != nullptr &&
+                     std::string_view(reason) == "truncated DPAPI cache payload",
+                 "truncated 8-byte CDDPAPI1 header must be rejected without calling unprotect");
+
+    const CacheV3 v3 = make_v3("111222333@pass00", 0x31u, 0x42u);
+    std::string corrupt;
+    ok &= Expect(EncodeProtectedPayload(&v3, sizeof(v3), corrupt, mock_protect),
+                 "encode valid payload before corrupting");
+    corrupt[kDpapiCacheMagicSize] ^= 0xFF;  // Break MOCK header so unprotect fails.
+    CacheV3 sentinel{};
+    std::memset(&sentinel, 0x5A, sizeof(sentinel));
+    CacheV3 out = sentinel;
+    ok &= Expect(!DecodePayloadExact(corrupt, &out, sizeof(out), &was_dpapi, &reason,
+                                     mock_unprotect) &&
+                     was_dpapi && reason != nullptr &&
+                     std::string_view(reason) == "DPAPI decryption failed" &&
+                     std::memcmp(&out, &sentinel, sizeof(out)) == 0,
+                 "corrupt CDDPAPI1 ciphertext must fail decryption and leave output untouched");
+
+    // Decrypted size mismatch (CacheV2 wrapped inside CDDPAPI1, decoded as CacheV3).
+    std::string wrong_type;
+    ok &= Expect(EncodeProtectedPayload(&v3.base, sizeof(v3.base), wrong_type, mock_protect) &&
+                     !DecodePayloadExact(wrong_type, &decoded, sizeof(decoded),
+                                         &was_dpapi, &reason, mock_unprotect) &&
+                     was_dpapi && reason != nullptr &&
+                     std::string_view(reason) == "decrypted cache payload size mismatch",
+                 "CDDPAPI1 payload with mismatched decrypted size must be rejected");
+
+    // Raw non-DPAPI payload of unexpected length.
+    ok &= Expect(!DecodePayloadExact("too-short", &decoded, sizeof(decoded),
+                                     &was_dpapi, &reason, mock_unprotect) &&
+                     !was_dpapi && reason != nullptr &&
+                     std::string_view(reason) == "unexpected cache payload size",
+                 "unexpected raw plaintext size must be rejected");
+  }
+
+  // 4. EncodePayloadWithFallback: DPAPI available vs SYSTEM/no-profile fallback.
+  {
+    const CacheV3 v3 = make_v3("222333444@sys001", 0x55u, 0xAAu);
+    std::string fallback_payload;
+    bool used_dpapi = true;
+    ok &= Expect(EncodePayloadWithFallback(&v3, sizeof(v3), fallback_payload,
+                                           &used_dpapi, unavailable_protect) &&
+                     !used_dpapi && !HasDpapiMagicPrefix(fallback_payload) &&
+                     fallback_payload.size() == sizeof(v3),
+                 "EncodePayloadWithFallback must fall back to raw plaintext when protect fails");
+
+    CacheV3 decoded{};
+    bool was_dpapi = true;
+    ok &= Expect(DecodePayloadExact(fallback_payload, &decoded, sizeof(decoded),
+                                    &was_dpapi, nullptr, mock_unprotect) &&
+                     !was_dpapi && Valid(decoded) &&
+                     std::memcmp(&decoded, &v3, sizeof(v3)) == 0,
+                 "fallback raw plaintext payload must decode cleanly via DecodePayloadExact");
+  }
+
+  // 5. ScopedCleanse and ScopedStringCleanse zero sensitive memory on normal & exception exits.
+  {
+    CacheV3 sensitive = make_v3("999888777@secret", 0x77u, 0x88u);
+    try {
+      ScopedCleanse<CacheV3> guard(sensitive);
+      throw std::runtime_error("forced unwind");
+    } catch (const std::runtime_error&) {
+    }
+    const auto* raw_bytes = reinterpret_cast<const unsigned char*>(&sensitive);
+    bool all_zero = true;
+    for (size_t i = 0; i < sizeof(sensitive); ++i) {
+      if (raw_bytes[i] != 0) {
+        all_zero = false;
+        break;
+      }
+    }
+    ok &= Expect(all_zero, "ScopedCleanse must zero CacheV3 bytes even across exceptions");
+
+    unsigned char raw_key[32]{};
+    std::memset(raw_key, 0x5Au, sizeof(raw_key));
+    SecureCleanse(raw_key, sizeof(raw_key));
+    bool key_zeroed = true;
+    for (unsigned char byte : raw_key) {
+      if (byte != 0) {
+        key_zeroed = false;
+        break;
+      }
+    }
+    ok &= Expect(key_zeroed, "SecureCleanse must zero every byte of a raw buffer");
+
+    std::string secret(64, 'S');
+    try {
+      ScopedStringCleanse guard(secret);
+      throw std::runtime_error("forced unwind");
+    } catch (const std::runtime_error&) {
+    }
+    ok &= Expect(secret.empty(),
+                 "ScopedStringCleanse must cleanse and clear std::string across exceptions");
+  }
+
+  // 6. ExtractLocalCipherFromPayload + simulated SerializeSnapshot / PreserveLocalCipher / Import.
+  {
+    const CacheV3 initial = make_v3("444555666@host99", 0x11u, 0x61u);
+    std::string on_disk_v3;
+    bool used_dpapi = false;
+    ok &= Expect(EncodePayloadWithFallback(&initial, sizeof(initial), on_disk_v3,
+                                           &used_dpapi, mock_protect) && used_dpapi,
+                 "initial save must DPAPI-wrap secure_cache_v3.enc");
+
+    // 6a. SerializeSnapshot: unwrap CDDPAPI1, validate, strip local key/iv.
+    CacheV3 snapshot_cache{};
+    bool was_dpapi = false;
+    ok &= Expect(DecodePayloadExact(on_disk_v3, &snapshot_cache, sizeof(snapshot_cache),
+                                    &was_dpapi, nullptr, mock_unprotect) &&
+                     was_dpapi && Valid(snapshot_cache),
+                 "SerializeSnapshot must unwrap CDDPAPI1 secure_cache_v3.enc before ValidateCache");
+    std::memset(snapshot_cache.base.key, 0, sizeof(snapshot_cache.base.key));
+    std::memset(snapshot_cache.base.iv, 0, sizeof(snapshot_cache.base.iv));
+    snapshot_cache.checksum = Checksum(&snapshot_cache, offsetof(CacheV3, checksum));
+    ok &= Expect(Valid(snapshot_cache), "stripped snapshot CacheV3 must have valid checksum");
+
+    // 6b. PreserveLocalCipher + Import (GUI): extract key/iv from DPAPI v3, write DPAPI v3, drop v2/v1.
+    std::unordered_map<std::string, std::string> gui_store;
+    gui_store["secure_cache_v3.enc"] = on_disk_v3;
+    gui_store["secure_cache_v2.enc"] = std::string(reinterpret_cast<const char*>(&initial.base), sizeof(initial.base));
+    gui_store["secure_cache.enc"] = "obsolete-v1";
+
+    CacheV3 imported = snapshot_cache;
+    const char* extract_error = nullptr;
+    ok &= Expect(ExtractLocalCipherFromPayload("secure_cache_v3.enc",
+                                               gui_store["secure_cache_v3.enc"],
+                                               imported.base.key, imported.base.iv,
+                                               &extract_error, mock_unprotect) &&
+                     extract_error == nullptr &&
+                     std::memcmp(imported.base.key, initial.base.key, sizeof(initial.base.key)) == 0 &&
+                     std::memcmp(imported.base.iv, initial.base.iv, sizeof(initial.base.iv)) == 0,
+                 "PreserveLocalCipher must recover local key/iv from CDDPAPI1 secure_cache_v3.enc");
+    imported.checksum = Checksum(&imported, offsetof(CacheV3, checksum));
+
+    std::string rewritten_v3;
+    ok &= Expect(EncodePayloadWithFallback(&imported, sizeof(imported), rewritten_v3,
+                                           &used_dpapi, mock_protect) &&
+                     used_dpapi && HasDpapiMagicPrefix(rewritten_v3),
+                 "Import must re-write secure_cache_v3.enc with CDDPAPI1 protection");
+    gui_store["secure_cache_v3.enc"] = rewritten_v3;
+    gui_store.erase("secure_cache_v2.enc");
+    gui_store.erase("secure_cache.enc");
+
+    // 6c. Subsequent Publish (SerializeSnapshot) succeeds and v2/v1 remain absent.
+    CacheV3 published{};
+    ok &= Expect(gui_store.count("secure_cache_v2.enc") == 0 &&
+                     gui_store.count("secure_cache.enc") == 0 &&
+                     DecodePayloadExact(gui_store["secure_cache_v3.enc"], &published,
+                                        sizeof(published), &was_dpapi, nullptr, mock_unprotect) &&
+                     was_dpapi && Valid(published) &&
+                     std::strcmp(published.base.client_id_with_password, "444555666@host99") == 0,
+                 "Publish after Import must unwrap CDDPAPI1 v3 with no legacy plaintext revival");
+
+    // 6d. ExtractLocalCipherFromPayload also supports v2 and v1 (both DPAPI and plaintext)
+    //     and rejects corrupted v3 checksum or undecryptable CDDPAPI1 without clobbering output.
+    unsigned char key_out[16]{};
+    unsigned char iv_out[16]{};
+    CacheV3 bad_checksum = initial;
+    bad_checksum.checksum ^= 0x1u;
+    std::string bad_checksum_dpapi;
+    ok &= Expect(EncodeProtectedPayload(&bad_checksum, sizeof(bad_checksum),
+                                        bad_checksum_dpapi, mock_protect) &&
+                     !ExtractLocalCipherFromPayload("secure_cache_v3.enc", bad_checksum_dpapi,
+                                                    key_out, iv_out, &extract_error, mock_unprotect) &&
+                     extract_error != nullptr &&
+                     std::string_view(extract_error) == "invalid v3 cache checksum",
+                 "ExtractLocalCipherFromPayload must reject v3 cache with bad checksum");
+
+    const std::string raw_v2(reinterpret_cast<const char*>(&initial.base), sizeof(initial.base));
+    ok &= Expect(ExtractLocalCipherFromPayload("secure_cache_v2.enc", raw_v2,
+                                               key_out, iv_out, &extract_error, mock_unprotect) &&
+                     std::memcmp(key_out, initial.base.key, sizeof(key_out)) == 0 &&
+                     std::memcmp(iv_out, initial.base.iv, sizeof(iv_out)) == 0,
+                 "ExtractLocalCipherFromPayload must support legacy plaintext v2");
+
+    CacheV1 v1{};
+    std::memcpy(v1.key, initial.base.key, sizeof(v1.key));
+    std::memcpy(v1.iv, initial.base.iv, sizeof(v1.iv));
+    std::string dpapi_v1;
+    std::memset(key_out, 0, sizeof(key_out));
+    std::memset(iv_out, 0, sizeof(iv_out));
+    ok &= Expect(EncodeProtectedPayload(&v1, sizeof(v1), dpapi_v1, mock_protect) &&
+                     ExtractLocalCipherFromPayload("secure_cache.enc", dpapi_v1,
+                                                   key_out, iv_out, &extract_error, mock_unprotect) &&
+                     std::memcmp(key_out, initial.base.key, sizeof(key_out)) == 0 &&
+                     std::memcmp(iv_out, initial.base.iv, sizeof(iv_out)) == 0,
+                 "ExtractLocalCipherFromPayload must support DPAPI-wrapped v1");
+  }
+
+#if defined(_WIN32)
+  // 7. Real Win32 DPAPI (CryptProtectData / CryptUnprotectData) roundtrip.
+  {
+    const CacheV3 real_v3 = make_v3("777888999@win001", 0x33u, 0x93u);
+    std::string dpapi_blob;
+    bool used_dpapi = false;
+    ok &= Expect(EncodeWindowsPayloadWithFallback(&real_v3, sizeof(real_v3),
+                                                  dpapi_blob, &used_dpapi) &&
+                     used_dpapi && HasDpapiMagicPrefix(dpapi_blob),
+                 "real Win32 CryptProtectData must wrap CacheV3 with CDDPAPI1 prefix");
+
+    CacheV3 decoded{};
+    bool was_dpapi = false;
+    const char* decode_error = nullptr;
+    ok &= Expect(DecodeWindowsPayloadExact(dpapi_blob, &decoded, sizeof(decoded),
+                                           &was_dpapi, &decode_error) &&
+                     was_dpapi && decode_error == nullptr && Valid(decoded) &&
+                     std::memcmp(&decoded, &real_v3, sizeof(real_v3)) == 0,
+                 "real Win32 CryptUnprotectData must recover exact CacheV3");
+
+    unsigned char key_out[16]{};
+    unsigned char iv_out[16]{};
+    ok &= Expect(ExtractLocalCipherFromWindowsPayload("secure_cache_v3.enc", dpapi_blob,
+                                                      key_out, iv_out, &decode_error) &&
+                     std::memcmp(key_out, real_v3.base.key, sizeof(key_out)) == 0 &&
+                     std::memcmp(iv_out, real_v3.base.iv, sizeof(iv_out)) == 0,
+                 "real Win32 ExtractLocalCipherFromWindowsPayload must recover local key/iv");
+
+    // Flip a ciphertext byte and verify real DPAPI rejects tampering.
+    std::string tampered = dpapi_blob;
+    tampered.back() ^= 0xFF;
+    ok &= Expect(!DecodeWindowsPayloadExact(tampered, &decoded, sizeof(decoded),
+                                            &was_dpapi, &decode_error) &&
+                     was_dpapi && decode_error != nullptr,
+                 "real Win32 DPAPI must reject tampered CDDPAPI1 ciphertext");
+
+    // Raw legacy plaintext must still decode cleanly via DecodeWindowsPayloadExact.
+    const std::string legacy_raw(reinterpret_cast<const char*>(&real_v3), sizeof(real_v3));
+    CacheV3 legacy_decoded{};
+    ok &= Expect(DecodeWindowsPayloadExact(legacy_raw, &legacy_decoded,
+                                           sizeof(legacy_decoded), &was_dpapi, &decode_error) &&
+                     !was_dpapi && Valid(legacy_decoded) &&
+                     std::memcmp(&legacy_decoded, &real_v3, sizeof(real_v3)) == 0,
+                 "real Win32 DecodeWindowsPayloadExact must accept legacy raw plaintext CacheV3");
+  }
+#endif
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2629,6 +3003,7 @@ int main() {
   ok &= TestWindowsCredentialCacheAndMissingPathStatus();
   ok &= TestWindowsPrivateFileLegacyAclPolicyAndDiagnostics();
   ok &= TestUx3QualityPresetsAndPrivacyControlState();
+  ok &= TestCredentialCacheCodecAndSharedIdentityFlow();
 #if !defined(_WIN32)
   ok &= TestMacOsVaultHardeningAndIssue5Recovery();
 #endif

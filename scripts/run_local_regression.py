@@ -1028,6 +1028,31 @@ def run_remote_app_popup_input_test(ctx: BuildContext) -> CaseResult:
 # =============================================================================
 
 
+def run_linux_autostart_test(ctx: BuildContext) -> CaseResult:
+    return ctx.build_and_run_cpp(
+        name="linux_autostart_test",
+        suite="security",
+        sources=[
+            DESKTOP_DIR / "tests/linux_autostart_test.cpp",
+            DESKTOP_DIR / "src/platform/linux/autostart.cpp",
+            DESKTOP_DIR / "src/log/rd_log.cpp",
+        ],
+        cflags=[
+            "-std=c++20",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_INFO",
+            "-DSPDLOG_FMT_EXTERNAL",
+            f"-I{DESKTOP_DIR / 'src'}",
+            f"-I{DESKTOP_DIR / 'src/common'}",
+            f"-I{DESKTOP_DIR / 'src/log'}",
+        ],
+        ldflags=["-lspdlog", "-lfmt", "-lpthread"],
+        timeout=60,
+    )
+
+
 def run_desktop_security_hardening_test(ctx: BuildContext) -> CaseResult:
     t0 = time.monotonic()
     ok, wire_lib, err = ctx.ensure_wire_lib()
@@ -2276,6 +2301,7 @@ def build_registry() -> List[TestCase]:
             TestCase("path_manager_portable_test", "security", "Portable path manager", run_path_manager_portable_test),
             TestCase("macos_keyboard_modifier_state_test", "security", "macOS keyboard modifier state", run_macos_keyboard_modifier_state_test),
             TestCase("linux_unicode_hex_input_test", "security", "Linux Unicode hex input", run_linux_unicode_hex_input_test),
+            TestCase("linux_autostart_test", "security", "Linux autostart idempotency & error-safe behavior", run_linux_autostart_test),
             TestCase("windows_pipe_security_test", "security", "Windows pipe security & helper policy", run_windows_pipe_security_test),
             TestCase("windows_privacy_ddcci_pacer_test", "security", "Windows privacy DDC/CI pacer & UIAccess", run_windows_privacy_ddcci_pacer_test),
             TestCase("windows_sas_guard_test", "security", "Windows SAS guard", run_windows_sas_guard_test),
