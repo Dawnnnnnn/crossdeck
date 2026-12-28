@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.8.5-5 更新内容",
+    "1.8.5-6 更新内容",
+    "修复首页首次发起远程升级时误报错「对等连接已建立」并需手动点击重试的问题：将底层连接就绪状态原子化，统一快照采样与连接状态分类（已连通但尚未完成主机信息握手期间保持连接中，并补齐握手与建连有界超时保护），彻底消除首次握手竞态窗口。",
+    "修复远程升级关联边界缺陷：快速关闭并重开远程升级会话时保留免在线探测标记以避免孤儿会话，修复密码弹窗、频控冷却及提交重连窗口误锁失败态的问题，消除「下载 0% → 检查中」界面闪烁、统一串流窗口远程升级本地化错误原因，并允许被控端后台下载更新期间响应远程检查更新请求。",
+    "1.8.5-5 历史更新",
     "修复 Windows 开启开机自启保存时报错「Missing valid v3 identity cache」的问题：统一 Windows 凭据缓存的 DPAPI 封装/解包编解码，修复 Windows 守护进程共享身份同步未适配 DPAPI 加密 v3 凭据缓存导致的校验失败，并同步修复开启自启后的启动导入与改密同步；全程保持 DPAPI 保护且不再残留旧版明文 v2 缓存。",
     "加固 macOS 与 Linux 开机自启管理：macOS 启用自启时自动更新陈旧或已移动的应用路径（LaunchAgent），统一改为无异常错误码状态查询、幂等禁用与更完整的失败诊断日志。",
     "1.8.5-4 历史更新",
@@ -194,7 +197,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.5-5",
+    "What’s New in 1.8.5-6",
+    "Fixed a false first-attempt remote upgrade failure (“P2P Connected”) that required manually clicking retry: atomized the session-established state, unified connection snapshot sampling and state classification (keeping Connected-before-handshake sessions in Connecting with bounded handshake and connect timeouts), and eliminated the TOCTOU race window during initial host-info handshake.",
+    "Fixed related remote-upgrade edge cases: preserved presence-check bypass across quick close/reopen cleanup to avoid orphan sessions, prevented password prompts, cooldown windows, and rejoin transitions from falsely locking into Failed, eliminated the “Downloading 0% → Checking” UI flicker, unified localized stream-window upgrade error messages, and allowed remote update checks while the controlled host is downloading an update in the background.",
+    "Earlier in 1.8.5-5",
     "Fixed a Windows autostart save failure (“Missing valid v3 identity cache”) caused by the Windows service shared-identity sync failing to unwrap DPAPI-protected v3 credential caches: unified the DPAPI credential cache codec across GUI and service paths, also fixing subsequent launch import and password-change sync while preserving DPAPI protection without leaving legacy plaintext v2 cache files.",
     "Hardened macOS and Linux autostart management: macOS now automatically refreshes stale or moved LaunchAgent app paths when enabling autostart, with non-throwing error-code status queries, idempotent disable behavior, and detailed failure diagnostic logging across both platforms.",
     "Earlier in 1.8.5-4",
@@ -388,7 +394,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.5-5 更新內容",
+    "1.8.5-6 更新內容",
+    "修復首頁首次發起遠端升級時誤報錯「對等連線已建立」並需手動點擊重試的問題：將底層連線就緒狀態原子化，統一快照取樣與連線狀態分類（已連通但尚未完成主機資訊握手期間保持連線中，並補齊握手與建連有界逾時保護），徹底消除首次握手競態視窗。",
+    "修復遠端升級關聯邊界缺陷：快速關閉並重開遠端升級工作階段時保留免線上探測標記以避免孤兒工作階段，修復密碼彈窗、頻控冷卻及提交重連視窗誤鎖失敗態的問題，消除「下載 0% → 檢查中」介面閃爍、統一串流視窗遠端升級本地化錯誤原因，並允許被控端背景下載更新期間回應遠端檢查更新請求。",
+    "1.8.5-5 歷史更新",
     "修復 Windows 開啟開機自啟儲存時報錯「Missing valid v3 identity cache」的問題：統一 Windows 憑證快取的 DPAPI 封裝／解包編解碼，修復 Windows 系統服務共享身分同步未適配 DPAPI 加密 v3 憑證快取導致的驗證失敗，並同步修復開啟自啟後的啟動匯入與改密同步；全程維持 DPAPI 保護且不再殘留舊版明文 v2 快取。",
     "加固 macOS 與 Linux 開機自啟管理：macOS 啟用自啟時自動更新陳舊或已移動的應用程式路徑（LaunchAgent），統一改為無例外錯誤碼狀態查詢、冪等停用與更完整的失敗診斷日誌。",
     "1.8.5-4 歷史更新",
@@ -582,7 +591,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.5-5",
+    "Что нового в версии 1.8.5-6",
+    "Исправлена ложная ошибка при первой попытке удалённого обновления («P2P подключено»), требовавшая ручного повтора: состояние готовности соединения сделано атомарным, унифицированы снимок сеанса и классификация состояния (до завершения первичного рукопожатия обмена данными хоста соединение остаётся в состоянии подключения с ограниченными таймаутами рукопожатия и подключения), полностью устранён интервал гонки TOCTOU.",
+    "Исправлены смежные пограничные ошибки удалённого обновления: при быстром закрытии и повторном открытии сохраняется пропуск проверки присутствия во избежание осиротевших сеансов; окно ввода пароля, пауза ограничения частоты и переподключение больше не фиксируются ложно как сбой; устранено мерцание интерфейса «Загрузка 0% → Проверка», унифицированы локализованные сообщения об ошибках обновления в окне трансляции и разрешена удалённая проверка обновлений во время фоновой загрузки на управляемом устройстве.",
+    "Ранее в 1.8.5-5",
     "Исправлена ошибка сохранения автозапуска в Windows («Missing valid v3 identity cache»), возникавшая из-за несоответствия при синхронизации общей учётной записи службы Windows с кэшем учётных данных v3, защищённым DPAPI: унифицирован кодек кэша учётных данных DPAPI, одновременно исправлены последующий импорт при запуске и синхронизация смены пароля с сохранением защиты DPAPI и без остаточных незашифрованных файлов кэша v2.",
     "Повышена надёжность управления автозапуском в macOS и Linux: в macOS при включении автозапуска теперь автоматически обновляются устаревшие или перемещённые пути приложения в LaunchAgent; на обеих платформах добавлены безопасные проверки состояния через коды ошибок, идемпотентное отключение и подробное журналирование сбоев.",
     "Ранее в 1.8.5-4",
@@ -776,6 +788,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.5-6 の更新内容",
+    "初回リモートアップグレード時に「P2P接続済み」と誤エラー表示され手動リトライが必要になる問題を修正：セッション確立フラグをアトミック化し、接続スナップショット取得と状態分類を統一（ホスト情報ハンドシェイク完了前の接続済み状態は接続中として扱い、ハンドシェイク／接続の有界タイムアウト保護を追加）することで、初回ハンドシェイク時の競合ウィンドウを完全に解消しました。",
+    "リモートアップグレード関連のエッジケースを修正：素早い終了・再開時のクリーンアップでもプレゼンス確認スキップを維持して孤立セッションを防止し、パスワード入力・レート制限待機・再接続処理中に誤って失敗状態へ固定されないようにしました。さらに「ダウンロード 0% → 確認中」の UI ちらつき解消、ストリーム画面エラー表示の多言語統一、被制御側バックグラウンドダウンロード中のリモート更新確認にも対応しました。",
     "1.8.5-5 の更新内容",
     "Windows で自動起動を保存する際に「Missing valid v3 identity cache」エラーが発生する問題を修正：Windows サービスの共有 ID 同期が DPAPI で保護された v3 資格情報キャッシュの展開に対応していなかった不具合を統一コーデックで解消し、自動起動有効化後の起動時インポートおよびパスワード変更同期も併せて修正しました。DPAPI 保護を維持したまま旧平文 v2 キャッシュを残しません。",
     "macOS および Linux の自動起動管理を堅牢化：macOS では自動起動の有効化時に古い／移動済みの LaunchAgent アプリパスを自動更新するよう改善し、両プラットフォームで例外を投げないエラーコードによる状態確認、冪等な無効化、および詳細な失敗診断ログを追加しました。",
@@ -970,7 +985,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.5-5 업데이트 내용",
+    "1.8.5-6 업데이트 내용",
+    "홈에서 처음 원격 업그레이드를 실행할 때 “P2P 연결됨” 오류로 잘못 표시되어 수동 재시도가 필요하던 문제를 수정했습니다: 세션 연결 완료 상태를 원자화하고 연결 스냅샷 샘플링과 상태 분류를 통합(호스트 정보 핸드셰이크 완료 전 연결 상태는 연결 중으로 유지하고 핸드셰이크/연결 유한 타임아웃 보호 추가)해 초기 핸드셰이크 경쟁 창을 완전히 제거했습니다.",
+    "원격 업그레이드 관련 경계 오류를 수정했습니다: 빠른 닫기/재실행 정리 시 온라인 탐지 생략 플래그를 보존해 고아 세션을 방지하고, 비밀번호 창·요청 제한 쿨다운·재연결 구간에서 실패 상태로 잘못 고정되지 않도록 개선했으며, “다운로드 0% → 확인 중” UI 깜빡임 제거, 스트림 창 원격 업그레이드 오류 메시지 현지화 통합, 피제어 기기 백그라운드 다운로드 중 원격 업데이트 확인 허용을 적용했습니다.",
+    "1.8.5-5 이전 업데이트",
     "Windows에서 자동 시작을 저장할 때 “Missing valid v3 identity cache” 오류가 발생하던 문제를 수정했습니다: Windows 서비스 공유 신원 동기화가 DPAPI로 보호된 v3 자격 증명 캐시를 해제하지 못하던 불일치를 통합 코덱으로 해결하고, 자동 시작 이후 실행 시 가져오기 및 비밀번호 변경 동기화까지 함께 수정했으며 DPAPI 보호를 유지하고 구 평문 v2 캐시를 남기지 않습니다.",
     "macOS 및 Linux 자동 시작 관리를 강화했습니다: macOS에서 자동 시작 활성화 시 오래되거나 이동된 LaunchAgent 앱 경로를 자동으로 갱신하며, 두 플랫폼 모두 안전한 오류 코드 기반 상태 조회, 멱등적 비활성화 및 상세한 실패 진단 로깅을 적용했습니다.",
     "1.8.5-4 이전 업데이트",
@@ -1164,7 +1182,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.5-5",
+    "Neuerungen in 1.8.5-6",
+    "Fehlermeldung beim ersten Remote-Upgrade-Versuch („P2P verbunden“), die einen manuellen Neuversuch erforderte, behoben: Der Verbindungsabschluss-Status wurde atomarisiert sowie Snapshot-Erfassung und Zustandsklassifizierung vereinheitlicht (bereits verbundene Sitzungen vor Abschluss des Host-Info-Handshakes bleiben mit begrenzten Handshake- und Verbindungs-Timeouts im Verbindungsaufbau), wodurch das TOCTOU-Zeitfenster beim ersten Handshake vollständig beseitigt wurde.",
+    "Zugehörige Randfälle beim Remote-Upgrade behoben: Die Umgehung der Präsenzprüfung bleibt beim schnellen Schließen und Wiederöffnen erhalten, um verwaiste Sitzungen zu vermeiden; Passwortabfrage, Abklingzeit und Rejoin-Übergänge sperren nicht mehr fälschlich im Fehlerzustand; das UI-Flackern „Herunterladen 0% → Prüfen“ wurde beseitigt, lokalisierte Fehlergründe im Stream-Fenster vereinheitlicht und Remote-Update-Prüfungen während laufender Hintergrund-Downloads auf dem Zielgerät ermöglicht.",
+    "Früher in 1.8.5-5",
     "Fehler beim Speichern des Windows-Autostarts („Missing valid v3 identity cache“) behoben, der durch eine Inkompatibilität der gemeinsamen Identitätssynchronisierung des Windows-Dienstes mit DPAPI-geschützten v3-Anmeldedatencaches verursacht wurde: Der DPAPI-Codec wurde vereinheitlicht, wodurch auch der anschließende Startimport und die Passwortänderungssynchronisierung behoben wurden – bei vollem DPAPI-Schutz und ohne verbleibende Klartext-v2-Caches.",
     "Autostart-Verwaltung unter macOS und Linux gehärtet: Unter macOS werden veraltete oder verschobene LaunchAgent-App-Pfade beim Aktivieren automatisch aktualisiert; auf beiden Plattformen wurden fehlercodebasierte Statusabfragen ohne Ausnahmen, idempotentes Deaktivieren sowie detaillierte Fehlerprotokollierung ergänzt.",
     "Früher in 1.8.5-4",
@@ -1358,7 +1379,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.5-5",
+    "Nouveautés de la 1.8.5-6",
+    "Correction d’un faux échec lors de la première tentative de mise à niveau à distance (« P2P connecté ») nécessitant une nouvelle tentative manuelle : l’état d’établissement de session a été atomisé et la capture d’instantané ainsi que la classification d’état ont été unifiées (les sessions connectées avant la fin du handshake initial restent en cours de connexion avec délais bornés de handshake et de connexion), éliminant la fenêtre de concurrence TOCTOU.",
+    "Correction des cas limites associés à la mise à niveau à distance : conservation du contournement de vérification de présence lors d’une fermeture/réouverture rapide afin d’éviter les sessions orphelines, fin des faux blocages en échec pendant la saisie du mot de passe, le délai d’attente ou la reconnexion, suppression du scintillement « Téléchargement 0% → Vérification », unification des raisons d’erreur localisées dans la fenêtre de flux et autorisation de la vérification à distance pendant un téléchargement en arrière-plan sur l’hôte contrôlé.",
+    "Précédemment dans 1.8.5-5",
     "Correction d’un échec d’enregistrement du démarrage automatique sous Windows (« Missing valid v3 identity cache ») dû à l’absence de déchiffrement DPAPI du cache d’identifiants v3 lors de la synchronisation d’identité partagée du service Windows : le codec DPAPI a été unifié, corrigeant également l’import au démarrage suivant et la synchronisation des changements de mot de passe tout en préservant la protection DPAPI sans laisser d’ancien cache v2 en clair.",
     "Renforcement de la gestion du démarrage automatique sous macOS et Linux : macOS met désormais automatiquement à jour les chemins d’application obsolètes ou déplacés dans LaunchAgent lors de l’activation, avec des vérifications d’état sûres par code d’erreur, une désactivation idempotente et une journalisation détaillée des échecs sur les deux plateformes.",
     "Précédemment dans 1.8.5-4",
@@ -1552,7 +1576,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.5-5",
+    "Novedades de la versión 1.8.5-6",
+    "Se corrigió un falso fallo en el primer intento de actualización remota («P2P conectado») que obligaba a reintentar manualmente: se atomizó el estado de sesión establecida y se unificaron la captura de instantáneas y la clasificación de estado (las sesiones conectadas antes de completar el handshake inicial permanecen conectando con tiempos límite acotados de handshake y conexión), eliminando la ventana de carrera TOCTOU.",
+    "Se corrigieron casos límite relacionados con la actualización remota: se preserva la omisión de comprobación de presencia al cerrar y reabrir rápidamente para evitar sesiones huérfanas, la solicitud de contraseña, el enfriamiento y la reconexión ya no bloquean falsamente en estado de error, se eliminó el parpadeo «Descargando 0% → Comprobando», se unificaron los mensajes localizados de error en la ventana de transmisión y se permiten comprobaciones remotas mientras el equipo controlado descarga una actualización en segundo plano.",
+    "Anteriormente en 1.8.5-5",
     "Se corrigió un error al guardar el inicio automático en Windows («Missing valid v3 identity cache») causado por una incompatibilidad en la sincronización de identidad compartida del servicio de Windows con la caché de credenciales v3 protegida con DPAPI: se unificó el códec DPAPI y se corrigieron también la importación al iniciar y la sincronización de cambios de contraseña, manteniendo la protección DPAPI sin dejar archivos heredados de caché v2 en texto plano.",
     "Se reforzó la gestión del inicio automático en macOS y Linux: macOS actualiza ahora automáticamente las rutas obsoletas o movidas de la aplicación en LaunchAgent al habilitar el inicio automático, con consultas de estado seguras mediante códigos de error, desactivación idempotente y registro detallado de fallos en ambas plataformas.",
     "Anteriormente en 1.8.5-4",
@@ -1746,7 +1773,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.5-5",
+    "Novidades da versão 1.8.5-6",
+    "Corrigida uma falsa falha na primeira tentativa de atualização remota (“Conectado P2P”) que exigia clicar manualmente em tentar novamente: o estado de sessão estabelecida foi atomizado e a captura de instantâneo e a classificação de estado foram unificadas (sessões conectadas antes do fim do handshake inicial permanecem em conexão com tempos limite definidos para handshake e conexão), eliminando a janela de corrida TOCTOU.",
+    "Corrigidos casos extremos relacionados à atualização remota: a dispensa de verificação de presença é preservada ao fechar e reabrir rapidamente para evitar sessões órfãs, a solicitação de senha, o tempo de espera e a reconexão não travam mais falsamente em falha, foi eliminado o piscar de interface “Baixando 0% → Verificando”, foram unificadas as mensagens de erro localizadas na janela de transmissão e foram liberadas verificações remotas enquanto o host controlado baixa atualizações em segundo plano.",
+    "Anteriormente na versão 1.8.5-5",
     "Corrigida uma falha ao salvar a inicialização automática no Windows (“Missing valid v3 identity cache”) causada pela incompatibilidade da sincronização de identidade compartilhada do serviço do Windows com o cache de credenciais v3 protegido por DPAPI: o codec DPAPI foi unificado, corrigindo também a importação na inicialização seguinte e a sincronização de alterações de senha, preservando a proteção DPAPI sem deixar caches v2 legados em texto simples.",
     "Aprimorado o gerenciamento de inicialização automática no macOS e no Linux: o macOS agora atualiza automaticamente caminhos obsoletos ou movidos do aplicativo no LaunchAgent ao ativar a inicialização automática, com consultas de status seguras por código de erro, desativação idempotente e registro detalhado de falhas em ambas as plataformas.",
     "Anteriormente na versão 1.8.5-4",
@@ -1940,7 +1970,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.5-5 sürümündeki yenilikler",
+    "1.8.5-6 sürümündeki yenilikler",
+    "İlk uzaktan yükseltme denemesinde manuel yeniden deneme gerektiren yanlış “P2P bağlantısı kuruldu” hatası düzeltildi: oturum kurulma durumu atomik hale getirildi, bağlantı anlık görüntüsü ve durum sınıflandırması birleştirildi (ilk ana bilgisayar bilgisi el sıkışması tamamlanana kadar bağlı oturumlar sınırlı el sıkışma ve bağlantı zaman aşımlarıyla bağlanıyor durumunda kalır) ve TOCTOU yarış penceresi ortadan kaldırıldı.",
+    "Uzaktan yükseltmeye ilişkin kenar durumlar giderildi: hızlı kapatıp yeniden açma temizliğinde yetim oturumları önlemek için çevrimiçi yoklama atlama bayrağı korundu; parola istemi, hız sınırlama beklemesi ve yeniden katılım pencerelerinin yanlışlıkla başarısız durumunda kilitlenmesi önlendi; “İndiriliyor 0% → Denetleniyor” arayüz titremesi giderildi, akış penceresi yerel yükseltme hata nedenleri birleştirildi ve kontrol edilen cihaz arka planda güncelleme indirirken uzaktan güncelleme denetimine izin verildi.",
+    "1.8.5-5 önceki değişiklikler",
     "Windows hizmetinin paylaşılan kimlik eşitlemesinin DPAPI korumalı v3 kimlik bilgisi önbelleğini çözememesinden kaynaklanan Windows otomatik başlatma kaydetme hatası (“Missing valid v3 identity cache”) düzeltildi: DPAPI kimlik bilgisi önbellek kodeği birleştirilerek sonraki başlatma içe aktarımı ve parola değişikliği eşitlemesi de giderildi; DPAPI koruması korunurken eski düz metin v2 önbelleği bırakılmıyor.",
     "macOS ve Linux otomatik başlatma yönetimi güçlendirildi: macOS’te otomatik başlatma etkinleştirilirken eski veya taşınmış LaunchAgent uygulama yolları artık otomatik güncelleniyor; her iki platformda da hata kodu tabanlı güvenli durum sorguları, idempotent devre dışı bırakma ve ayrıntılı hata günlüğü eklendi.",
     "1.8.5-4 önceki değişiklikler",
@@ -2134,7 +2167,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.5-5",
+    "מה חדש בגרסה 1.8.5-6",
+    "תוקנה תקלה שבה ניסיון השדרוג מרחוק הראשון נכשל בשגיאה כוזבת (“חיבור P2P הוקם”) ודרש לחיצה ידנית על נסה שוב: מצב הקמת ההפעלה הפך לאטומי ואוחדו דגימת מצב החיבור וסיווג המצבים (חיבור שהושלם לפני סיום לחיצת היד הראשונית נשאר במצב התחברות עם פסקי זמן חסומים ללחיצת יד ולהתחברות), כך שחלון המירוץ TOCTOU בוטל לחלוטין.",
+    "תוקנו מקרי קצה קשורים לשדרוג מרחוק: נשמרת עקיפת בדיקת הזמינות בסגירה ופתיחה מהירות למניעת הפעלות יתומות, חלון סיסמה, השהיית הגבלת קצב והצטרפות מחדש אינם ננעלים עוד בטעות ככישלון, בוטל הבהוב הממשק “הורדה 0% → בודק”, אוחדו הודעות השגיאה המתורגמות בחלון ההזרמה ואופשרה בדיקת עדכונים מרחוק בזמן שהמארח הנשלט מוריד עדכון ברקע.",
+    "קודם בגרסה 1.8.5-5",
     "תוקנה תקלה בשמירת הפעלה אוטומטית ב-Windows (“Missing valid v3 identity cache”) שנגרמה מאי-תאימות בסנכרון הזהות המשותפת של שירות Windows עם מטמון האישורים v3 המוגן ב-DPAPI: אוחד המקודד של מטמון האישורים ב-DPAPI ותוקנו גם ייבוא ההפעלה הבאה וסנכרון שינוי סיסמה, תוך שמירה על הגנת DPAPI וללא השארת מטמון v2 ישן בטקסט גלוי.",
     "הוקשח ניהול ההפעלה האוטומטית ב-macOS וב-Linux: ב-macOS מתעדכנים כעת אוטומטית נתיבי יישום ישנים או שהועברו ב-LaunchAgent בעת הפעלת אתחול אוטומטי, לצד בדיקות מצב בטוחות לפי קוד שגיאה, השבתה אידמפוטנטית ורישום יומן מפורט במקרי כשל בשתי הפלטפורמות.",
     "קודם בגרסה 1.8.5-4",
@@ -2328,7 +2364,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.5-5",
+    "Có gì mới trong phiên bản 1.8.5-6",
+    "Khắc phục lỗi báo sai ngay lần nâng cấp từ xa đầu tiên (“Đã kết nối P2P”) buộc phải bấm thử lại thủ công: nguyên tử hóa trạng thái thiết lập phiên, thống nhất ảnh chụp kết nối và bộ phân loại trạng thái (phiên đã kết nối nhưng chưa hoàn tất bắt tay thông tin máy chủ vẫn giữ ở trạng thái đang kết nối kèm giới hạn thời gian bắt tay và kết nối), loại bỏ hoàn toàn cửa sổ tranh chấp TOCTOU.",
+    "Khắc phục các trường hợp biên liên quan đến nâng cấp từ xa: giữ nguyên cờ bỏ qua kiểm tra trực tuyến khi đóng/mở lại nhanh để tránh phiên mồ côi, ngăn hộp thoại mật khẩu, thời gian chờ giới hạn tần suất và cửa sổ kết nối lại khóa sai sang trạng thái thất bại, loại bỏ hiện tượng nhấp nháy giao diện “Đang tải 0% → Đang kiểm tra”, thống nhất thông báo lỗi nâng cấp đã bản địa hóa trên cửa sổ truyền hình ảnh và cho phép kiểm tra cập nhật từ xa khi máy bị điều khiển đang tải bản cập nhật ở chế độ nền.",
+    "Trước đó trong bản 1.8.5-5",
     "Khắc phục lỗi lưu cấu hình tự khởi động trên Windows (“Missing valid v3 identity cache”) do bộ đồng bộ danh tính dùng chung của dịch vụ Windows không giải mã bộ đệm thông tin xác thực v3 được bảo vệ bằng DPAPI: thống nhất bộ mã hóa/giải mã DPAPI, đồng thời sửa lỗi nhập lại khi khởi động sau đó và đồng bộ đổi mật khẩu trong khi vẫn giữ nguyên bảo vệ DPAPI và không để lại tệp bộ đệm v2 dạng văn bản thuần cũ.",
     "Tăng cường độ bền cho quản lý tự khởi động trên macOS và Linux: macOS nay tự động cập nhật đường dẫn ứng dụng LaunchAgent cũ hoặc đã di chuyển khi bật tự khởi động, cùng với kiểm tra trạng thái an toàn theo mã lỗi, tắt có tính lũy đẳng và ghi nhật ký chẩn đoán lỗi chi tiết trên cả hai nền tảng.",
     "Trước đó trong bản 1.8.5-4",
