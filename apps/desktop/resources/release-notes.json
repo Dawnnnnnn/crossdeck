@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.8.5-4 更新内容",
+    "1.8.5-5 更新内容",
+    "修复 Windows 开启开机自启保存时报错「Missing valid v3 identity cache」的问题：统一 Windows 凭据缓存的 DPAPI 封装/解包编解码，修复 Windows 守护进程共享身份同步未适配 DPAPI 加密 v3 凭据缓存导致的校验失败，并同步修复开启自启后的启动导入与改密同步；全程保持 DPAPI 保护且不再残留旧版明文 v2 缓存。",
+    "加固 macOS 与 Linux 开机自启管理：macOS 启用自启时自动更新陈旧或已移动的应用路径（LaunchAgent），统一改为无异常错误码状态查询、幂等禁用与更完整的失败诊断日志。",
+    "1.8.5-4 历史更新",
     "修复桌面端云端 ID 主控与 Android 主控远控时系统音频声音破碎、变调与频繁欠载的问题：对齐宿主机系统音频流名 \"audio\" 与 \"control_audio\" 的 48 kHz 立体声（2ch）解码配置，保持麦克风及旧端单声道完全兼容，并新增真实 Opus 立体声端到端波形与播放欠载回归测试。",
     "1.8.5-3 历史更新",
     "修复 macOS 远控进入全屏（Direct-to-Display 硬件直扫）或退出清理时，在已签发 drawable 后修改 CAMetalLayer.maximumDrawableCount 触发 NSInvalidArgumentException 导致程序崩溃的问题：改为图层初始化时单次配置并保留单帧在途低延迟调度，同时补齐非有限缩放/尺寸边界防护与 macOS QuartzCore 回归测试。",
@@ -191,7 +194,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.5-4",
+    "What’s New in 1.8.5-5",
+    "Fixed a Windows autostart save failure (“Missing valid v3 identity cache”) caused by the Windows service shared-identity sync failing to unwrap DPAPI-protected v3 credential caches: unified the DPAPI credential cache codec across GUI and service paths, also fixing subsequent launch import and password-change sync while preserving DPAPI protection without leaving legacy plaintext v2 cache files.",
+    "Hardened macOS and Linux autostart management: macOS now automatically refreshes stale or moved LaunchAgent app paths when enabling autostart, with non-throwing error-code status queries, idempotent disable behavior, and detailed failure diagnostic logging across both platforms.",
+    "Earlier in 1.8.5-4",
     "Fixed choppy, pitch-shifted, and frequently underrunning remote system audio on desktop cloud-ID and Android controllers: aligned 48 kHz stereo (2ch) decoder output configuration for both host system audio stream names (\"audio\" and \"control_audio\") while preserving full mono compatibility for microphones and older clients, and added a real Opus stereo end-to-end waveform and playout underrun regression test.",
     "Earlier in 1.8.5-3",
     "Fixed a macOS crash (NSInvalidArgumentException) when entering fullscreen Direct-to-Display scanout or cleaning up on exit, caused by mutating CAMetalLayer.maximumDrawableCount after drawables had already been vended: it is now configured once at layer initialization while preserving single-in-flight low-latency pacing, along with non-finite scale/size boundary guards and a macOS QuartzCore regression test.",
@@ -382,7 +388,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.5-4 更新內容",
+    "1.8.5-5 更新內容",
+    "修復 Windows 開啟開機自啟儲存時報錯「Missing valid v3 identity cache」的問題：統一 Windows 憑證快取的 DPAPI 封裝／解包編解碼，修復 Windows 系統服務共享身分同步未適配 DPAPI 加密 v3 憑證快取導致的驗證失敗，並同步修復開啟自啟後的啟動匯入與改密同步；全程維持 DPAPI 保護且不再殘留舊版明文 v2 快取。",
+    "加固 macOS 與 Linux 開機自啟管理：macOS 啟用自啟時自動更新陳舊或已移動的應用程式路徑（LaunchAgent），統一改為無例外錯誤碼狀態查詢、冪等停用與更完整的失敗診斷日誌。",
+    "1.8.5-4 歷史更新",
     "修復桌面端雲端 ID 主控與 Android 主控遠控時系統音訊聲音破碎、變調與頻繁欠載的問題：對齊被控端系統音訊串流名稱 \"audio\" 與 \"control_audio\" 的 48 kHz 立體聲（2ch）解碼設定，保持麥克風及舊端單聲道完全相容，並新增真實 Opus 立體聲端到端波形與播放欠載回歸測試。",
     "1.8.5-3 歷史更新",
     "修復 macOS 遠控進入全螢幕（Direct-to-Display 硬體直掃）或退出清理時，在已簽發 drawable 後修改 CAMetalLayer.maximumDrawableCount 觸發 NSInvalidArgumentException 導致程式崩潰的問題：改為圖層初始化時單次設定並保留單幀在途低延遲排程，同時補齊非有限縮放/尺寸邊界防護與 macOS QuartzCore 回歸測試。",
@@ -573,7 +582,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.5-4",
+    "Что нового в версии 1.8.5-5",
+    "Исправлена ошибка сохранения автозапуска в Windows («Missing valid v3 identity cache»), возникавшая из-за несоответствия при синхронизации общей учётной записи службы Windows с кэшем учётных данных v3, защищённым DPAPI: унифицирован кодек кэша учётных данных DPAPI, одновременно исправлены последующий импорт при запуске и синхронизация смены пароля с сохранением защиты DPAPI и без остаточных незашифрованных файлов кэша v2.",
+    "Повышена надёжность управления автозапуском в macOS и Linux: в macOS при включении автозапуска теперь автоматически обновляются устаревшие или перемещённые пути приложения в LaunchAgent; на обеих платформах добавлены безопасные проверки состояния через коды ошибок, идемпотентное отключение и подробное журналирование сбоев.",
+    "Ранее в 1.8.5-4",
     "Исправлены прерывистый звук, искажение высоты тона и частые опустошения буфера системного аудио при удалённом управлении с настольного клиента по облачному ID и с Android: согласована конфигурация декодирования стерео (48 кГц, 2 канала) для имён потоков системного аудио хоста \"audio\" и \"control_audio\" при полной совместимости с моно-микрофоном и прежними версиями клиентов, а также добавлен сквозной регрессионный тест реального стерео Opus на форму волны и защиту от опустошения буфера воспроизведения.",
     "Ранее в 1.8.5-3",
     "Исправлен сбой на macOS (NSInvalidArgumentException) при переходе в полноэкранный режим Direct-to-Display или очистке при выходе из-за изменения CAMetalLayer.maximumDrawableCount после выдачи drawable: теперь свойство задаётся однократно при инициализации слоя с сохранением низколатентной однокадровой очереди, а также добавлены проверки некорректных значений масштаба/размера и регрессионный тест QuartzCore для macOS.",
@@ -764,6 +776,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.5-5 の更新内容",
+    "Windows で自動起動を保存する際に「Missing valid v3 identity cache」エラーが発生する問題を修正：Windows サービスの共有 ID 同期が DPAPI で保護された v3 資格情報キャッシュの展開に対応していなかった不具合を統一コーデックで解消し、自動起動有効化後の起動時インポートおよびパスワード変更同期も併せて修正しました。DPAPI 保護を維持したまま旧平文 v2 キャッシュを残しません。",
+    "macOS および Linux の自動起動管理を堅牢化：macOS では自動起動の有効化時に古い／移動済みの LaunchAgent アプリパスを自動更新するよう改善し、両プラットフォームで例外を投げないエラーコードによる状態確認、冪等な無効化、および詳細な失敗診断ログを追加しました。",
     "1.8.5-4 の更新内容",
     "デスクトップ版のクラウド ID 操作および Android からのリモート操作時に、システム音声が途切れ・音程変化・頻繁なアンダーランを起こす問題を修正：ホストのシステム音声ストリーム名 \"audio\" と \"control_audio\" の 48 kHz ステレオ（2ch）デコード設定を統一し、マイクおよび旧クライアントのモノラル互換性を完全に維持したうえ、実 Opus ステレオのエンドツーエンド波形・再生アンダーラン回帰テストを追加しました。",
     "1.8.5-3 の更新内容",
@@ -955,7 +970,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.5-4 업데이트 내용",
+    "1.8.5-5 업데이트 내용",
+    "Windows에서 자동 시작을 저장할 때 “Missing valid v3 identity cache” 오류가 발생하던 문제를 수정했습니다: Windows 서비스 공유 신원 동기화가 DPAPI로 보호된 v3 자격 증명 캐시를 해제하지 못하던 불일치를 통합 코덱으로 해결하고, 자동 시작 이후 실행 시 가져오기 및 비밀번호 변경 동기화까지 함께 수정했으며 DPAPI 보호를 유지하고 구 평문 v2 캐시를 남기지 않습니다.",
+    "macOS 및 Linux 자동 시작 관리를 강화했습니다: macOS에서 자동 시작 활성화 시 오래되거나 이동된 LaunchAgent 앱 경로를 자동으로 갱신하며, 두 플랫폼 모두 안전한 오류 코드 기반 상태 조회, 멱등적 비활성화 및 상세한 실패 진단 로깅을 적용했습니다.",
+    "1.8.5-4 이전 업데이트",
     "데스크톱 클라우드 ID 제어 및 Android 원격 제어 시 시스템 오디오가 끊기고 음정이 변하며 빈번한 언더런이 발생하던 문제를 수정했습니다. 호스트 시스템 오디오 스트림 이름 \"audio\"와 \"control_audio\"의 48 kHz 스테레오(2ch) 디코더 설정을 일치시키고 마이크 및 구버전 클라이언트의 모노 호환성을 완벽히 유지했으며, 실제 Opus 스테레오 종단간 파형 및 재생 언더런 회귀 테스트를 추가했습니다.",
     "1.8.5-3 이전 업데이트",
     "macOS 원격 제어에서 전체 화면(Direct-to-Display 직출력) 진입 또는 종료 정리 시 이미 drawable이 발급된 후 CAMetalLayer.maximumDrawableCount를 변경해 NSInvalidArgumentException으로 충돌하는 문제를 수정했습니다: 레이어 초기화 시 단 한 번만 설정하도록 변경해 단일 프레임 인플라이트 저지연 스케줄링을 유지하고, 비유한 배율/크기 경계 방어와 macOS QuartzCore 회귀 테스트를 추가했습니다.",
@@ -1146,7 +1164,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.5-4",
+    "Neuerungen in 1.8.5-5",
+    "Fehler beim Speichern des Windows-Autostarts („Missing valid v3 identity cache“) behoben, der durch eine Inkompatibilität der gemeinsamen Identitätssynchronisierung des Windows-Dienstes mit DPAPI-geschützten v3-Anmeldedatencaches verursacht wurde: Der DPAPI-Codec wurde vereinheitlicht, wodurch auch der anschließende Startimport und die Passwortänderungssynchronisierung behoben wurden – bei vollem DPAPI-Schutz und ohne verbleibende Klartext-v2-Caches.",
+    "Autostart-Verwaltung unter macOS und Linux gehärtet: Unter macOS werden veraltete oder verschobene LaunchAgent-App-Pfade beim Aktivieren automatisch aktualisiert; auf beiden Plattformen wurden fehlercodebasierte Statusabfragen ohne Ausnahmen, idempotentes Deaktivieren sowie detaillierte Fehlerprotokollierung ergänzt.",
+    "Früher in 1.8.5-4",
     "Abgehackter, in der Tonhöhe verzerrter und häufig aussetzender Systemton bei Fernsteuerung über Desktop-Cloud-ID und Android behoben: Die 48-kHz-Stereo-(2ch)-Decoderkonfiguration wurde für beide Host-Systemaudiostream-Namen (\"audio\" und \"control_audio\") angeglichen, bei voller Mono-Kompatibilität für Mikrofone und ältere Clients; zusätzlich wurde ein echter Opus-Stereo-Ende-zu-Ende-Regressionstest für Wellenform und Wiedergabe-Underruns ergänzt.",
     "Früher in 1.8.5-3",
     "Absturz unter macOS (NSInvalidArgumentException) beim Wechsel in den Vollbildmodus (Direct-to-Display-Scanout) oder beim Bereinigen beim Beenden behoben, der durch das Ändern von CAMetalLayer.maximumDrawableCount nach bereits ausgegebenen Drawables ausgelöst wurde: Die Eigenschaft wird nun einmalig bei der Layer-Initialisierung gesetzt, während die latenzarme Single-in-Flight-Steuerung erhalten bleibt; zusätzlich wurden Grenzprüfungen für nicht-endliche Skalierungs-/Größenwerte und ein macOS-QuartzCore-Regressionstest ergänzt.",
@@ -1337,7 +1358,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.5-4",
+    "Nouveautés de la 1.8.5-5",
+    "Correction d’un échec d’enregistrement du démarrage automatique sous Windows (« Missing valid v3 identity cache ») dû à l’absence de déchiffrement DPAPI du cache d’identifiants v3 lors de la synchronisation d’identité partagée du service Windows : le codec DPAPI a été unifié, corrigeant également l’import au démarrage suivant et la synchronisation des changements de mot de passe tout en préservant la protection DPAPI sans laisser d’ancien cache v2 en clair.",
+    "Renforcement de la gestion du démarrage automatique sous macOS et Linux : macOS met désormais automatiquement à jour les chemins d’application obsolètes ou déplacés dans LaunchAgent lors de l’activation, avec des vérifications d’état sûres par code d’erreur, une désactivation idempotente et une journalisation détaillée des échecs sur les deux plateformes.",
+    "Précédemment dans 1.8.5-4",
     "Correction des coupures, déformations de hauteur et sous-alimentations fréquentes de l’audio système lors du contrôle à distance via ID cloud sur ordinateur et depuis Android : alignement de la configuration de décodage stéréo 48 kHz (2 canaux) pour les deux noms de flux audio système hôte (\"audio\" et \"control_audio\") tout en préservant la compatibilité mono complète avec les microphones et les anciens clients, avec ajout d’un test de régression bout en bout Opus stéréo réel vérifiant la forme d’onde et l’absence de sous-alimentation.",
     "Précédemment dans 1.8.5-3",
     "Correction d’un plantage sur macOS (NSInvalidArgumentException) lors du passage en plein écran (Direct-to-Display) ou du nettoyage à la fermeture, causé par la modification de CAMetalLayer.maximumDrawableCount après l’émission de drawables : la propriété est désormais configurée une seule fois à l’initialisation du calque tout en conservant l’ordonnancement basse latence à une seule image en vol, avec ajout de gardes contre les valeurs non finies d’échelle/taille et d’un test de régression QuartzCore pour macOS.",
@@ -1528,7 +1552,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.5-4",
+    "Novedades de la versión 1.8.5-5",
+    "Se corrigió un error al guardar el inicio automático en Windows («Missing valid v3 identity cache») causado por una incompatibilidad en la sincronización de identidad compartida del servicio de Windows con la caché de credenciales v3 protegida con DPAPI: se unificó el códec DPAPI y se corrigieron también la importación al iniciar y la sincronización de cambios de contraseña, manteniendo la protección DPAPI sin dejar archivos heredados de caché v2 en texto plano.",
+    "Se reforzó la gestión del inicio automático en macOS y Linux: macOS actualiza ahora automáticamente las rutas obsoletas o movidas de la aplicación en LaunchAgent al habilitar el inicio automático, con consultas de estado seguras mediante códigos de error, desactivación idempotente y registro detallado de fallos en ambas plataformas.",
+    "Anteriormente en 1.8.5-4",
     "Corregido el audio del sistema entrecortado, con tono alterado y subdesbordamientos frecuentes al controlar de forma remota mediante ID en la nube en escritorio y desde Android: se alineó la configuración de decodificación estéreo de 48 kHz (2 canales) para ambos nombres de flujo de audio del sistema del host (\"audio\" y \"control_audio\"), manteniendo total compatibilidad mono con micrófonos y clientes anteriores, y se añadió una prueba de regresión real de extremo a extremo con Opus estéreo para forma de onda y prevención de subdesbordamientos.",
     "Anteriormente en 1.8.5-3",
     "Corregido un cierre inesperado en macOS (NSInvalidArgumentException) al entrar en pantalla completa (salida directa Direct-to-Display) o al limpiar al salir, causado por modificar CAMetalLayer.maximumDrawableCount después de haber emitido drawables: ahora se configura una única vez al inicializar la capa manteniendo el control de baja latencia con un solo fotograma en vuelo, junto con protecciones de límites para escalas/tamaños no finitos y una prueba de regresión QuartzCore para macOS.",
@@ -1719,7 +1746,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.5-4",
+    "Novidades da versão 1.8.5-5",
+    "Corrigida uma falha ao salvar a inicialização automática no Windows (“Missing valid v3 identity cache”) causada pela incompatibilidade da sincronização de identidade compartilhada do serviço do Windows com o cache de credenciais v3 protegido por DPAPI: o codec DPAPI foi unificado, corrigindo também a importação na inicialização seguinte e a sincronização de alterações de senha, preservando a proteção DPAPI sem deixar caches v2 legados em texto simples.",
+    "Aprimorado o gerenciamento de inicialização automática no macOS e no Linux: o macOS agora atualiza automaticamente caminhos obsoletos ou movidos do aplicativo no LaunchAgent ao ativar a inicialização automática, com consultas de status seguras por código de erro, desativação idempotente e registro detalhado de falhas em ambas as plataformas.",
+    "Anteriormente na versão 1.8.5-4",
     "Corrigido o áudio do sistema picotado, com tom distorcido e faltas frequentes de buffer durante o controle remoto via ID na nuvem no desktop e no Android: alinhada a configuração de decodificação estéreo de 48 kHz (2 canais) para ambos os nomes de fluxo de áudio do sistema do host (\"audio\" e \"control_audio\"), mantendo compatibilidade total em mono para microfones e clientes antigos, além da adição de um teste de regressão ponta a ponta com Opus estéreo real para forma de onda e proteção contra underrun.",
     "Anteriormente na versão 1.8.5-3",
     "Corrigida uma falha no macOS (NSInvalidArgumentException) ao entrar em tela cheia (Direct-to-Display) ou durante a limpeza ao sair, causada pela alteração de CAMetalLayer.maximumDrawableCount após a emissão de drawables: a configuração agora ocorre uma única vez na inicialização da camada mantendo o controle de baixa latência com apenas um quadro em voo, além de adicionar proteções contra escala/tamanho não finitos e um teste de regressão QuartzCore para macOS.",
@@ -1910,7 +1940,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.5-4 sürümündeki yenilikler",
+    "1.8.5-5 sürümündeki yenilikler",
+    "Windows hizmetinin paylaşılan kimlik eşitlemesinin DPAPI korumalı v3 kimlik bilgisi önbelleğini çözememesinden kaynaklanan Windows otomatik başlatma kaydetme hatası (“Missing valid v3 identity cache”) düzeltildi: DPAPI kimlik bilgisi önbellek kodeği birleştirilerek sonraki başlatma içe aktarımı ve parola değişikliği eşitlemesi de giderildi; DPAPI koruması korunurken eski düz metin v2 önbelleği bırakılmıyor.",
+    "macOS ve Linux otomatik başlatma yönetimi güçlendirildi: macOS’te otomatik başlatma etkinleştirilirken eski veya taşınmış LaunchAgent uygulama yolları artık otomatik güncelleniyor; her iki platformda da hata kodu tabanlı güvenli durum sorguları, idempotent devre dışı bırakma ve ayrıntılı hata günlüğü eklendi.",
+    "1.8.5-4 önceki değişiklikler",
     "Masaüstü bulut kimliği ve Android üzerinden uzaktan kontrolde sistem sesinin kesik kesik gelmesi, ton kayması yaşaması ve sık tampon boşalmasına (underrun) düşmesi sorunu düzeltildi: ana bilgisayar sistem ses akışı adları (\"audio\" ve \"control_audio\") için 48 kHz stereo (2 kanal) çözücü yapılandırması hizalandı, mikrofonlar ve eski istemciler için tam mono uyumluluğu korundu ve gerçek Opus stereo uçtan uca dalga biçimi ile oynatma underrun regresyon testi eklendi.",
     "1.8.5-3 önceki değişiklikler",
     "macOS’te tam ekrana (Direct-to-Display doğrudan tarama) geçerken veya çıkış temizliği sırasında drawable verildikten sonra CAMetalLayer.maximumDrawableCount değiştirilmesinin tetiklediği NSInvalidArgumentException çökmesi giderildi: ayar artık katman başlatılırken yalnızca bir kez yapılandırılıyor ve tek kare uçuş içi düşük gecikmeli akış korunuyor; ayrıca sonlu olmayan ölçek/boyut sınır korumaları ve macOS QuartzCore regresyon testi eklendi.",
@@ -2101,7 +2134,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.5-4",
+    "מה חדש בגרסה 1.8.5-5",
+    "תוקנה תקלה בשמירת הפעלה אוטומטית ב-Windows (“Missing valid v3 identity cache”) שנגרמה מאי-תאימות בסנכרון הזהות המשותפת של שירות Windows עם מטמון האישורים v3 המוגן ב-DPAPI: אוחד המקודד של מטמון האישורים ב-DPAPI ותוקנו גם ייבוא ההפעלה הבאה וסנכרון שינוי סיסמה, תוך שמירה על הגנת DPAPI וללא השארת מטמון v2 ישן בטקסט גלוי.",
+    "הוקשח ניהול ההפעלה האוטומטית ב-macOS וב-Linux: ב-macOS מתעדכנים כעת אוטומטית נתיבי יישום ישנים או שהועברו ב-LaunchAgent בעת הפעלת אתחול אוטומטי, לצד בדיקות מצב בטוחות לפי קוד שגיאה, השבתה אידמפוטנטית ורישום יומן מפורט במקרי כשל בשתי הפלטפורמות.",
+    "קודם בגרסה 1.8.5-4",
     "תוקנה בעיה שבה שמע המערכת בשליטה מרחוק דרך מזהה ענן במחשב ומ-Android נשמע מקוטע, מעוות בגובה הצליל וסבל מתת-זרימות חוזרות: הותאמה תצורת פענוח הסטריאו 48 kHz (2 ערוצים) לשני שמות זרמי שמע המערכת של המארח (\"audio\" ו-\"control_audio\") תוך שמירה על תאימות מונו מלאה למיקרופונים וללקוחות ישנים, ונוספה בדיקת רגרסיה מקצה לקצה עם Opus סטריאו אמיתי לצורת גל ולמניעת תת-זרימה בהשמעה.",
     "קודם בגרסה 1.8.5-3",
     "תוקנה קריסה ב-macOS (NSInvalidArgumentException) בעת מעבר למסך מלא (Direct-to-Display) או בניקוי ביציאה, שנגרמה משינוי CAMetalLayer.maximumDrawableCount לאחר שכבר הונפקו drawables: הערך מוגדר כעת פעם אחת בלבד באתחול השכבה תוך שמירה על תזמון השהיה נמוכה עם פריים אחד בלבד בתהליך, בנוסף להגנות גבול לערכי קנה מידה/גודל לא סופיים ולבדיקת רגרסיה של QuartzCore ב-macOS.",
@@ -2292,7 +2328,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.5-4",
+    "Có gì mới trong phiên bản 1.8.5-5",
+    "Khắc phục lỗi lưu cấu hình tự khởi động trên Windows (“Missing valid v3 identity cache”) do bộ đồng bộ danh tính dùng chung của dịch vụ Windows không giải mã bộ đệm thông tin xác thực v3 được bảo vệ bằng DPAPI: thống nhất bộ mã hóa/giải mã DPAPI, đồng thời sửa lỗi nhập lại khi khởi động sau đó và đồng bộ đổi mật khẩu trong khi vẫn giữ nguyên bảo vệ DPAPI và không để lại tệp bộ đệm v2 dạng văn bản thuần cũ.",
+    "Tăng cường độ bền cho quản lý tự khởi động trên macOS và Linux: macOS nay tự động cập nhật đường dẫn ứng dụng LaunchAgent cũ hoặc đã di chuyển khi bật tự khởi động, cùng với kiểm tra trạng thái an toàn theo mã lỗi, tắt có tính lũy đẳng và ghi nhật ký chẩn đoán lỗi chi tiết trên cả hai nền tảng.",
+    "Trước đó trong bản 1.8.5-4",
     "Khắc phục sự cố âm thanh hệ thống bị vỡ tiếng, biến đổi cao độ và thường xuyên thiếu đệm khi điều khiển từ xa bằng ID đám mây trên máy tính và từ Android: đồng bộ cấu hình giải mã stereo 48 kHz (2 kênh) cho cả hai tên luồng âm thanh hệ thống của máy đích (\"audio\" và \"control_audio\") trong khi vẫn giữ nguyên khả năng tương thích mono hoàn toàn cho micro và các phiên bản cũ, đồng thời bổ sung bài kiểm thử hồi quy đầu-cuối Opus stereo thực tế cho dạng sóng và chống thiếu đệm phát.",
     "Trước đó trong bản 1.8.5-3",
     "Khắc phục sự cố thoát đột ngột trên macOS (NSInvalidArgumentException) khi vào chế độ toàn màn hình (xuất trực tiếp Direct-to-Display) hoặc dọn dẹp khi thoát do thay đổi CAMetalLayer.maximumDrawableCount sau khi đã cấp phát drawable: nay chỉ cấu hình một lần khi khởi tạo lớp trong khi vẫn giữ điều tiết độ trễ thấp một khung hình đang xử lý, đồng thời bổ sung bảo vệ biên cho tỷ lệ/kích thước không hữu hạn và bài kiểm thử hồi quy QuartzCore cho macOS.",
