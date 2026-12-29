@@ -2079,11 +2079,10 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     }
   }
 
-  // Apply DirectScanout / VSync / contentsScale strictly on render_queue so
-  // CAMetalLayer is never mutated concurrently from the main thread (never
-  // touch maximumDrawableCount after initial layer creation). Even on
-  // early_return, apply pending layer transitions (e.g., restoring VSync when
-  // exiting DirectScanout).
+  // Apply DirectScanout / displaySyncEnabled / contentsScale strictly on
+  // render_queue so CAMetalLayer is never mutated concurrently from the main
+  // thread (never touch maximumDrawableCount after initial layer creation).
+  // Even on early_return, apply pending layer transitions (e.g., scale updates).
   if (early_return) {
     if (sync_layer_mode) {
       ApplyMetalLayerModeOnRenderQueue(layer, desired_direct_scanout,
@@ -4226,10 +4225,10 @@ struct MacMetalVideoRenderer::Impl {
       LOG_INFO("macOS Metal Direct-to-Display scanout disabled");
     }
     [CATransaction commit];
-    // Defer CAMetalLayer displaySyncEnabled transitions to render_queue so
-    // CAMetalLayer is never mutated concurrently from the main thread; exiting
-    // DirectScanout symmetrically restores VSync while keeping
-    // maximumDrawableCount immutable after creation.
+    // Defer CAMetalLayer mode synchronization to render_queue so CAMetalLayer
+    // is never mutated concurrently from the main thread; both windowed and
+    // DirectScanout keep displaySyncEnabled=NO and maximumDrawableCount
+    // immutable after creation.
     if (frames) {
       bool should_sync = false;
       std::shared_ptr<MacMetalDisplayLinkScheduler> display_link;
@@ -5180,9 +5179,12 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
       impl_->frames->native_surface_needs_redraw->store(true, std::memory_order_release);
     }
 
-    // On macOS 14+, bind CAMetalDisplayLink on a dedicated presentation thread
-    // to pace frames directly against ProMotion 120Hz VSync targetTimestamp.
-    // Older macOS versions fall back seamlessly to the async render_queue path.
+    // On macOS 14+, CAMetalDisplayLink is available as an opt-in diagnostic
+    // pacing mode via CROSSDESK_MACOS_METAL_DISPLAY_LINK=1. By default,
+    // immediate event-driven render_queue dispatch with displaySyncEnabled=NO
+    // avoids multi-frame VSync queuing on both windowed and DirectScanout
+    // surfaces while preserving tear-free WindowServer composition.
+    bool display_link_started = false;
     if (attached && impl_->metal_layer != nil &&
         MacMetalDisplayLinkScheduler::IsRuntimeSupported()) {
       auto scheduler = std::make_shared<MacMetalDisplayLinkScheduler>();
@@ -5259,12 +5261,18 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
           impl_->frames->display_link_active_atomic.store(
               true, std::memory_order_release);
         }
+        display_link_started = true;
         const auto range = ComputeMetalDisplayLinkFrameRateRange(
             screen_max_hz, direct_scanout);
-        LOG_INFO("macOS CAMetalDisplayLink ProMotion pacing active: "
+        LOG_INFO("macOS CAMetalDisplayLink ProMotion pacing active (opt-in): "
                  "display_max_hz={:.0f}, range=[{:.0f},{:.0f}]Hz",
                  screen_max_hz, range.minimum, range.maximum);
       }
+    }
+    if (attached && impl_->metal_layer != nil && !display_link_started) {
+      LOG_INFO("macOS Metal immediate event-driven presentation active "
+               "(displaySyncEnabled=NO, display_max_hz={:.0f})",
+               screen_max_hz);
     }
 
     uint64_t dispatch_epoch = 0;

@@ -21473,6 +21473,7 @@ void GuiApplication::SyncGallery() {
       const auto& gallery_id = props->DeviceRecordId();
       if (!preview_ids.count(gallery_id)) {
         props->gallery_preview_width_ = 0;
+        props->gallery_preview_throttle_.Reset();
         std::unique_lock conversion_lock(props->gallery_conversion_mutex_,
                                          std::try_to_lock);
         if (conversion_lock.owns_lock()) {

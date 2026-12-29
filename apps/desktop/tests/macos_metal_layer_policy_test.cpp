@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 
+#include "platform/macos/gui/metal_display_link_policy.h"
 #include "platform/macos/gui/metal_layer_policy.h"
 
 namespace {
@@ -125,7 +126,7 @@ void TestRuntimeModePolicy() {
       ComputeMetalLayerRuntimeMode(/*direct_scanout=*/false, 2.0);
   EXPECT_TRUE(windowed.opaque);
   EXPECT_TRUE(windowed.framebuffer_only);
-  EXPECT_TRUE(windowed.display_sync_enabled);
+  EXPECT_FALSE(windowed.display_sync_enabled);
   EXPECT_NEAR(windowed.contents_scale, 2.0, 1e-9);
   EXPECT_FALSE(windowed.mutate_maximum_drawable_count);
 
@@ -138,7 +139,8 @@ void TestRuntimeModePolicy() {
   EXPECT_FALSE(scanout.mutate_maximum_drawable_count);
 
   // Toggling DirectScanout repeatedly with varying scales must never request
-  // maximumDrawableCount mutation and must sanitize invalid scale inputs.
+  // maximumDrawableCount mutation, must keep display_sync_enabled=false for
+  // both windowed & DirectScanout modes, and must sanitize invalid scales.
   const double scales[] = {
       1.0,
       2.0,
@@ -156,12 +158,74 @@ void TestRuntimeModePolicy() {
       const MetalLayerRuntimeMode m =
           ComputeMetalLayerRuntimeMode(direct, raw);
       EXPECT_FALSE(m.mutate_maximum_drawable_count);
-      EXPECT_EQ(m.display_sync_enabled, !direct);
+      EXPECT_FALSE(m.display_sync_enabled);
       EXPECT_TRUE(std::isfinite(m.contents_scale));
       EXPECT_TRUE(m.contents_scale >= kMetalLayerMinContentsScale);
       EXPECT_TRUE(m.contents_scale <= kMetalLayerMaxContentsScale);
     }
   }
+}
+
+void TestMetalDisplayLinkPolicy() {
+  // Default policy: CAMetalDisplayLink is OFF so Metal uses immediate
+  // event-driven dispatch on frame arrival (~4.8-5.6 ms recv-to-present).
+  EXPECT_FALSE(ShouldUseMetalDisplayLink(true, true));
+  EXPECT_FALSE(ShouldUseMetalDisplayLink(true, true, /*env_disabled=*/false));
+  EXPECT_FALSE(ShouldUseMetalDisplayLink(true, true, /*env_disabled=*/true));
+  EXPECT_FALSE(ShouldUseMetalDisplayLink(true, true, /*env_disabled=*/false,
+                                         /*env_enabled=*/false));
+  // Explicit diagnostic opt-in enables CAMetalDisplayLink on macOS 14+ when
+  // the class exists and kill-switch is not set.
+  EXPECT_TRUE(ShouldUseMetalDisplayLink(true, true, /*env_disabled=*/false,
+                                        /*env_enabled=*/true));
+  EXPECT_FALSE(ShouldUseMetalDisplayLink(true, true, /*env_disabled=*/true,
+                                         /*env_enabled=*/true));
+  EXPECT_FALSE(ShouldUseMetalDisplayLink(false, true, /*env_disabled=*/false,
+                                         /*env_enabled=*/true));
+  EXPECT_FALSE(ShouldUseMetalDisplayLink(true, false, /*env_disabled=*/false,
+                                         /*env_enabled=*/true));
+
+  // Env-var parsing: unset/empty/explicit-off -> false; explicit opt-in -> true.
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, nullptr));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, ""));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, "   "));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, "0"));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, "false"));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, "FALSE"));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, "off"));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, "no"));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, true, "auto"));
+
+  EXPECT_TRUE(ShouldUseMetalDisplayLinkForEnv(true, true, "1"));
+  EXPECT_TRUE(ShouldUseMetalDisplayLinkForEnv(true, true, "true"));
+  EXPECT_TRUE(ShouldUseMetalDisplayLinkForEnv(true, true, "TRUE"));
+  EXPECT_TRUE(ShouldUseMetalDisplayLinkForEnv(true, true, "on"));
+  EXPECT_TRUE(ShouldUseMetalDisplayLinkForEnv(true, true, "yes"));
+  EXPECT_TRUE(ShouldUseMetalDisplayLinkForEnv(true, true, " 1 "));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(false, true, "1"));
+  EXPECT_FALSE(ShouldUseMetalDisplayLinkForEnv(true, false, "1"));
+
+  EXPECT_TRUE(IsMetalDisplayLinkEnvDisabled("0"));
+  EXPECT_TRUE(IsMetalDisplayLinkEnvDisabled("false"));
+  EXPECT_TRUE(IsMetalDisplayLinkEnvDisabled("OFF"));
+  EXPECT_TRUE(IsMetalDisplayLinkEnvDisabled("no"));
+  EXPECT_FALSE(IsMetalDisplayLinkEnvDisabled(nullptr));
+  EXPECT_FALSE(IsMetalDisplayLinkEnvDisabled("1"));
+
+  EXPECT_TRUE(IsMetalDisplayLinkEnvEnabled("1"));
+  EXPECT_TRUE(IsMetalDisplayLinkEnvEnabled("True"));
+  EXPECT_FALSE(IsMetalDisplayLinkEnvEnabled("0"));
+  EXPECT_FALSE(IsMetalDisplayLinkEnvEnabled(nullptr));
+
+  const auto r120 = ComputeMetalDisplayLinkFrameRateRange(120.0f, false);
+  EXPECT_NEAR(r120.minimum, 60.0f, 1e-4);
+  EXPECT_NEAR(r120.maximum, 120.0f, 1e-4);
+  EXPECT_NEAR(r120.preferred, 120.0f, 1e-4);
+  const auto r120_direct = ComputeMetalDisplayLinkFrameRateRange(120.0f, true);
+  EXPECT_NEAR(r120_direct.minimum, 120.0f, 1e-4);
+  EXPECT_FALSE(ShouldPauseMetalDisplayLinkForIdle(true, 1.0));
+  EXPECT_TRUE(ShouldPauseMetalDisplayLinkForIdle(false, 0.3));
+  EXPECT_NEAR(ComputeDisplayLinkDeadlineHeadroomMs(10.016, 10.0), 16.0, 1e-3);
 }
 
 void TestSanitizersAndDetachPlan() {
@@ -218,11 +282,15 @@ void TestSourceContractGuards() {
       root / "apps/desktop/src/platform/macos/gui/metal_video_renderer.mm");
   const std::string policy_src = ReadTextFile(
       root / "apps/desktop/src/platform/macos/gui/metal_layer_policy.h");
+  const std::string scheduler_src = ReadTextFile(
+      root / "apps/desktop/src/platform/macos/gui/video_frame_scheduler.mm");
   EXPECT_FALSE(renderer_src.empty());
   EXPECT_FALSE(policy_src.empty());
+  EXPECT_FALSE(scheduler_src.empty());
 
   const std::string renderer_code = StripComments(renderer_src);
   const std::string policy_code = StripComments(policy_src);
+  const std::string scheduler_code = StripComments(scheduler_src);
 
   // metal_video_renderer.mm must delegate CAMetalLayer setup/mode/detach to
   // metal_layer_policy.h and NEVER write maximumDrawableCount directly.
@@ -239,10 +307,20 @@ void TestSourceContractGuards() {
   EXPECT_EQ(CountOccurrences(renderer_code, "maximumDrawableCount"), 0u);
   EXPECT_EQ(CountOccurrences(renderer_code, "setMaximumDrawableCount"), 0u);
 
-  // Application-level single-in-flight pacing must remain intact so fixing
-  // maximumDrawableCount=3 preserves low latency in both windowed & scanout.
+  // Event-driven immediate render dispatch, GPU completion drain, Retina
+  // scaling, and Catmull-Rom + text sharpening shader must stay intact.
   EXPECT_TRUE(renderer_code.find("kMaxPendingFrames = 1") != std::string::npos);
   EXPECT_TRUE(renderer_code.find("PipelineState::kInFlight") !=
+              std::string::npos);
+  EXPECT_TRUE(renderer_code.find("next_epoch = frames->TryScheduleLocked(false);") !=
+              std::string::npos);
+  EXPECT_TRUE(renderer_code.find("DispatchRender(frames, next_epoch);") !=
+              std::string::npos);
+  EXPECT_TRUE(renderer_code.find("ComputeSharpnessStrength(") !=
+              std::string::npos);
+  EXPECT_TRUE(scheduler_code.find("CROSSDESK_MACOS_METAL_DISPLAY_LINK") !=
+              std::string::npos);
+  EXPECT_TRUE(scheduler_code.find("ShouldUseMetalDisplayLinkForEnv(") !=
               std::string::npos);
 
   // In metal_layer_policy.h, maximumDrawableCount may be written ONLY once,
@@ -262,6 +340,8 @@ void TestSourceContractGuards() {
   const std::string_view detach_section(policy_code.data() + detach_pos,
                                         policy_code.size() - detach_pos);
   EXPECT_EQ(CountOccurrences(init_section, "layer.maximumDrawableCount"), 1u);
+  EXPECT_TRUE(init_section.find("layer.displaySyncEnabled = NO;") !=
+              std::string_view::npos);
   EXPECT_EQ(CountOccurrences(mode_section, "maximumDrawableCount"), 0u);
   EXPECT_EQ(CountOccurrences(detach_section, "maximumDrawableCount"), 0u);
 }
@@ -270,6 +350,7 @@ void TestSourceContractGuards() {
 
 int main() {
   TestRuntimeModePolicy();
+  TestMetalDisplayLinkPolicy();
   TestSanitizersAndDetachPlan();
   TestSourceContractGuards();
   if (g_failures != 0) {

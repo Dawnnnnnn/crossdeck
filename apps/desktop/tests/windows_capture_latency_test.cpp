@@ -7,6 +7,7 @@
 #include <string>
 
 #include "dxgi_capture_schedule.h"
+#include "gui/rendering/d3d11_flip_present_policy.h"
 
 namespace {
 
@@ -555,6 +556,112 @@ bool TestNvidiaPrivacyWgcWarpPolicy() {
   return ok;
 }
 
+bool TestD3D11FlipPresentPolicy() {
+  using namespace crossdesk::d3d11_flip;
+  bool ok = true;
+
+  // 1. DirectComposition swapchain (CreateSwapChainForComposition +
+  //    FLIP_DISCARD) is composited tear-free by DWM: always {SyncInterval=0,
+  //    Flags=0} and NEVER DXGI_PRESENT_ALLOW_TEARING regardless of GameMode
+  //    or tearing capability flags.
+  for (bool low_latency : {false, true}) {
+    for (bool tearing_supported : {false, true}) {
+      for (bool swapchain_allows_tearing : {false, true}) {
+        for (bool warmup : {false, true}) {
+          const PresentSyncParams params = ComputePresentParams(
+              low_latency, tearing_supported, swapchain_allows_tearing, warmup,
+              /*is_composition_swapchain=*/true);
+          ok &= Expect(params.sync_interval == 0u && params.flags == 0u &&
+                           (params.flags & kDxgiPresentAllowTearingFlag) == 0u,
+                       "DirectComposition swapchain must always present with "
+                       "{SyncInterval=0, Flags=0} and never ALLOW_TEARING");
+        }
+      }
+    }
+  }
+
+  // 2. Non-DComp swapchains (ChildHwndFlip / FullscreenDirectScanout):
+  //    - Standard desktop (low_latency=false) keeps tear-free SyncInterval=1.
+  //    - GameMode (low_latency=true) gates ALLOW_TEARING strictly on both
+  //      tearing_supported and swapchain_allows_tearing.
+  const PresentSyncParams desktop_vsync = ComputePresentParams(
+      /*low_latency_mode=*/false, /*tearing_supported=*/true,
+      /*swapchain_allows_tearing=*/true, /*warmup_hidden_present=*/false,
+      /*is_composition_swapchain=*/false);
+  ok &= Expect(desktop_vsync.sync_interval == 1u && desktop_vsync.flags == 0u,
+               "Non-DComp desktop mode must preserve tear-free SyncInterval=1");
+
+  const PresentSyncParams desktop_4arg =
+      ComputePresentParams(false, true, true, false);
+  ok &= Expect(desktop_4arg.sync_interval == 1u && desktop_4arg.flags == 0u,
+               "4-arg ComputePresentParams must default to non-DComp");
+
+  const PresentSyncParams game_tear =
+      ComputePresentParams(true, true, true, false, false);
+  ok &= Expect(game_tear.sync_interval == 0u &&
+                   game_tear.flags == kDxgiPresentAllowTearingFlag,
+               "Non-DComp GameMode with tearing support must set ALLOW_TEARING");
+
+  const PresentSyncParams game_no_tear_hw =
+      ComputePresentParams(true, false, true, false, false);
+  ok &= Expect(game_no_tear_hw.sync_interval == 0u &&
+                   game_no_tear_hw.flags == 0u,
+               "Non-DComp GameMode without hardware tearing must not set ALLOW_TEARING");
+
+  const PresentSyncParams game_no_tear_sc =
+      ComputePresentParams(true, true, false, false, false);
+  ok &= Expect(game_no_tear_sc.sync_interval == 0u &&
+                   game_no_tear_sc.flags == 0u,
+               "Non-DComp GameMode without swapchain tearing flag must not set ALLOW_TEARING");
+
+  const PresentSyncParams warmup_non_dcomp =
+      ComputePresentParams(false, true, true, true, false);
+  ok &= Expect(warmup_non_dcomp.sync_interval == 0u &&
+                   warmup_non_dcomp.flags == 0u,
+               "Hidden warmup present must always complete immediately without tearing");
+
+  // 3. Frame-latency waitable timeout avoids 16ms VSync stall when a newer
+  //    pending frame is ready on DComp or GameMode, while keeping VSync wait
+  //    for non-DComp desktop mode and cached redraws.
+  ok &= Expect(ComputeFrameLatencyWaitTimeoutMs(true, false, true, true) == 0u,
+               "DComp with newer pending frame must not block 16ms on VSync");
+  ok &= Expect(ComputeFrameLatencyWaitTimeoutMs(true, true, true, true) == 0u,
+               "DComp GameMode with newer pending frame must not block on VSync");
+  ok &= Expect(ComputeFrameLatencyWaitTimeoutMs(true, false, false, true) ==
+                   kFrameLatencyWaitTimeoutMs,
+               "DComp cached redraw without newer frame must keep bounded wait");
+  ok &= Expect(ComputeFrameLatencyWaitTimeoutMs(false, true, true, true) == 0u,
+               "Non-DComp GameMode with newer pending frame must not block 16ms");
+  ok &= Expect(ComputeFrameLatencyWaitTimeoutMs(false, false, true, true) ==
+                   kFrameLatencyWaitTimeoutMs,
+               "Non-DComp desktop VSync must retain 16ms frame latency wait");
+  ok &= Expect(ComputeFrameLatencyWaitTimeoutMs(false, false, true, false) == 0u,
+               "Hidden surface must never wait on frame latency waitable");
+
+  // 4. Present1 dirty rects remain forbidden on FLIP_DISCARD or ALLOW_TEARING.
+  ok &= Expect(!CanUsePresent1DirtyRects(true, true, false),
+               "FLIP_DISCARD must forbid partial Present1 dirty rects");
+  ok &= Expect(!CanUsePresent1DirtyRects(false, true, true),
+               "ALLOW_TEARING must forbid partial Present1 dirty rects");
+  ok &= Expect(CanUsePresent1DirtyRects(false, true, false),
+               "FLIP_SEQUENTIAL after first present without tearing allows dirty rects");
+
+  // 5. Source contract: D3D11FlipVideoRenderer wires both helpers cleanly.
+  const auto root = FindRepoRoot();
+  if (Expect(!root.empty(), "must locate repository root for D3D11 contract")) {
+    const std::string flip_src = ReadFile(
+        root / "apps/desktop/src/gui/rendering/d3d11_flip_video_renderer.cpp");
+    ok &= ExpectContains("d3d11_flip_video_renderer.cpp", flip_src,
+                         "d3d11_flip::ComputePresentParams(");
+    ok &= ExpectContains("d3d11_flip_video_renderer.cpp", flip_src,
+                         "d3d11_flip::ComputeFrameLatencyWaitTimeoutMs(");
+    ok &= ExpectContains("d3d11_flip_video_renderer.cpp", flip_src,
+                         "WaitForSingleObjectEx(frame_latency_waitable, 0u, FALSE)");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -562,6 +669,7 @@ int main() {
   ok &= TestDxgiSchedule();
   ok &= TestNvidiaPrivacyWgcWarpPolicy();
   ok &= TestWindowsCaptureContracts();
+  ok &= TestD3D11FlipPresentPolicy();
   if (!ok) return 1;
   std::cout << "Windows capture latency and WGC zero-copy contract tests passed\n";
   return 0;

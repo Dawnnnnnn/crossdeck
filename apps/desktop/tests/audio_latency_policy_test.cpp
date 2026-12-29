@@ -15,6 +15,7 @@
 #include "audio_jitter_buffer.h"
 #include "features/devices/mac_audio_unit_output.h"
 #include "features/devices/peer_audio_stream.h"
+#include "runtime/video_decode_hot_path.h"
 #include "../src/platform/windows/speaker_capturer/wasapi_pcm_converter.h"
 
 namespace {
@@ -1503,6 +1504,52 @@ bool TestDesktopStereoStreamNameContracts() {
   return ok;
 }
 
+bool TestDecodeHotPathAvSyncCacheAndGalleryThrottle() {
+  bool ok = true;
+  struct CountingStats {
+    std::shared_ptr<crossdesk::VideoLatencyStats> inner =
+        std::make_shared<crossdesk::VideoLatencyStats>();
+    int calls = 0;
+    std::optional<crossdesk::VideoLatencyStats::Snapshot> Get(
+        crossdesk::VideoLatencyFrame::Clock::time_point now) {
+      ++calls;
+      return inner->Get(now);
+    }
+  };
+  CountingStats stats;
+  const auto base = crossdesk::VideoLatencyFrame::Clock::now();
+  const int64_t now_us = 100'000'000;
+  auto f = stats.inner->Frame(static_cast<uint64_t>(now_us - 11'000),
+                              now_us, base);
+  f.MarkPresented(base + std::chrono::milliseconds(4));
+
+  crossdesk::VideoAvSyncLatencyCache cache;
+  const auto s1 = cache.Get(stats, base + std::chrono::milliseconds(5));
+  const auto s2 = cache.Get(stats, base + std::chrono::milliseconds(100));
+  const auto s3 = cache.Get(stats, base + std::chrono::milliseconds(160));
+  ok &= Expect(stats.calls == 2 && s1.has_value() && s2.has_value() &&
+                   s3.has_value(),
+               "AV-sync latency cache must reuse P50 within 150ms and refresh after");
+
+  const auto timing = crossdesk::ComputeAvSyncVideoTiming(
+      static_cast<uint64_t>(now_us - 11'000), now_us, s1);
+  ok &= Expect(timing.valid && timing.present_us == now_us + 4'000 &&
+                   timing.effective_captured_us == now_us - 11'000,
+               "AV-sync timing math must preserve exact median present/e2e offsets");
+
+  crossdesk::GalleryPreviewThrottle throttle;
+  ok &= Expect(throttle.ShouldConvert(true, base),
+               "Gallery preview must convert immediately on first frame");
+  throttle.MarkConverted(base);
+  ok &= Expect(!throttle.ShouldConvert(true, base + std::chrono::milliseconds(50)),
+               "Gallery preview must throttle while stream window is open");
+  ok &= Expect(throttle.ShouldConvert(false, base + std::chrono::milliseconds(50)),
+               "Wall-only gallery preview must remain unthrottled");
+  ok &= Expect(throttle.ShouldConvert(true, base + std::chrono::milliseconds(150)),
+               "Gallery preview must resume once 150ms interval elapses");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1518,6 +1565,7 @@ int main() {
   ok &= TestAudioJitterBufferReorderRedPlcAndAge();
   ok &= TestWasapiPcmConverter();
   ok &= TestDesktopStereoStreamNameContracts();
+  ok &= TestDecodeHotPathAvSyncCacheAndGalleryThrottle();
   if (!ok) {
     std::cerr << "audio_latency_policy_test FAILED\n";
     return 1;

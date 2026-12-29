@@ -116,5 +116,30 @@ int main() {
   ok &= ExpectContains("OnVideoEncoded", on_video_encoded,
                        "it->second != context");
 
+  // Decode callback hot-path contract: main SubmitNativeFrame must happen
+  // strictly before throttled gallery preview conversion when the stream window
+  // is open, and AV-sync estimation must use the cached P50 helper instead of
+  // sorting VideoLatencyStats on every frame.
+  const std::string peer_media = ReadFile(
+      repo_root / "apps/desktop/src/gui/runtime/peer_media_callbacks.cpp");
+  const std::string on_receive_video = ExtractSection(
+      peer_media, "void PeerEventHandler::OnReceiveVideoBuffer(",
+      "void PeerEventHandler::OnReceiveAudioBuffer(");
+  ok &= ExpectContains("OnReceiveVideoBuffer", on_receive_video,
+                       "props->av_sync_latency_cache_.Get(");
+  ok &= ExpectNotContains("OnReceiveVideoBuffer", on_receive_video,
+                          "props->video_latency_->Get(");
+  const size_t submit_pos =
+      on_receive_video.find("native_renderer->SubmitNativeFrame(");
+  const size_t gallery_after_stream_pos = on_receive_video.find(
+      "/*throttle_for_stream=*/true");
+  if (submit_pos == std::string::npos ||
+      gallery_after_stream_pos == std::string::npos ||
+      submit_pos >= gallery_after_stream_pos) {
+    std::cerr << "OnReceiveVideoBuffer must call SubmitNativeFrame before "
+                 "throttled UpdateGalleryPreview\n";
+    ok = false;
+  }
+
   return ok ? 0 : 1;
 }

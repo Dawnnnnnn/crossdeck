@@ -204,13 +204,6 @@ API_AVAILABLE(macos(14.0))
 namespace crossdesk {
 namespace {
 
-bool IsMetalDisplayLinkEnvDisabled() {
-  const char* env = std::getenv("CROSSDESK_MACOS_METAL_DISPLAY_LINK");
-  if (!env || env[0] == '\0') return false;
-  const std::string_view val(env);
-  return val == "0" || val == "false" || val == "off" || val == "no";
-}
-
 void DisplayLinkWakePerform(void* info) {
   auto* raw_weak =
       static_cast<std::weak_ptr<MacMetalDisplayLinkScheduler::Impl>*>(info);
@@ -368,8 +361,8 @@ bool MacMetalDisplayLinkScheduler::IsRuntimeSupported() {
       [link_cls instancesRespondToSelector:@selector(initWithMetalLayer:)] &&
       [link_cls instancesRespondToSelector:@selector(addToRunLoop:forMode:)] &&
       [link_cls instancesRespondToSelector:@selector(invalidate)];
-  return ShouldUseMetalDisplayLink(os_ok, class_ok,
-                                   IsMetalDisplayLinkEnvDisabled());
+  const char* env = std::getenv("CROSSDESK_MACOS_METAL_DISPLAY_LINK");
+  return ShouldUseMetalDisplayLinkForEnv(os_ok, class_ok, env);
 }
 
 bool MacMetalDisplayLinkScheduler::Start(void* opaque_metal_layer,

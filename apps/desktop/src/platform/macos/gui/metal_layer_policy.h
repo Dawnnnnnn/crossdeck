@@ -55,7 +55,10 @@ inline bool MetalContentsScaleNeedsUpdate(double current_scale,
 struct MetalLayerRuntimeMode {
   bool opaque = true;
   bool framebuffer_only = true;
-  bool display_sync_enabled = true;
+  // WindowServer always composites windowed CAMetalLayer tear-free on VSync;
+  // keeping displaySyncEnabled=NO in both windowed and DirectScanout modes
+  // removes only the client-side multi-frame VSync presentation queue.
+  bool display_sync_enabled = false;
   double contents_scale = kMetalLayerMinContentsScale;
   // Runtime mode transitions must never touch maximumDrawableCount.
   bool mutate_maximum_drawable_count = false;
@@ -63,10 +66,11 @@ struct MetalLayerRuntimeMode {
 
 inline MetalLayerRuntimeMode ComputeMetalLayerRuntimeMode(
     bool direct_scanout, double contents_scale) {
+  (void)direct_scanout;
   MetalLayerRuntimeMode mode{};
   mode.opaque = true;
   mode.framebuffer_only = true;
-  mode.display_sync_enabled = !direct_scanout;
+  mode.display_sync_enabled = false;
   mode.contents_scale = SanitizeMetalContentsScale(contents_scale);
   mode.mutate_maximum_drawable_count = false;
   return mode;
@@ -119,7 +123,7 @@ inline void ConfigureInitialMetalLayer(
   layer.opaque = YES;
   layer.maximumDrawableCount =
       static_cast<NSUInteger>(kMetalLayerMaximumDrawableCount);
-  layer.displaySyncEnabled = YES;
+  layer.displaySyncEnabled = NO;
   layer.allowsNextDrawableTimeout = YES;
   layer.presentsWithTransaction = NO;
   layer.contentsGravity = kCAGravityResize;

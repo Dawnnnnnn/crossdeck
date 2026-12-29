@@ -115,7 +115,7 @@ void TestRealQuartzCoreMetalLayerAfterNextDrawable() {
 
       EXPECT_EQ(layer.maximumDrawableCount,
                 static_cast<NSUInteger>(kMetalLayerMaximumDrawableCount));
-      EXPECT_TRUE(layer.displaySyncEnabled == YES);
+      EXPECT_TRUE(layer.displaySyncEnabled == NO);
       EXPECT_TRUE(layer.opaque == YES);
       EXPECT_TRUE(layer.framebufferOnly == YES);
       EXPECT_EQ(layer.pixelFormat, MTLPixelFormatBGRA8Unorm);
@@ -133,9 +133,12 @@ void TestRealQuartzCoreMetalLayerAfterNextDrawable() {
         }
       }
 
-      // 1. Toggle fullscreen DirectScanout true -> false -> true -> false
-      //    across standard Retina/non-Retina scales after -nextDrawable.
-      EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(layer, true, 2.0));
+      // 1. Toggle fullscreen DirectScanout true <-> false across standard
+      //    Retina/non-Retina scales after -nextDrawable. Both windowed and
+      //    DirectScanout keep displaySyncEnabled == NO and never mutate
+      //    maximumDrawableCount.
+      // Same scale + already displaySyncEnabled == NO -> idempotent no-op.
+      EXPECT_FALSE(ApplyMetalLayerModeOnRenderQueue(layer, true, 2.0));
       EXPECT_EQ(layer.maximumDrawableCount,
                 static_cast<NSUInteger>(kMetalLayerMaximumDrawableCount));
       EXPECT_TRUE(layer.displaySyncEnabled == NO);
@@ -149,7 +152,7 @@ void TestRealQuartzCoreMetalLayerAfterNextDrawable() {
       EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(layer, false, 1.0));
       EXPECT_EQ(layer.maximumDrawableCount,
                 static_cast<NSUInteger>(kMetalLayerMaximumDrawableCount));
-      EXPECT_TRUE(layer.displaySyncEnabled == YES);
+      EXPECT_TRUE(layer.displaySyncEnabled == NO);
       EXPECT_NEAR(layer.contentsScale, 1.0, 1e-4);
 
       EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(layer, true, 3.0));
@@ -161,8 +164,19 @@ void TestRealQuartzCoreMetalLayerAfterNextDrawable() {
       EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(layer, false, 2.0));
       EXPECT_EQ(layer.maximumDrawableCount,
                 static_cast<NSUInteger>(kMetalLayerMaximumDrawableCount));
-      EXPECT_TRUE(layer.displaySyncEnabled == YES);
+      EXPECT_TRUE(layer.displaySyncEnabled == NO);
       EXPECT_NEAR(layer.contentsScale, 2.0, 1e-4);
+
+      // 10+ rapid windowed <-> DirectScanout mode toggles with zero crash.
+      for (int toggle = 0; toggle < 12; ++toggle) {
+        const bool direct = (toggle % 2) == 0;
+        const double scale = (toggle % 3 == 0) ? 1.0 : ((toggle % 3 == 1) ? 2.0 : 3.0);
+        EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(layer, direct, scale));
+        EXPECT_EQ(layer.maximumDrawableCount,
+                  static_cast<NSUInteger>(kMetalLayerMaximumDrawableCount));
+        EXPECT_TRUE(layer.displaySyncEnabled == NO);
+        EXPECT_NEAR(layer.contentsScale, scale, 1e-4);
+      }
 
       // 2. Guard against invalid contents_scale inputs (0, negative, NaN, Inf).
       EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(layer, true, 0.0));
@@ -171,12 +185,12 @@ void TestRealQuartzCoreMetalLayerAfterNextDrawable() {
       EXPECT_TRUE(layer.displaySyncEnabled == NO);
       EXPECT_NEAR(layer.contentsScale, 1.0, 1e-4);
 
-      EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(
+      EXPECT_FALSE(ApplyMetalLayerModeOnRenderQueue(
           layer, false, std::numeric_limits<double>::quiet_NaN()));
-      EXPECT_TRUE(layer.displaySyncEnabled == YES);
+      EXPECT_TRUE(layer.displaySyncEnabled == NO);
       EXPECT_NEAR(layer.contentsScale, 1.0, 1e-4);
 
-      EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(
+      EXPECT_FALSE(ApplyMetalLayerModeOnRenderQueue(
           layer, true, std::numeric_limits<double>::infinity()));
       EXPECT_TRUE(layer.displaySyncEnabled == NO);
       EXPECT_NEAR(layer.contentsScale, 1.0, 1e-4);
@@ -317,12 +331,17 @@ void TestStrictPostDrawableImmutabilityContract() {
 
     bool production_threw = false;
     @try {
-      EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(strict_layer, true, 2.0));
-      EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(strict_layer, false, 1.0));
-      EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(strict_layer, true, 3.0));
+      EXPECT_TRUE(strict_layer.displaySyncEnabled == NO);
+      EXPECT_FALSE(ApplyMetalLayerModeOnRenderQueue(strict_layer, true, 2.0));
+      for (int toggle = 0; toggle < 12; ++toggle) {
+        const bool direct = (toggle % 2) == 0;
+        const double scale = (toggle % 2 == 0) ? 1.0 : 3.0;
+        EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(strict_layer, direct, scale));
+        EXPECT_TRUE(strict_layer.displaySyncEnabled == NO);
+      }
       EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(
           strict_layer, false, std::numeric_limits<double>::quiet_NaN()));
-      EXPECT_TRUE(ApplyMetalLayerModeOnRenderQueue(strict_layer, true, 0.0));
+      EXPECT_FALSE(ApplyMetalLayerModeOnRenderQueue(strict_layer, true, 0.0));
       EXPECT_TRUE(ResetMetalLayerForDetach(strict_layer, srgb));
     } @catch (NSException* exception) {
       production_threw = true;

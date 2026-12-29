@@ -7,6 +7,7 @@
 #include <string>
 
 #include "rendering/video_latency.h"
+#include "runtime/video_decode_hot_path.h"
 
 using namespace crossdesk;
 using namespace std::chrono_literals;
@@ -338,6 +339,91 @@ void TestFormatVideoLatencyText() {
   assert(FormatVideoLatencyText(edge, true) == "0 ms (0+0 · Direct)");
 }
 
+void TestAvSyncLatencyCacheAndGalleryThrottle() {
+  struct CountingStats {
+    std::shared_ptr<VideoLatencyStats> inner =
+        std::make_shared<VideoLatencyStats>();
+    int get_calls = 0;
+
+    std::optional<VideoLatencyStats::Snapshot> Get(
+        VideoLatencyFrame::Clock::time_point now) {
+      ++get_calls;
+      return inner->Get(now);
+    }
+  };
+
+  CountingStats stats;
+  const auto base = VideoLatencyFrame::Clock::now();
+  const int64_t now_us = 300'000'000;
+  // Seed initial presented frame: 12 ms proc + 4 ms present = 16 ms e2e.
+  {
+    auto f = stats.inner->Frame(static_cast<uint64_t>(now_us - 12'000),
+                                now_us, base);
+    f.MarkPresented(base + 4ms);
+  }
+
+  VideoAvSyncLatencyCache cache(150ms);
+  const auto s0 = cache.Get(stats, base + 10ms);
+  assert(stats.get_calls == 1);
+  assert(s0.has_value());
+  assert(std::abs(s0->MedianE2eMs() - 16.0) < 0.1);
+  assert(std::abs(s0->PresentMedianMs() - 4.0) < 0.1);
+
+  // Add frames with higher latency inside the 150ms cache window; Get() must
+  // serve the cached P50 without locking/sorting on every frame.
+  for (int i = 1; i <= 8; ++i) {
+    const auto t = base + std::chrono::milliseconds(10 + i * 16);
+    const int64_t ts = now_us + i * 16'000;
+    auto f = stats.inner->Frame(static_cast<uint64_t>(ts - 22'000), ts, t);
+    f.MarkPresented(t + 6ms);
+    const auto cached = cache.Get(stats, t);
+    assert(stats.get_calls == 1);
+    assert(cached.has_value());
+    assert(std::abs(cached->MedianE2eMs() - 16.0) < 0.1);
+  }
+
+  // At >= 150 ms after initial refresh, cache refreshes and picks up new P50.
+  const auto refreshed = cache.Get(stats, base + 160ms);
+  assert(stats.get_calls == 2);
+  assert(refreshed.has_value());
+  assert(std::abs(refreshed->MedianE2eMs() - 28.0) < 0.1);
+  assert(std::abs(refreshed->PresentMedianMs() - 6.0) < 0.1);
+
+  // ComputeAvSyncVideoTiming uses cached median when available and falls back
+  // cleanly to bounded raw capture timestamps when empty.
+  const auto av_med = ComputeAvSyncVideoTiming(
+      static_cast<uint64_t>(now_us - 12'000), now_us, refreshed);
+  assert(av_med.valid);
+  assert(av_med.present_us == now_us + 6'000);
+  assert(av_med.effective_captured_us == av_med.present_us - 28'000);
+
+  const auto av_raw = ComputeAvSyncVideoTiming(
+      static_cast<uint64_t>(now_us - 15'000), now_us, std::nullopt);
+  assert(av_raw.valid);
+  assert(av_raw.present_us == now_us);
+  assert(av_raw.effective_captured_us == now_us - 15'000);
+
+  // Reset forces immediate refresh on next frame.
+  cache.Reset();
+  const auto after_reset = cache.Get(stats, base + 165ms);
+  assert(stats.get_calls == 3);
+  assert(after_reset.has_value());
+
+  // GalleryPreviewThrottle: unthrottled when wall-only, throttled at 150 ms
+  // when main stream window is open, immediate on first frame and after reset.
+  GalleryPreviewThrottle throttle(150ms);
+  assert(throttle.ShouldConvert(/*stream_window_open=*/true, base));
+  throttle.MarkConverted(base);
+  assert(!throttle.ShouldConvert(/*stream_window_open=*/true, base + 16ms));
+  assert(!throttle.ShouldConvert(/*stream_window_open=*/true, base + 149ms));
+  assert(throttle.ShouldConvert(/*stream_window_open=*/false, base + 16ms));
+  assert(throttle.ShouldConvert(/*stream_window_open=*/true, base + 150ms));
+  throttle.MarkConverted(base + 150ms);
+  assert(!throttle.ShouldConvert(/*stream_window_open=*/true, base + 200ms));
+  throttle.Reset();
+  assert(throttle.ShouldConvert(/*stream_window_open=*/true, base + 200ms));
+}
+
 }  // namespace
 
 int main() {
@@ -348,6 +434,7 @@ int main() {
   TestMedianResilienceToSingleFrameSpike();
   TestMedianEdgeCasesAndPresentedPrecedence();
   TestFormatVideoLatencyText();
+  TestAvSyncLatencyCacheAndGalleryThrottle();
   std::cout << "video_latency_jitter_test: PASS\n";
   return 0;
 }

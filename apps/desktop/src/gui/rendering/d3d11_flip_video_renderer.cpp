@@ -393,46 +393,6 @@ float EvalLanczos2(float x) {
   return std::sin(p) * std::sin(p * 0.5f) / (p * p * 0.5f);
 }
 
-PresentSyncParams ComputePresentParams(bool low_latency_mode,
-                                       bool tearing_supported,
-                                       bool swapchain_allows_tearing,
-                                       bool warmup_hidden_present) {
-  return ComputePresentParams(low_latency_mode, tearing_supported,
-                              swapchain_allows_tearing, warmup_hidden_present,
-                              /*is_composition_swapchain=*/false);
-}
-
-PresentSyncParams ComputePresentParams(bool low_latency_mode,
-                                       bool tearing_supported,
-                                       bool swapchain_allows_tearing,
-                                       bool warmup_hidden_present,
-                                       bool is_composition_swapchain) {
-  if (warmup_hidden_present) {
-    // Hidden pre-show warm-up must complete immediately without blocking on
-    // VSync or invoking ALLOW_TEARING before the surface is visible.
-    return {0u, 0u};
-  }
-  if (is_composition_swapchain) {
-    // DXGI forbids DXGI_PRESENT_ALLOW_TEARING on CreateSwapChainForComposition
-    // (returns DXGI_ERROR_INVALID_CALL).
-    return {low_latency_mode ? 0u : 1u, 0u};
-  }
-  if (low_latency_mode) {
-    if (tearing_supported && swapchain_allows_tearing) {
-      return {0u, kDxgiPresentAllowTearingFlag};
-    }
-    return {0u, 0u};
-  }
-  // Standard Flip Model / DirectScanout: smooth tear-free VSync with
-  // MaximumFrameLatency(1) + waitable object + Hardware Independent Flip / MPO.
-  return {1u, 0u};
-}
-
-bool CanUsePresent1DirtyRects(bool is_flip_discard, bool presented_once,
-                              bool allow_tearing_flag) noexcept {
-  return !is_flip_discard && presented_once && !allow_tearing_flag;
-}
-
 DCompProbeDecision EvaluateWindowedBackendProbe(
     const DCompProbeInput& input) noexcept {
   if (!input.os_supports_flip || !input.windowed_enabled) {
@@ -6006,6 +5966,8 @@ struct D3D11FlipVideoRenderer::Impl {
       bool should_stop = false;
       bool release_now = false;
       bool accept_frames = false;
+      bool has_pending_frame = false;
+      bool low_latency_now = false;
       bool has_work = false;
       bool surface_is_visible = false;
       {
@@ -6025,8 +5987,11 @@ struct D3D11FlipVideoRenderer::Impl {
         surface_is_visible =
             (visible_mode == desired_mode) &&
             (use_composition ? dcomp_visible : child_visible);
+        has_pending_frame =
+            pending_frame.valid && pending_frame.remote_id == selected_stream;
+        low_latency_now = low_latency_mode;
         has_work = accept_frames &&
-                   (pending_frame.valid ||
+                   (has_pending_frame ||
                     (cached_redraw_requested && latest_frame.valid));
       }
       if (should_stop) {
@@ -6043,14 +6008,26 @@ struct D3D11FlipVideoRenderer::Impl {
 
       // Wait for swapchain latency slot BEFORE popping the newest mailbox
       // frame so any frames arriving during VBlank supersede older ones.
+      // Under DirectComposition (tear-free FLIP_DISCARD SyncInterval=0) or
+      // low-latency mode, avoid blocking up to 16ms when a newer pending frame
+      // is already ready to replace the uncommitted backbuffer; still drain any
+      // already-signaled waitable token non-blockingly (timeout=0).
       double wait_ms = 0.0;
       if (frame_latency_waitable && presented_once_on_swapchain &&
           surface_is_visible) {
-        const auto t0 = VideoLatencyFrame::Clock::now();
-        WaitForSingleObjectEx(frame_latency_waitable, 16, TRUE);
-        wait_ms = std::chrono::duration<double, std::milli>(
-                      VideoLatencyFrame::Clock::now() - t0)
-                      .count();
+        const uint32_t wait_timeout_ms =
+            d3d11_flip::ComputeFrameLatencyWaitTimeoutMs(
+                swap_chain_is_composition, low_latency_now, has_pending_frame,
+                surface_is_visible);
+        if (wait_timeout_ms > 0u) {
+          const auto t0 = VideoLatencyFrame::Clock::now();
+          WaitForSingleObjectEx(frame_latency_waitable, wait_timeout_ms, TRUE);
+          wait_ms = std::chrono::duration<double, std::milli>(
+                        VideoLatencyFrame::Clock::now() - t0)
+                        .count();
+        } else {
+          WaitForSingleObjectEx(frame_latency_waitable, 0u, FALSE);
+        }
       }
 
       QueuedFrame work_frame;

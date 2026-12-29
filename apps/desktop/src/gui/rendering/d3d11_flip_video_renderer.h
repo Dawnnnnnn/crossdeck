@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "platform/video_renderer.h"
+#include "rendering/d3d11_flip_present_policy.h"
 #include "rendering/video_latency.h"
 
 namespace crossdesk {
@@ -207,11 +208,6 @@ struct YuvFloat {
   float v = 0.0f;
 };
 
-struct PresentSyncParams {
-  uint32_t sync_interval = 1;
-  uint32_t flags = 0;
-};
-
 struct MpoOverlayDiagnostics {
   bool probed = false;
   bool supports_overlays = false;
@@ -220,15 +216,6 @@ struct MpoOverlayDiagnostics {
   uint32_t output_width = 0;
   uint32_t output_height = 0;
 };
-
-constexpr uint32_t kDxgiPresentAllowTearingFlag = 0x00000200u;
-
-// Evaluates whether non-empty DXGI_PRESENT_PARAMETERS dirty rectangles are
-// legal for IDXGISwapChain1::Present1 (DXGI forbids partial dirty rects on
-// FLIP_DISCARD, on the first present after creation/resize, or with
-// DXGI_PRESENT_ALLOW_TEARING).
-bool CanUsePresent1DirtyRects(bool is_flip_discard, bool presented_once,
-                              bool allow_tearing_flag) noexcept;
 
 struct StatsCardMetrics {
   float pad_x = 12.0f;
@@ -329,17 +316,6 @@ float CasSharpenLuma(float center, float top, float bottom, float left,
                      float right, float detail);
 
 float EvalLanczos2(float x);
-
-PresentSyncParams ComputePresentParams(bool low_latency_mode,
-                                       bool tearing_supported,
-                                       bool swapchain_allows_tearing,
-                                       bool warmup_hidden_present);
-
-PresentSyncParams ComputePresentParams(bool low_latency_mode,
-                                       bool tearing_supported,
-                                       bool swapchain_allows_tearing,
-                                       bool warmup_hidden_present,
-                                       bool is_composition_swapchain);
 
 DCompProbeDecision EvaluateWindowedBackendProbe(
     const DCompProbeInput& input) noexcept;

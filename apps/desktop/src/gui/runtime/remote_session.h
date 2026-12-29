@@ -49,6 +49,7 @@
 #include "runtime/unlock_exchange.h"
 #include "runtime/confirmed_video_frame_rate.h"
 #include "runtime/remote_app_runtime.h"
+#include "runtime/video_decode_hot_path.h"
 
 namespace crossdesk {
 class PeerEventHandler;
@@ -242,6 +243,7 @@ struct RemoteSession {
   // Decoder-thread scratch memory, never shared with the UI.
   std::mutex gallery_conversion_mutex_;
   std::vector<unsigned char> gallery_nv12_, gallery_scaled_, gallery_scratch_;
+  GalleryPreviewThrottle gallery_preview_throttle_;
   std::shared_ptr<lan::Session> lan_session_;
   MiniRtcParams params_;
   MiniRtcPeerPtr* peer_ = nullptr;
@@ -387,6 +389,7 @@ struct RemoteSession {
   VideoLatencyFrame video_frame_timing_;
   std::shared_ptr<VideoLatencyStats> video_latency_ =
       std::make_shared<VideoLatencyStats>();
+  VideoAvSyncLatencyCache av_sync_latency_cache_;
   std::atomic<bool> frame_dirty_{true};
   std::atomic<bool> stream_window_open_{true};
   std::string remote_host_name_;
