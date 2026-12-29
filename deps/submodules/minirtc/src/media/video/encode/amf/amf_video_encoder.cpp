@@ -975,6 +975,17 @@ class AmfVideoEncoder final : public MediaCodec {
     if (codec_ == VideoCodecType::H264) {
       if (!SetProperty(component, AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0)))
         return false;
+#ifdef AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES
+      component->SetProperty(AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES,
+                             amf_int64(0));
+#endif
+#ifdef AMF_VIDEO_ENCODER_B_REFERENCE_ENABLE
+      component->SetProperty(AMF_VIDEO_ENCODER_B_REFERENCE_ENABLE, false);
+#endif
+#ifdef AMF_VIDEO_ENCODER_MAX_NUM_TEMPORAL_LAYERS
+      component->SetProperty(AMF_VIDEO_ENCODER_MAX_NUM_TEMPORAL_LAYERS,
+                             amf_int64(1));
+#endif
 #ifdef AMF_VIDEO_ENCODER_CABAC_ENABLE
       // Enable CABAC entropy coding for High/Main profile (~10-15% bitrate
       // efficiency gain) while keeping zero B-frames and low-latency zero-reorder.
@@ -998,17 +1009,47 @@ class AmfVideoEncoder final : public MediaCodec {
     // zero-reorder VUI/temporal signaling.
     SetProperty(component, properties_.quality_preset, properties_.speed_preset);
     bool ltr_configured = false;
+    bool h264_low_latency_poc2 = false;
     if (codec_ == VideoCodecType::H264) {
+      // Enable LOWLATENCY_MODE (POC mode 2, zero reorder delay) before
+      // evaluating LTR: AMF H.264 has no standalone VUI max_num_reorder_frames
+      // property, so max_num_reframes must remain 1 unless POC mode 2 is
+      // confirmed active.
+      h264_low_latency_poc2 =
+          SetProperty(component, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
+      if (h264_low_latency_poc2) {
+        amf_bool low_latency_active = false;
+        if (component->GetProperty(AMF_VIDEO_ENCODER_LOWLATENCY_MODE,
+                                   &low_latency_active) == AMF_OK &&
+            !low_latency_active) {
+          h264_low_latency_poc2 = false;
+        }
+      }
 #if defined(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES) && \
     defined(AMF_VIDEO_ENCODER_MARK_CURRENT_WITH_LTR_INDEX) && \
     defined(AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD)
-      if (component->SetProperty(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES,
+      const auto h264_ltr_gate = ResolveAmfH264ZeroReorderPolicy(
+          h264_low_latency_poc2, /*zero_b_frames=*/true,
+          /*ltr_requested=*/true, desktop_realtime);
+      if (h264_ltr_gate.allow_ltr &&
+          component->SetProperty(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES,
                                  amf_int64(2)) == AMF_OK) {
 #ifdef AMF_VIDEO_ENCODER_LTR_MODE
         component->SetProperty(AMF_VIDEO_ENCODER_LTR_MODE,
                                amf_int64(AMF_VIDEO_ENCODER_LTR_MODE_KEEP_UNUSED));
 #endif
-        ltr_configured = true;
+        amf_bool low_latency_still_active = true;
+        if (component->GetProperty(AMF_VIDEO_ENCODER_LOWLATENCY_MODE,
+                                   &low_latency_still_active) == AMF_OK &&
+            !low_latency_still_active) {
+          component->SetProperty(AMF_VIDEO_ENCODER_MAX_LTR_FRAMES,
+                                 amf_int64(0));
+          SetProperty(component, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
+          LOG_WARN("{} disabled H.264 LTR because driver cleared LOWLATENCY_MODE",
+                   properties_.name);
+        } else {
+          ltr_configured = true;
+        }
       }
 #endif
     } else if (codec_ == VideoCodecType::H265) {
@@ -1026,8 +1067,16 @@ class AmfVideoEncoder final : public MediaCodec {
       }
 #endif
     }
+    const AmfH264ZeroReorderDecision h264_reorder_policy =
+        ResolveAmfH264ZeroReorderPolicy(
+            h264_low_latency_poc2, /*zero_b_frames=*/true, ltr_configured,
+            desktop_realtime);
+    const int64_t effective_max_reframes =
+        (codec_ == VideoCodecType::H264)
+            ? h264_reorder_policy.max_num_reframes
+            : (ltr_configured ? 3 : 1);
     SetProperty(component, properties_.max_num_reframes,
-                amf_int64(ltr_configured ? 3 : 1));
+                amf_int64(effective_max_reframes));
     SetProperty(component, properties_.skip_frame, false);
     const auto rc = ComputeAmfScreenRateControl(
         bitrate, config_.max_bitrate, fps, screen_content);
@@ -1058,14 +1107,12 @@ class AmfVideoEncoder final : public MediaCodec {
         }
       }
     } else if (codec_ == VideoCodecType::H264) {
-      // LOWLATENCY_MODE also enables POC mode 2 (zero reorder delay).
-      SetProperty(component, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
       SetProperty(component, AMF_VIDEO_ENCODER_PREENCODE_ENABLE,
                   amf_int64(AMF_VIDEO_ENCODER_PREENCODE_DISABLED));
       SetProperty(component, AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
       component->SetProperty(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false);
       component->SetProperty(AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP, false);
-      if (desktop_realtime) {
+      if (h264_reorder_policy.allow_intra_refresh) {
         const int64_t mbs = ComputeAmfIntraRefreshUnitsPerSlot(width, height, 16);
         if (mbs > 0) {
           component->SetProperty(

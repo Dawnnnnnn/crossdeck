@@ -1169,22 +1169,37 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       effective_rtt_for_pacer <= kLowRttDirectMaxRtt;
   const bool adaptive_burst_enabled =
       low_rtt_direct_pacer && !pacer_recovering && !alr_throttled;
+  const bool ecn_congested = l4s_ecn_controller_.IsCongested(at_time);
   const DataRate pacer_rate = std::min(
       ComputePacingRate(loss_based_target_rate,
                         pacer_recovering && !relay_path_, hold, fraction_loss),
       alr_pacing_limit_);
-  const DataSize max_burst_size =
-      adaptive_burst_enabled
-          ? ComputeAimdBurstCeiling(relay_path_, effective_rtt_for_pacer,
-                                    effective_pacer_loss)
-          : ((pacer_recovering || alr_throttled)
-                 ? std::clamp(pacer_rate * TimeDelta::Millis(5),
-                              DataSize::Bytes(2400),
-                              PacingController::kMaxBurstSize)
-                 : PacingController::kMaxBurstSize);
+  DataSize max_burst_size = PacingController::kMaxBurstSize;
+  if (adaptive_burst_enabled) {
+    max_burst_size = ComputeAimdBurstCeiling(
+        relay_path_, effective_rtt_for_pacer, effective_pacer_loss, pacer_rate);
+    if (ecn_congested) {
+      const DataSize pre_ecn_ceiling = max_burst_size;
+      if (effective_rtt_for_pacer > kLanDirectMaxRtt &&
+          effective_rtt_for_pacer <= kLowRttWanDirectMaxRtt) {
+        max_burst_size =
+            std::min(max_burst_size, kAimdBurstLowRttWanLossyCeiling);
+      }
+      const double scale =
+          std::clamp(last_l4s_ecn_decision_.burst_scale, 0.50, 0.90);
+      const DataSize scaled = DataSize::Bytes(static_cast<int64_t>(
+          std::llround(static_cast<double>(max_burst_size.bytes()) * scale)));
+      max_burst_size = std::clamp(
+          scaled, std::min(pre_ecn_ceiling, DataSize::Bytes(2'400)),
+          pre_ecn_ceiling);
+    }
+  } else if (pacer_recovering || alr_throttled) {
+    max_burst_size = std::clamp(pacer_rate * TimeDelta::Millis(5),
+                                DataSize::Bytes(2400),
+                                PacingController::kMaxBurstSize);
+  }
   const bool max_burst_size_changed = max_burst_size != last_max_burst_size_;
   last_max_burst_size_ = max_burst_size;
-  const bool ecn_congested = l4s_ecn_controller_.IsCongested(at_time);
   const bool burst_backoff =
       pacer_impaired || ecn_congested ||
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
@@ -1332,7 +1347,8 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   msg.data_window = pacing_rate * msg.time_window;
   msg.pad_window = padding_rate * msg.time_window;
   // Use RTT-tiered AIMD adaptive burst sizing on healthy low-RTT direct paths
-  // (<= 3 ms LAN: 128 KB whole-frame drain; 3-15 ms low-RTT WAN/Wi-Fi: 32 KB;
+  // (<= 3 ms LAN: 128 KB whole-frame drain; 3-15 ms clean low-RTT WAN/Wi-Fi:
+  // up to 48 KB bounded by pacing_rate * 8 ms, stepping down on loss/ECN;
   // 15-25 ms direct: 24 KB), while keeping conservative defaults on relay,
   // high-RTT (> 25 ms), recovering, or ALR-throttled paths.
   const TimeDelta effective_rtt =
@@ -1361,13 +1377,20 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
   if (adaptive_burst_enabled) {
     DataSize ceiling = ComputeAimdBurstCeiling(
-        relay_path_, effective_rtt, effective_pacer_loss);
+        relay_path_, effective_rtt, effective_pacer_loss, pacing_rate);
     if (ecn_congested) {
-      const double scale = std::clamp(last_l4s_ecn_decision_.burst_scale, 0.50, 0.90);
-      ceiling = std::max(
-          kAimdBurstFloor,
-          DataSize::Bytes(static_cast<int64_t>(
-              std::llround(static_cast<double>(ceiling.bytes()) * scale))));
+      const DataSize pre_ecn_ceiling = ceiling;
+      if (effective_rtt > kLanDirectMaxRtt &&
+          effective_rtt <= kLowRttWanDirectMaxRtt) {
+        ceiling = std::min(ceiling, kAimdBurstLowRttWanLossyCeiling);
+      }
+      const double scale =
+          std::clamp(last_l4s_ecn_decision_.burst_scale, 0.50, 0.90);
+      const DataSize scaled = DataSize::Bytes(static_cast<int64_t>(
+          std::llround(static_cast<double>(ceiling.bytes()) * scale)));
+      ceiling = std::clamp(
+          scaled, std::min(pre_ecn_ceiling, DataSize::Bytes(2'400)),
+          pre_ecn_ceiling);
     }
     msg.max_burst_size = ceiling;
   } else {

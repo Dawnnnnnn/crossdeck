@@ -445,14 +445,29 @@ Timestamp PacingController::NextSendTime() const {
     TimeDelta send_burst_interval =
         std::min(send_burst_interval_, max_burst_size_ / adjusted_media_rate_);
     const DataSize adaptive_burst_budget = EffectiveAdaptiveBurstSize();
-    const bool within_adaptive_burst =
-        adaptive_burst_budget > DataSize::Zero() &&
-        media_debt_ < adaptive_burst_budget;
-    next_send_time =
-        last_process_time_ +
-        ((within_adaptive_burst || send_burst_interval > drain_time)
-             ? TimeDelta::Zero()
-             : drain_time);
+    if (adaptive_burst_budget > DataSize::Zero()) {
+      if (media_debt_ < adaptive_burst_budget) {
+        next_send_time = last_process_time_;
+      } else {
+        // Leaky-bucket overflow pacing: once a frame exceeds
+        // adaptive_burst_budget, wait only for the excess debt above the burst
+        // budget (with a small micro-step floor bounded by drain_time) instead
+        // of stalling until the entire media_debt_ drains back to zero.
+        const DataSize excess_debt = media_debt_ - adaptive_burst_budget;
+        const TimeDelta excess_drain_time = excess_debt / adjusted_media_rate_;
+        constexpr TimeDelta kMinAdaptiveOverflowStep = TimeDelta::Micros(500);
+        TimeDelta overflow_wait = std::min(
+            drain_time, std::max(excess_drain_time, kMinAdaptiveOverflowStep));
+        if (overflow_wait.IsZero()) {
+          overflow_wait = TimeDelta::Micros(1);
+        }
+        next_send_time = last_process_time_ + overflow_wait;
+      }
+    } else {
+      next_send_time =
+          last_process_time_ +
+          (send_burst_interval > drain_time ? TimeDelta::Zero() : drain_time);
+    }
   } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty()) {
     // If we _don't_ have pending packets, check how long until we have
     // bandwidth for padding packets. Both media and padding debts must
@@ -528,6 +543,8 @@ void PacingController::ProcessPackets() {
   if (elapsed_time > TimeDelta::Zero()) {
     UpdateBudgetWithElapsedTime(elapsed_time);
   }
+  const DataSize media_debt_before_send = media_debt_;
+  const DataSize adaptive_burst_budget_at_start = EffectiveAdaptiveBurstSize();
 
   PacedPacketInfo pacing_info;
   DataSize recommended_probe_size = DataSize::Zero();
@@ -675,7 +692,11 @@ void PacingController::ProcessPackets() {
     }
   }
 
-  if (!is_probing && media_burst_sent > DataSize::Zero()) {
+  const bool overflow_continuation_step =
+      adaptive_burst_budget_at_start > DataSize::Zero() &&
+      media_debt_before_send >= adaptive_burst_budget_at_start / 2;
+  if (!is_probing && media_burst_sent > DataSize::Zero() &&
+      !overflow_continuation_step) {
     aimd_burst_controller_.OnBurstCompleted(
         media_burst_sent, now, adaptive_burst_enabled_ && !congested_);
   }
@@ -746,7 +767,8 @@ std::unique_ptr<RtpPacketToSend> PacingController::GetPendingPacket(
       return nullptr;
     }
 
-    if (now <= target_send_time && send_burst_interval_.IsZero()) {
+    if (now <= target_send_time && send_burst_interval_.IsZero() &&
+        EffectiveAdaptiveBurstSize().IsZero()) {
       if (adjusted_media_rate_ <= DataRate::Zero()) {
         return nullptr;
       }

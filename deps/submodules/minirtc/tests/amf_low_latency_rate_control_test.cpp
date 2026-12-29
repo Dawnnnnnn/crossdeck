@@ -93,6 +93,37 @@ void TestAmfScreenVbvAndRateControl() {
   assert(camera_rc.vbv_buffer_bits == 0);
   assert(camera_rc.max_au_size_bits == 0);
   assert(!camera_rc.enforce_hrd);
+
+  // AMF H.264 zero-reorder LTR policy: only raise max_num_reframes to 3 when
+  // LOWLATENCY_MODE (POC mode 2) and zero B-frames are confirmed active; also
+  // disable H.264 intra-refresh when LTR is active per AMF API mutual exclusion.
+  const auto h264_poc2_ltr = ResolveAmfH264ZeroReorderPolicy(
+      /*low_latency_poc2_active=*/true, /*zero_b_frames=*/true,
+      /*ltr_requested=*/true, /*desktop_realtime=*/true);
+  assert(h264_poc2_ltr.allow_ltr);
+  assert(h264_poc2_ltr.max_num_reframes == 3);
+  assert(!h264_poc2_ltr.allow_intra_refresh);
+
+  const auto h264_no_poc2 = ResolveAmfH264ZeroReorderPolicy(
+      /*low_latency_poc2_active=*/false, /*zero_b_frames=*/true,
+      /*ltr_requested=*/true, /*desktop_realtime=*/true);
+  assert(!h264_no_poc2.allow_ltr);
+  assert(h264_no_poc2.max_num_reframes == 1);
+  assert(h264_no_poc2.allow_intra_refresh);
+
+  const auto h264_bframes = ResolveAmfH264ZeroReorderPolicy(
+      /*low_latency_poc2_active=*/true, /*zero_b_frames=*/false,
+      /*ltr_requested=*/true, /*desktop_realtime=*/true);
+  assert(!h264_bframes.allow_ltr);
+  assert(h264_bframes.max_num_reframes == 1);
+  assert(h264_bframes.allow_intra_refresh);
+
+  const auto h264_no_ltr_non_desktop = ResolveAmfH264ZeroReorderPolicy(
+      /*low_latency_poc2_active=*/true, /*zero_b_frames=*/true,
+      /*ltr_requested=*/false, /*desktop_realtime=*/false);
+  assert(!h264_no_ltr_non_desktop.allow_ltr);
+  assert(h264_no_ltr_non_desktop.max_num_reframes == 1);
+  assert(!h264_no_ltr_non_desktop.allow_intra_refresh);
 }
 
 void TestIdleResumeCadenceRequiresAdmissionRatePreference() {
@@ -380,6 +411,21 @@ void TestWmfAmfAndD3d11CleanupSourceContracts() {
     const auto cfg_fn = src.find("bool Configure(int width, int height");
     assert(cfg_fn != std::string::npos);
     assert(src.find("if (component_initialized)", cfg_fn) != std::string::npos);
+    const auto h264_low_lat =
+        src.find("SetProperty(component, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true)", cfg_fn);
+    const auto h264_ltr_set =
+        src.find("AMF_VIDEO_ENCODER_MAX_LTR_FRAMES", cfg_fn);
+    const auto h264_policy_call =
+        src.find("ResolveAmfH264ZeroReorderPolicy(", cfg_fn);
+    assert(h264_low_lat != std::string::npos && h264_ltr_set != std::string::npos &&
+           h264_policy_call != std::string::npos &&
+           h264_low_lat < h264_ltr_set);
+    assert(src.find("AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES", cfg_fn) !=
+           std::string::npos);
+    assert(src.find("AMF_VIDEO_ENCODER_B_REFERENCE_ENABLE", cfg_fn) !=
+           std::string::npos);
+    assert(src.find("AMF_VIDEO_ENCODER_MAX_NUM_TEMPORAL_LAYERS", cfg_fn) !=
+           std::string::npos);
 
     const auto reset_comp = src.find("void ResetComponent()");
     assert(reset_comp != std::string::npos);

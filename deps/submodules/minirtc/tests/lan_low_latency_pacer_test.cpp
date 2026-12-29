@@ -27,6 +27,7 @@ int main() {
   using minirtc::webrtc::IsTransientLowRttSpike;
   using minirtc::webrtc::kAimdBurstCeiling;
   using minirtc::webrtc::kAimdBurstLowRttWanCeiling;
+  using minirtc::webrtc::kAimdBurstLowRttWanLossyCeiling;
   using minirtc::webrtc::kAimdBurstMidRttDirectCeiling;
   using minirtc::webrtc::kDefaultMaxBurstSize;
   using minirtc::webrtc::TimeDelta;
@@ -213,7 +214,7 @@ int main() {
                                           false, 0) == TimeDelta::Millis(5),
                  "unknown (0ms) RTT must preserve 5ms hold-back window");
 
-    // Tiered AIMD burst ceiling by RTT, relay flag, and loss.
+    // Tiered AIMD burst ceiling by RTT, relay flag, loss, and pacing-rate wire bound.
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(1)) ==
                      kAimdBurstCeiling,
                  "1ms lossless LAN should allow 128 KB burst ceiling");
@@ -221,17 +222,32 @@ int main() {
                      kAimdBurstCeiling,
                  "3ms lossless LAN should allow 128 KB burst ceiling");
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(2), 1) ==
-                     kAimdBurstLowRttWanCeiling,
+                     kAimdBurstLowRttWanLossyCeiling,
                  "<=3ms LAN with slight loss must step down ceiling to 32 KB");
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(4)) ==
                      kAimdBurstLowRttWanCeiling,
-                 "4ms direct path must cap burst ceiling at 32 KB");
+                 "4ms clean direct path must allow up to 48 KB burst ceiling");
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(11)) ==
                      kAimdBurstLowRttWanCeiling,
-                 "11ms public P2P must cap burst ceiling at 32 KB");
+                 "11ms clean public P2P must allow up to 48 KB burst ceiling");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(12), 1) ==
+                     kAimdBurstLowRttWanLossyCeiling,
+                 "12ms public P2P with slight loss must step back to 32 KB ceiling");
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(15)) ==
                      kAimdBurstLowRttWanCeiling,
-                 "15ms direct boundary must cap burst ceiling at 32 KB");
+                 "15ms clean direct boundary must allow up to 48 KB burst ceiling");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(12), 0,
+                                         DataRate::BitsPerSec(20'000'000)) ==
+                     DataSize::Bytes(20'000),
+                 "12ms clean WAN at 20 Mbps pacing must stay strictly bounded by pacing_rate * 8ms");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(12), 0,
+                                         DataRate::BitsPerSec(50'000'000)) ==
+                     kAimdBurstLowRttWanCeiling,
+                 "12ms clean WAN at 50 Mbps pacing reaches full 48 KB ceiling");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(12), 0,
+                                         DataRate::BitsPerSec(1'000'000)) ==
+                     DataSize::Bytes(2'400),
+                 "narrow pacing rate must retain safe 2.4 KB minimum burst floor");
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(16)) ==
                      kAimdBurstMidRttDirectCeiling,
                  "16ms direct path must cap burst ceiling at 24 KB");
@@ -316,13 +332,19 @@ int main() {
                  "10ms P2P tail-missing FIR delay should tighten to 60ms");
     ok &= Expect(recovery::HardFrameRecoveryDeadlineMs(10) == 120,
                  "10ms P2P hard deadline should tighten to 120ms");
-    ok &= Expect(recovery::FirRetryIntervalMs(10) == 250,
-                 "10ms P2P FIR retry interval floor should stay 250ms to prevent low-RTT IDR storms");
-    ok &= Expect(recovery::SoftFirRetryIntervalMs(14, 0) == 250 &&
-                     recovery::SoftFirRetryIntervalMs(14, 1) == 500 &&
-                     recovery::SoftFirRetryIntervalMs(14, 2) == 1000 &&
-                     recovery::SoftFirRetryIntervalMs(14, 3) == 2000,
-                 "14ms P2P soft-FIR backoff must step 250->500->1000->2000ms");
+    ok &= Expect(recovery::FirRetryIntervalMs(10) == 120,
+                 "10ms P2P FIR retry interval floor should tighten to 120ms");
+    ok &= Expect(recovery::FirRetryIntervalMs(12) == 120,
+                 "12ms P2P FIR retry interval should recover at 120ms");
+    ok &= Expect(recovery::FirRetryIntervalMs(25) == 160,
+                 "25ms P2P FIR retry interval should scale smoothly (4*rtt+60)");
+    ok &= Expect(recovery::SoftFirRetryIntervalMs(12, 0) == 120 &&
+                     recovery::SoftFirRetryIntervalMs(12, 1) == 240 &&
+                     recovery::SoftFirRetryIntervalMs(12, 2) == 480 &&
+                     recovery::SoftFirRetryIntervalMs(12, 3) == 960 &&
+                     recovery::SoftFirRetryIntervalMs(12, 4) == 1920 &&
+                     recovery::SoftFirRetryIntervalMs(12, 5) == 2000,
+                 "12ms P2P soft-FIR backoff must step 120->240->480->960->1920->2000ms");
 
     // High-RTT / Relay remains conservative.
     ok &= Expect(recovery::SoftFrameRecoveryDeadlineMs(80) == 180,
@@ -335,6 +357,8 @@ int main() {
                  "80ms relay FIR retry interval should stay 300ms");
     ok &= Expect(recovery::FirRetryIntervalMs(120) == 360,
                  "120ms relay FIR retry interval should scale at 3*RTT");
+    ok &= Expect(recovery::FirRetryIntervalMs(200) == 600,
+                 "200ms relay FIR retry interval should scale at 3*RTT");
     ok &= Expect(recovery::FirRetryIntervalMs(0) == 600,
                  "unknown RTT FIR retry interval should stay 600ms");
 
@@ -437,23 +461,23 @@ int main() {
 
     tiered_aimd.SetCeiling(kAimdBurstLowRttWanCeiling);
     ok &= Expect(tiered_aimd.current_window() == kAimdBurstLowRttWanCeiling,
-                 "SetCeiling(32 KB) must immediately clamp 128 KB window down to 32 KB");
+                 "SetCeiling(48 KB) must immediately clamp 128 KB window down to 48 KB");
     ok &= Expect(tiered_aimd.EffectiveBurstBudget(
                      true, DataRate::BitsPerSec(125'000'000)) ==
                      kAimdBurstLowRttWanCeiling,
-                 "EffectiveBurstBudget must immediately reflect 32 KB ceiling");
+                 "EffectiveBurstBudget must immediately reflect 48 KB ceiling");
 
-    // Sustained full-utilization bursts must not grow above 32 KB ceiling.
+    // Sustained full-utilization bursts must not grow above 48 KB ceiling.
     for (int cycle = 0; cycle < 3; ++cycle) {
       for (int i = 0; i <= 40; ++i) {
-        tiered_aimd.OnBurstCompleted(DataSize::Bytes(32'000),
+        tiered_aimd.OnBurstCompleted(kAimdBurstLowRttWanCeiling,
                                      tiered_t + TimeDelta::Millis(i * 100),
                                      true);
       }
       tiered_t = tiered_t + TimeDelta::Seconds(5);
     }
     ok &= Expect(tiered_aimd.current_window() == kAimdBurstLowRttWanCeiling,
-                 "AIMD additive increase must never exceed active 32 KB ceiling");
+                 "AIMD additive increase must never exceed active 48 KB ceiling");
 
     tiered_aimd.SetCeiling(kAimdBurstMidRttDirectCeiling);
     ok &= Expect(tiered_aimd.current_window() == kAimdBurstMidRttDirectCeiling &&
@@ -546,13 +570,17 @@ int main() {
     ok &= Expect(user_high.EffectiveStartBitrate(false, true) == 8'000'000,
                  "explicit higher direct_bps override must not be lowered to 5 Mbps");
 
-    // Burst ceiling tiering preserved: <= 3 ms wired = 128 KB, 3-5 ms Wi-Fi 6 = 32 KB.
+    // Burst ceiling tiering preserved: <= 3 ms wired = 128 KB, 3-5 ms clean Wi-Fi 6 = 48 KB (rate-bounded).
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Micros(400), 0) ==
                      kAimdBurstCeiling,
                  "sub-ms 400 us wired LAN must keep 128 KB whole-frame burst ceiling");
     ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(4), 0) ==
                      kAimdBurstLowRttWanCeiling,
-                 "4 ms Wi-Fi 6 LAN must keep gentle 32 KB micro-burst ceiling");
+                 "4 ms clean Wi-Fi 6 LAN must allow up to 48 KB low-RTT WAN ceiling");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(4), 0,
+                                         DataRate::BitsPerSec(12'500'000)) ==
+                     DataSize::Bytes(12'500),
+                 "4 ms Wi-Fi 6 LAN at 12.5 Mbps pacing must respect pacing_rate * 8ms cap");
   }
 
   return ok ? 0 : 1;

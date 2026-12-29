@@ -885,6 +885,10 @@ void TestEcnL4sClosedLoop() {
     EXPECT_LT(rate_after_ce, rate_before_ce);
     EXPECT_LT(rate_after_ce, rate_no_ecn);
     EXPECT_LT(pacer_ecn.data_rate().bps(), pacer_none.data_rate().bps());
+    EXPECT_TRUE(pacer_ecn.max_burst_size.has_value());
+    EXPECT_TRUE(pacer_none.max_burst_size.has_value());
+    EXPECT_LT(pacer_ecn.max_burst_size->bytes(),
+              pacer_none.max_burst_size->bytes());
     EXPECT_TRUE(pacer_ecn.congestion_backoff);
     EXPECT_EQ(cc_none.L4sEcnCePackets(), 0u);
   }

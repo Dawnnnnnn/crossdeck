@@ -35,7 +35,8 @@ constexpr DataSize kDefaultMaxBurstSize = DataSize::Bytes(63'000);
 constexpr DataSize kAimdBurstFloor = DataSize::Bytes(24'000);
 constexpr DataSize kAimdBurstInitial = DataSize::Bytes(32'000);
 constexpr DataSize kAimdBurstMidRttDirectCeiling = DataSize::Bytes(24'000);
-constexpr DataSize kAimdBurstLowRttWanCeiling = DataSize::Bytes(32'000);
+constexpr DataSize kAimdBurstLowRttWanLossyCeiling = DataSize::Bytes(32'000);
+constexpr DataSize kAimdBurstLowRttWanCeiling = DataSize::Bytes(48'000);
 constexpr DataSize kAimdBurstCeiling = DataSize::Bytes(128'000);
 constexpr double kAimdBurstBeta = 0.85;
 constexpr DataSize kAimdBurstAiGapThreshold = DataSize::Bytes(32'000);
@@ -46,6 +47,7 @@ constexpr double kAimdBurstMinUtilization = 0.90;
 constexpr double kAimdBurstMinHitRatio = 0.30;
 constexpr TimeDelta kAimdBurstBackoffCooldown = TimeDelta::Millis(200);
 constexpr TimeDelta kAimdBurstMaxDebtTime = TimeDelta::Millis(100);
+constexpr TimeDelta kAimdBurstLowRttWanMaxDebtTime = TimeDelta::Millis(8);
 
 // AIMD burst size controller for interactive media pacing.
 // Allows typical desktop delta frames (15-60 KB, up to 128 KB) to drain with
@@ -295,13 +297,15 @@ class L4sEcnController {
 
 // Tiered AIMD burst ceiling by measured RTT on healthy direct links:
 // - <= 3 ms lossless LAN: 128 KB (whole-frame instant drain)
-// - 3-15 ms low-RTT WAN/Wi-Fi (or <= 3 ms LAN with slight loss < 5): 32 KB
-//   (small 15-30 KB deltas drain immediately; 45-128 KB frames micro-pace in
-//   2-4 smooth batches so shallow Wi-Fi AP / ISP queues are not burst-dropped)
+// - 3-15 ms clean lossless low-RTT WAN/Wi-Fi: up to 48 KB, strictly bounded by
+//   pacing_rate * 8 ms so shallow home routers / Wi-Fi AP queues never overflow
+// - <= 15 ms direct link with slight loss (fraction_loss in 1..4): immediately
+//   steps back to 32 KB (still bounded by pacing_rate * 8 ms)
 // - 15-25 ms direct links: 24 KB
 // - relay, unknown RTT, > 25 ms, or >= 5 fraction_loss: conservative 63 KB cap.
-inline DataSize ComputeAimdBurstCeiling(bool relay_path, TimeDelta rtt,
-                                        uint8_t fraction_loss = 0) {
+inline DataSize ComputeAimdBurstCeiling(
+    bool relay_path, TimeDelta rtt, uint8_t fraction_loss = 0,
+    DataRate pacing_rate = DataRate::PlusInfinity()) {
   if (relay_path || fraction_loss >= 5 || !rtt.IsFinite() ||
       rtt <= TimeDelta::Zero() || rtt > kLowRttDirectMaxRtt) {
     return kDefaultMaxBurstSize;
@@ -310,7 +314,16 @@ inline DataSize ComputeAimdBurstCeiling(bool relay_path, TimeDelta rtt,
     return kAimdBurstCeiling;
   }
   if (rtt <= kLowRttWanDirectMaxRtt) {
-    return kAimdBurstLowRttWanCeiling;
+    DataSize ceiling = (fraction_loss == 0)
+                           ? kAimdBurstLowRttWanCeiling
+                           : kAimdBurstLowRttWanLossyCeiling;
+    if (pacing_rate.IsFinite() && pacing_rate > DataRate::Zero()) {
+      const DataSize wire_time_cap = std::max(
+          DataSize::Bytes(2'400),
+          pacing_rate * kAimdBurstLowRttWanMaxDebtTime);
+      ceiling = std::min(ceiling, wire_time_cap);
+    }
+    return ceiling;
   }
   return kAimdBurstMidRttDirectCeiling;
 }

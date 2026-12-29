@@ -132,6 +132,7 @@ bool TestCongestionControlLowRttP2p() {
   }
 
   const PacerConfig healthy_pacer = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  const DataRate baseline_pacing = healthy_pacer.data_rate();
   ok &= Expect(healthy_pacer.max_hold_back_window.has_value() &&
                    *healthy_pacer.max_hold_back_window == TimeDelta::Millis(1),
                "healthy lossless 11ms public P2P must use 1ms hold-back window");
@@ -139,11 +140,12 @@ bool TestCongestionControlLowRttP2p() {
                    *healthy_pacer.adaptive_burst_enabled,
                "healthy 11ms P2P pacer config should enable ceiling-bounded AIMD burst");
   ok &= Expect(healthy_pacer.max_burst_size.has_value() &&
-                   *healthy_pacer.max_burst_size == kAimdBurstLowRttWanCeiling,
-               "healthy 11ms public P2P must cap max_burst_size at 32 KB");
+                   *healthy_pacer.max_burst_size ==
+                       ComputeAimdBurstCeiling(false, TimeDelta::Millis(11), 0,
+                                               baseline_pacing),
+               "healthy 11ms public P2P must respect rate-bounded low-RTT WAN burst ceiling");
   ok &= Expect(!healthy_pacer.congestion_backoff,
                "healthy 11ms P2P must not signal congestion backoff");
-  const DataRate baseline_pacing = healthy_pacer.data_rate();
   ok &= Expect(baseline_pacing >=
                    DataRate::BitsPerSec(starting.direct_bps) * 2.4,
                "healthy 11ms P2P must retain 2.5x pacing headroom");
@@ -322,8 +324,10 @@ bool TestCongestionControlRttTiersAndRouteTransitions() {
   ok &= Expect(wan_11ms.max_hold_back_window.has_value() &&
                    *wan_11ms.max_hold_back_window == TimeDelta::Millis(1) &&
                    wan_11ms.adaptive_burst_enabled == true &&
-                   wan_11ms.max_burst_size == kAimdBurstLowRttWanCeiling,
-               "11ms public WAN after route switch must converge to 1ms hold-back and 32 KB ceiling");
+                   wan_11ms.max_burst_size ==
+                       ComputeAimdBurstCeiling(false, TimeDelta::Millis(11), 0,
+                                               wan_11ms.data_rate()),
+               "11ms public WAN after route switch must converge to 1ms hold-back and rate-bounded low-RTT WAN ceiling");
 
   // 3) In-session RTT shift from 11 ms -> 20 ms must publish a pacer_config
   // update even though hold_back stays 1 ms, stepping max_burst_size to 24 KB.
@@ -571,9 +575,9 @@ bool TestPacingControllerAimdState() {
   pacer.SetDirectBurstEnabled(false);
   pacer.SetMaxBurstSize(kAimdBurstLowRttWanCeiling);
   ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstLowRttWanCeiling,
-               "SetMaxBurstSize(32 KB) must immediately clamp 128 KB AIMD window to 32 KB");
+               "SetMaxBurstSize(48 KB) must immediately clamp 128 KB AIMD window to 48 KB");
   ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == kAimdBurstLowRttWanCeiling,
-               "EffectiveAdaptiveBurstSize must immediately converge to 32 KB ceiling");
+               "EffectiveAdaptiveBurstSize must immediately converge to 48 KB ceiling");
 
   pacer.SetMaxBurstSize(kAimdBurstMidRttDirectCeiling);
   ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstMidRttDirectCeiling &&
@@ -616,7 +620,7 @@ bool TestPacingControllerFrameMicroPacing() {
       pacer.EnqueuePacket(MakeVideoPacket(seq++, payload_bytes, start, i == 0));
     }
     int guard = 0;
-    while (pacer.QueueSizePackets() > 0 && guard++ < 64) {
+    while (pacer.QueueSizePackets() > 0 && guard++ < 512) {
       const Timestamp next = pacer.NextSendTime();
       clock.AdvanceTo(next);
       const size_t before_packets = sender.sent_types.size();
@@ -644,23 +648,26 @@ bool TestPacingControllerFrameMicroPacing() {
                    lan_times_us.size() == 1 && lan_times_us[0] == 0,
                "true LAN (<=3ms) must still send 60 KB frame in 1 zero-wait burst");
 
-  // 2) Switch immediately from LAN (128 KB) to 11 ms public P2P (32 KB,
-  // direct_burst = false): window converges immediately; 60 KB large frame
-  // splits into 2 micro-paced batches with non-zero pacing spacing.
+  // 2) Switch immediately from LAN (128 KB) to 11-12 ms clean WAN (48 KB
+  // ceiling, initial 32 KB AIMD window, direct_burst = false): 60 KB frame
+  // bursts up to adaptive_burst_budget at t=0 and leaks the excess smoothly
+  // without stalling for full media_debt_/rate drain to zero.
   clock.AdvanceMs(50);
   pacer.SetDirectBurstEnabled(false);
   pacer.SetMaxBurstSize(kAimdBurstLowRttWanCeiling);
+  const DataSize wan11_budget = pacer.EffectiveAdaptiveBurstSize();
   std::vector<int64_t> wan11_large_times_us;
   drain_frame(/*packets=*/50, /*payload_bytes=*/1200, &wan11_large_times_us);
+  const int64_t wan11_full_drain_us =
+      (wan11_budget / DataRate::BitsPerSec(125'000'000)).us();
   ok &= Expect(sender.sent_bytes == 60'000,
                "11ms P2P 60 KB frame must deliver all 60 KB");
-  ok &= Expect(sender.batch_packet_counts.size() == 2 &&
-                   sender.batch_byte_counts[0] <= 32'000 + 1200 &&
-                   sender.batch_byte_counts[1] <= 32'000 + 1200 &&
-                   wan11_large_times_us.size() == 2 &&
+  ok &= Expect(sender.batch_packet_counts.size() >= 2 &&
+                   sender.batch_byte_counts[0] <= wan11_budget.bytes() + 1200 &&
                    wan11_large_times_us[0] == 0 &&
-                   wan11_large_times_us[1] >= 1500,
-               "11ms P2P 60 KB frame must split into 2 micro-smoothed batches (<=32 KB each) rather than 0ms full burst");
+                   wan11_large_times_us[1] > 0 &&
+                   wan11_large_times_us[1] < wan11_full_drain_us,
+               "11ms P2P 60 KB frame must start leaky-bucket tail before full media_debt/rate drain");
 
   // 2b) 20 KB small delta frame (17 x 1200 B = 20.4 KB) on 11 ms public P2P
   // must still drain in 1 single batch with zero extra pacing delay.
@@ -674,29 +681,199 @@ bool TestPacingControllerFrameMicroPacing() {
                    wan11_small_times_us[0] == 0,
                "11ms P2P 20 KB small delta frame must still send in 1 zero-wait batch");
 
-  // 2c) 120 KB keyframe (100 x 1200 B) on 11 ms public P2P splits into 4
-  // smooth micro-batches bounded by 32 KB ceiling.
+  // 2c) 120 KB keyframe (100 x 1200 B) on 11 ms public P2P bursts up to
+  // adaptive_burst_budget then leaks remaining bytes smoothly at pacing rate.
   clock.AdvanceMs(50);
   std::vector<int64_t> wan11_kf_times_us;
   drain_frame(/*packets=*/100, /*payload_bytes=*/1200, &wan11_kf_times_us);
+  const int64_t min_excess_wire_us =
+      ((DataSize::Bytes(120'000) - wan11_budget - DataSize::Bytes(1200)) /
+       DataRate::BitsPerSec(125'000'000))
+          .us();
   ok &= Expect(sender.sent_bytes == 120'000 &&
-                   sender.batch_packet_counts.size() == 4 &&
-                   wan11_kf_times_us.size() == 4 &&
-                   wan11_kf_times_us.back() >= 5000,
-               "11ms P2P 120 KB keyframe must split into 4 micro-smoothed batches");
+                   sender.batch_packet_counts.size() >= 4 &&
+                   sender.batch_byte_counts[0] <= wan11_budget.bytes() + 1200 &&
+                   wan11_kf_times_us.back() >= min_excess_wire_us,
+               "11ms P2P 120 KB keyframe must smoothly leak overflow at pacing rate");
 
-  // 3) 20 ms direct link (24 KB ceiling): 60 KB frame splits into 3 micro-batches.
+  // 3) 20 ms direct link (24 KB ceiling): 60 KB frame bursts <= 24 KB + 1 pkt
+  // then leaks remaining 36 KB smoothly without full-debt drain stalls.
   clock.AdvanceMs(50);
   pacer.SetMaxBurstSize(kAimdBurstMidRttDirectCeiling);
   std::vector<int64_t> wan20_large_times_us;
   drain_frame(/*packets=*/50, /*payload_bytes=*/1200, &wan20_large_times_us);
+  const int64_t wan20_full_drain_us =
+      (kAimdBurstMidRttDirectCeiling / DataRate::BitsPerSec(125'000'000)).us();
   ok &= Expect(sender.sent_bytes == 60'000 &&
-                   sender.batch_packet_counts.size() == 3 &&
+                   sender.batch_packet_counts.size() >= 3 &&
                    sender.batch_byte_counts[0] <= 24'000 + 1200 &&
-                   wan20_large_times_us.size() == 3 &&
-                   wan20_large_times_us[1] > wan20_large_times_us[0] &&
-                   wan20_large_times_us[2] > wan20_large_times_us[1],
-               "20ms direct 60 KB frame must split into 3 micro-smoothed batches (<=24 KB each)");
+                   wan20_large_times_us[1] > 0 &&
+                   wan20_large_times_us[1] < wan20_full_drain_us &&
+                   wan20_large_times_us.back() > wan20_large_times_us[1],
+               "20ms direct 60 KB frame must micro-pace smoothly above 24 KB budget");
+
+  // 4) Empirical P0-2 regression test: 12 ms clean WAN at 20 Mbps pacing with
+  //    48-64 KB frames exceeding adaptive_burst_budget (32 KB window).
+  //    Old code stalled 12.96 ms waiting for full 32 KB media_debt_ to hit 0;
+  //    leaky-bucket overflow starts tail packets in <= 1 ms AND a 1-packet
+  //    overshoot finishes in <= 1 ms, while sustained throughput NEVER exceeds
+  //    adjusted_media_rate_ (zero runaway burst).
+  {
+    FakeClock wan_clock(20'000);
+    RecordingPacketSender wan_sender;
+    auto wan_cfg = PacingController::DefaultConfiguration();
+    wan_cfg.keyframe_flushing = true;
+    wan_cfg.drain_large_queues = false;
+    wan_cfg.send_burst_interval = TimeDelta::Millis(5);
+    PacingController wan_pacer(&wan_clock, &wan_sender, wan_cfg);
+    wan_pacer.SetProbingEnabled(false);
+    const DataRate pacing_20mbps = DataRate::BitsPerSec(20'000'000);
+    wan_pacer.SetPacingRates(pacing_20mbps, DataRate::Zero());
+    wan_pacer.SetAdaptiveBurstEnabled(true);
+    wan_pacer.SetDirectBurstEnabled(false);
+    wan_pacer.SetMaxBurstSize(kAimdBurstLowRttWanCeiling);  // 48 KB ceiling, 32 KB initial window
+
+    const DataSize budget = wan_pacer.EffectiveAdaptiveBurstSize();
+    ok &= Expect(budget == kAimdBurstInitial,
+                 "P0-2: 20 Mbps 12ms WAN should start at 32 KB AIMD burst budget");
+    const int64_t full_drain_stall_us = (budget / pacing_20mbps).us();  // 12,800 us
+
+    // 4a) Single-packet overshoot (28 x 1200 B = 33.6 KB over 32 KB budget):
+    // must finish in <= 1.5 ms instead of stalling 12.96 ms.
+    uint16_t wan_seq = 1;
+    const Timestamp t_small_start = wan_clock.CurrentTime();
+    for (int i = 0; i < 28; ++i) {
+      wan_pacer.EnqueuePacket(
+          MakeVideoPacket(wan_seq++, 1200, t_small_start, i == 0));
+    }
+    int64_t tail_first_us = -1;
+    int64_t tail_last_us = 0;
+    int steps = 0;
+    while (wan_pacer.QueueSizePackets() > 0 && steps++ < 128) {
+      wan_clock.AdvanceTo(wan_pacer.NextSendTime());
+      const size_t prev = wan_sender.sent_types.size();
+      wan_pacer.ProcessPackets();
+      if (wan_sender.sent_types.size() > prev) {
+        const int64_t rel_us = (wan_clock.CurrentTime() - t_small_start).us();
+        if (rel_us > 0 && tail_first_us < 0) tail_first_us = rel_us;
+        tail_last_us = rel_us;
+      }
+    }
+    ok &= Expect(wan_sender.sent_bytes == 28 * 1200 &&
+                     tail_first_us > 0 && tail_first_us <= 1000 &&
+                     tail_last_us <= 1500 &&
+                     tail_last_us < full_drain_stall_us / 4,
+                 "P0-2: 1-packet overshoot above 32 KB budget must drain in <=1.5ms instead of 12.96ms full-debt stall");
+
+    // 4b) 60 KB frame (50 x 1200 B) exceeding 32 KB budget at 20 Mbps:
+    // tail begins within <= 1 ms and finishes at ~11 ms (exact excess 27.6 KB / 20 Mbps),
+    // never waiting 12.96 ms just to emit the first tail packet.
+    wan_clock.AdvanceMs(50);
+    wan_sender.ResetStats();
+    const Timestamp t_60k_start = wan_clock.CurrentTime();
+    for (int i = 0; i < 50; ++i) {
+      wan_pacer.EnqueuePacket(
+          MakeVideoPacket(wan_seq++, 1200, t_60k_start, i == 0));
+    }
+    int64_t first_tail_60k_us = -1;
+    int64_t last_60k_us = 0;
+    int64_t max_tail_batch_bytes = 0;
+    steps = 0;
+    while (wan_pacer.QueueSizePackets() > 0 && steps++ < 256) {
+      wan_clock.AdvanceTo(wan_pacer.NextSendTime());
+      const int64_t prev_bytes = wan_sender.sent_bytes;
+      wan_pacer.ProcessPackets();
+      const int64_t delta_bytes = wan_sender.sent_bytes - prev_bytes;
+      if (delta_bytes > 0) {
+        const int64_t rel_us = (wan_clock.CurrentTime() - t_60k_start).us();
+        if (rel_us > 0) {
+          if (first_tail_60k_us < 0) first_tail_60k_us = rel_us;
+          max_tail_batch_bytes = std::max(delta_bytes, max_tail_batch_bytes);
+        }
+        last_60k_us = rel_us;
+      }
+    }
+    ok &= Expect(wan_sender.sent_bytes == 60'000 &&
+                     first_tail_60k_us > 0 && first_tail_60k_us <= 1000 &&
+                     first_tail_60k_us < full_drain_stall_us / 4 &&
+                     max_tail_batch_bytes <= 3600 &&
+                     last_60k_us >= 10'000 && last_60k_us <= 13'000,
+                 "P0-2: 60 KB frame at 20 Mbps must smoothly pace 28 KB excess without 12.96ms stall or secondary burst");
+
+    // 4c) Sustained throughput convergence: enqueue 400 x 1200 B (480 KB)
+    // continuous stream at 20 Mbps; total bytes sent in [0, T] must NEVER
+    // exceed budget + 1 packet + rate * T, and post-burst average rate must
+    // match 20 Mbps within 1%.
+    wan_clock.AdvanceMs(100);
+    wan_sender.ResetStats();
+    const Timestamp t_sustained_start = wan_clock.CurrentTime();
+    constexpr int kSustainedPackets = 400;
+    for (int i = 0; i < kSustainedPackets; ++i) {
+      wan_pacer.EnqueuePacket(
+          MakeVideoPacket(wan_seq++, 1200, t_sustained_start, i == 0));
+    }
+    int64_t initial_burst_bytes = 0;
+    int64_t sustained_elapsed_us = 0;
+    bool envelope_ok = true;
+    steps = 0;
+    while (wan_pacer.QueueSizePackets() > 0 && steps++ < 2000) {
+      wan_clock.AdvanceTo(wan_pacer.NextSendTime());
+      wan_pacer.ProcessPackets();
+      const TimeDelta elapsed = wan_clock.CurrentTime() - t_sustained_start;
+      sustained_elapsed_us = elapsed.us();
+      if (elapsed.IsZero()) {
+        initial_burst_bytes = wan_sender.sent_bytes;
+      }
+      const int64_t max_allowed_bytes =
+          budget.bytes() + 1200 + (pacing_20mbps * elapsed).bytes() + 16;
+      if (wan_sender.sent_bytes > max_allowed_bytes) {
+        envelope_ok = false;
+        break;
+      }
+    }
+    const int64_t post_burst_bytes = wan_sender.sent_bytes - initial_burst_bytes;
+    const double post_burst_bps =
+        sustained_elapsed_us > 0
+            ? (static_cast<double>(post_burst_bytes) * 8.0 * 1e6) /
+                  static_cast<double>(sustained_elapsed_us)
+            : 0.0;
+    ok &= Expect(wan_sender.sent_bytes == kSustainedPackets * 1200 &&
+                     envelope_ok &&
+                     sustained_elapsed_us >= 175'000 &&
+                     post_burst_bps <= 20'200'000.0 &&
+                     post_burst_bps >= 19'800'000.0,
+                 "P0-2: sustained leaky-bucket throughput must strictly converge to adjusted_media_rate_ with zero runaway burst");
+
+    // 4d) Clean 12 ms WAN AIMD ramp-up: sustained 60 KB frames with leaky-bucket
+    // overflow micro-steps must STILL allow AIMD to grow from 32 KB to 48 KB.
+    FakeClock ramp_clock(50'000);
+    RecordingPacketSender ramp_sender;
+    PacingController ramp_pacer(&ramp_clock, &ramp_sender, wan_cfg);
+    ramp_pacer.SetProbingEnabled(false);
+    ramp_pacer.SetPacingRates(DataRate::BitsPerSec(50'000'000), DataRate::Zero());
+    ramp_pacer.SetAdaptiveBurstEnabled(true);
+    ramp_pacer.SetDirectBurstEnabled(false);
+    ramp_pacer.SetMaxBurstSize(kAimdBurstLowRttWanCeiling);  // 48 KB
+    uint16_t ramp_seq = 1;
+    for (int cycle = 0; cycle < 4; ++cycle) {
+      for (int f = 0; f < 45; ++f) {
+        ramp_clock.AdvanceMs(100);
+        const Timestamp cap = ramp_clock.CurrentTime();
+        for (int k = 0; k < 50; ++k) {
+          ramp_pacer.EnqueuePacket(MakeVideoPacket(ramp_seq++, 1200, cap, k == 0));
+        }
+        int g = 0;
+        while (ramp_pacer.QueueSizePackets() > 0 && g++ < 128) {
+          ramp_clock.AdvanceTo(ramp_pacer.NextSendTime());
+          ramp_pacer.ProcessPackets();
+        }
+      }
+    }
+    ok &= Expect(ramp_pacer.AdaptiveBurstWindow() == kAimdBurstLowRttWanCeiling &&
+                     ramp_pacer.EffectiveAdaptiveBurstSize() ==
+                         kAimdBurstLowRttWanCeiling,
+                 "P0-2: leaky-bucket overflow tail steps must not prevent AIMD from ramping 32 KB -> 48 KB on clean 12ms WAN");
+  }
 
   return ok;
 }
@@ -811,8 +988,9 @@ bool TestCongestionControlHealthyAlrAndWifiJitter() {
                "mild 10ms lossless Wi-Fi jitter must not disable adaptive burst");
   ok &= Expect(during_wifi_jitter.max_hold_back_window == TimeDelta::Millis(1) &&
                    during_wifi_jitter.max_burst_size ==
-                       kAimdBurstLowRttWanCeiling,
-               "12ms Wi-Fi jitter must smoothly tighten to 1ms hold-back and 32 KB ceiling");
+                       ComputeAimdBurstCeiling(false, TimeDelta::Millis(12), 0,
+                                               during_wifi_jitter.data_rate()),
+               "12ms Wi-Fi jitter must smoothly tighten to 1ms hold-back and clean low-RTT WAN ceiling");
   ok &= Expect(during_wifi_jitter.data_rate() >= before_jitter * 0.85,
                "mild 10ms lossless Wi-Fi jitter must not collapse pacing rate");
   ok &= Expect(!cc.VideoPacingLimit(Timestamp::Millis(now_ms)).has_value(),
@@ -867,8 +1045,11 @@ bool TestCongestionControlHealthyAlrAndWifiJitter() {
   const PacerConfig after_loss = cc.GetPacingRates(Timestamp::Millis(now_ms));
   ok &= Expect(after_loss.max_hold_back_window.has_value() &&
                    *after_loss.max_hold_back_window == TimeDelta::Millis(1) &&
-                   after_loss.max_burst_size == kAimdBurstLowRttWanCeiling,
-               "packet loss on 2ms LAN must immediately step off 0ms hold-back and 128 KB ceiling");
+                   after_loss.max_burst_size ==
+                       ComputeAimdBurstCeiling(false, TimeDelta::Millis(2), 1,
+                                               after_loss.data_rate()) &&
+                   *after_loss.max_burst_size <= kAimdBurstLowRttWanLossyCeiling,
+               "packet loss on 2ms LAN must immediately step off 0ms hold-back and 128 KB ceiling down to <= 32 KB");
 
   return ok;
 }
@@ -1962,8 +2143,11 @@ bool TestLanFiveMbpsStartupAndDeferredPromotion() {
     const auto pacer = fb_update.pacer_config.value_or(
         cc.GetPacingRates(Timestamp::Millis(now_ms + 10)));
     ok &= Expect(pacer.adaptive_burst_enabled &&
-                     pacer.max_burst_size == kAimdBurstLowRttWanCeiling,
-                 "4 ms Wi-Fi 6 LAN must keep 32 KB gentle micro-burst ceiling");
+                     pacer.max_burst_size ==
+                         ComputeAimdBurstCeiling(false, TimeDelta::Millis(4), 0,
+                                                 pacer.data_rate()) &&
+                     *pacer.max_burst_size <= kAimdBurstLowRttWanCeiling,
+                 "4 ms Wi-Fi 6 LAN must use rate-bounded low-RTT WAN burst ceiling");
   }
 
   // 3. srflx 20 ms WAN strictly stays at 2.5 Mbps and rejects promotion.
@@ -3542,17 +3726,21 @@ bool TestIssue5LowRttSoftFirBackoffAndHardTimeoutRecovery() {
   using namespace minirtc::video_recovery;
   bool ok = true;
 
-  // 1. Timing floors and soft-FIR exponential backoff schedule at 14 ms RTT.
-  ok &= Expect(FirRetryIntervalMs(14) == 250,
-               "Issue5: 14ms RTT FirRetryIntervalMs floor must be 250ms");
+  // 1. RTT-scaled FIR retry floor and soft-FIR exponential backoff schedule.
+  ok &= Expect(FirRetryIntervalMs(12) == 120 && FirRetryIntervalMs(14) == 120,
+               "P1-3a: 12-14ms P2P FirRetryIntervalMs floor must recover at 120ms");
+  ok &= Expect(FirRetryIntervalMs(25) == 160 && FirRetryIntervalMs(50) == 260,
+               "P1-3a: mid-RTT FirRetryIntervalMs must scale proportionally (4*rtt+60)");
   ok &= Expect(FirRetryIntervalMs(80) == 300 && FirRetryIntervalMs(120) == 360 &&
-                   FirRetryIntervalMs(0) == 600,
-               "Issue5: high-RTT and unknown-RTT FirRetryIntervalMs must stay intact");
-  ok &= Expect(SoftFirRetryIntervalMs(14, 0) == 250 &&
-                   SoftFirRetryIntervalMs(14, 1) == 500 &&
-                   SoftFirRetryIntervalMs(14, 2) == 1000 &&
-                   SoftFirRetryIntervalMs(14, 3) == 2000,
-               "Issue5: 14ms RTT soft-FIR backoff must progress 250->500->1000->2000ms");
+                   FirRetryIntervalMs(200) == 600 && FirRetryIntervalMs(0) == 600,
+               "P1-3a: high-RTT and unknown-RTT FirRetryIntervalMs must retain protective backoff");
+  ok &= Expect(SoftFirRetryIntervalMs(14, 0) == 120 &&
+                   SoftFirRetryIntervalMs(14, 1) == 240 &&
+                   SoftFirRetryIntervalMs(14, 2) == 480 &&
+                   SoftFirRetryIntervalMs(14, 3) == 960 &&
+                   SoftFirRetryIntervalMs(14, 4) == 1920 &&
+                   SoftFirRetryIntervalMs(14, 5) == 2000,
+               "P1-3a: 14ms RTT soft-FIR backoff must progress 120->240->480->960->1920->2000ms");
 
   // 2. Simulate 5 seconds of continuous mild jitter at 14 ms RTT where frames
   //    repeatedly cross soft_deadline + soft_fir_confirm (72 ms) without

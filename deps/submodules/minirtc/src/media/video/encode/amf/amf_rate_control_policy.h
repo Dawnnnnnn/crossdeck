@@ -81,6 +81,31 @@ inline AmfScreenRateControl ComputeAmfScreenRateControl(
   return control;
 }
 
+struct AmfH264ZeroReorderDecision {
+  bool allow_ltr = false;
+  int64_t max_num_reframes = 1;
+  bool allow_intra_refresh = false;
+};
+
+// AMF H.264 (High/Main + CABAC) does not expose a standalone VUI
+// max_num_reorder_frames property; zero-reorder DPB signaling depends on
+// AMF_VIDEO_ENCODER_LOWLATENCY_MODE (which enforces POC mode 2) together with
+// zero B-frames. Only raise max_num_reframes to 3 for 2-slot LTR when
+// low-latency POC mode 2 is confirmed active; otherwise clamp to 1 reference
+// frame so hardware decoders never buffer 1-2 extra frames (+16.7-33.3 ms at
+// 60 fps). Per the AMF Video Encode API, user-controlled LTR and intra-refresh
+// are mutually exclusive on H.264.
+inline AmfH264ZeroReorderDecision ResolveAmfH264ZeroReorderPolicy(
+    bool low_latency_poc2_active, bool zero_b_frames, bool ltr_requested,
+    bool desktop_realtime) {
+  AmfH264ZeroReorderDecision decision;
+  decision.allow_ltr =
+      low_latency_poc2_active && zero_b_frames && ltr_requested;
+  decision.max_num_reframes = decision.allow_ltr ? 3 : 1;
+  decision.allow_intra_refresh = desktop_realtime && !decision.allow_ltr;
+  return decision;
+}
+
 }  // namespace minirtc
 
 #endif
