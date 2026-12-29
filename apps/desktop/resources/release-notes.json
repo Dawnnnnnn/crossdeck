@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.8.5-6 更新内容",
+    "1.8.5-7 更新内容",
+    "修复 macOS 视频呈现延迟上升（+35–42 ms，由无条件启用 CAMetalDisplayLink 叠加窗口态 VSync 排队导致）的问题：默认关闭 CAMetalDisplayLink 恢复事件驱动的帧到达即提交 Metal 呈现（窗口态零撕裂 WindowServer 合成与全屏 DirectScanout 均启用 displaySyncEnabled = NO），同时完整保留单次初始化 maximumDrawableCount 防崩溃保护与全分辨率 Retina 清晰度，将低 RTT P2P 视频延迟重新压低至 20 ms 以内（120 Hz ProMotion 约 14–18 ms，局域网低于 10 ms）。",
+    "进一步压低 Windows 与跨平台渲染及解码管线延迟：Windows D3D11 DirectComposition 交换链启用零撕裂 DWM SyncInterval = 0 与非阻塞待渲染帧排空（降低 8–16 ms），并在解码热路径中优先提交主画面、延后画廊缩略图拷贝，同时缓存音画同步 P50 延迟统计以消除热路径锁与统计开销。",
+    "优化 MiniRTC 传输与编码尾延迟：将 Pacer 突发超限后的全额欠债排空停顿改为平滑的超出额度增量漏桶节拍（清洁低 RTT ≤15 ms 公网突发上限提至 48 KB 且受 8 ms 速率上限约束），恢复低 RTT P2P 按 RTT 缩放的 120 ms FIR 恢复下限，并新增 AMF H.264 零重排低延迟 LTR 校验防护。",
+    "1.8.5-6 历史更新",
     "修复首页首次发起远程升级时误报错「对等连接已建立」并需手动点击重试的问题：将底层连接就绪状态原子化，统一快照采样与连接状态分类（已连通但尚未完成主机信息握手期间保持连接中，并补齐握手与建连有界超时保护），彻底消除首次握手竞态窗口。",
     "修复远程升级关联边界缺陷：快速关闭并重开远程升级会话时保留免在线探测标记以避免孤儿会话，修复密码弹窗、频控冷却及提交重连窗口误锁失败态的问题，消除「下载 0% → 检查中」界面闪烁、统一串流窗口远程升级本地化错误原因，并允许被控端后台下载更新期间响应远程检查更新请求。",
     "1.8.5-5 历史更新",
@@ -197,7 +201,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.5-6",
+    "What’s New in 1.8.5-7",
+    "Fixed macOS video presentation latency regression (+35–42 ms caused by unconditional CAMetalDisplayLink and windowed VSync queueing): defaulted CAMetalDisplayLink off to restore immediate event-driven Metal presentation (displaySyncEnabled = NO in both windowed tear-free WindowServer composition and fullscreen DirectScanout) while preserving single-init maximumDrawableCount crash protection and full Retina sharpness — bringing low-RTT P2P video latency back below 20 ms (~14–18 ms on 120 Hz ProMotion, <10 ms on LAN).",
+    "Cut Windows and cross-platform video pipeline latency: enabled tear-free DWM SyncInterval = 0 with non-blocking pending-frame drain on Windows D3D11 DirectComposition swapchains (-8–16 ms), prioritized main video submission ahead of gallery thumbnail copies, and cached AV-sync P50 latency stats on the decode hot path.",
+    "Optimized MiniRTC transport and encoding tail latency: replaced Pacer burst-overflow full-debt drain stalls with smooth excess-debt leaky-bucket pacing (raising the clean ≤15 ms WAN burst ceiling to 48 KB bounded by 8 ms pacing rate), restored the RTT-scaled 120 ms FIR recovery floor on low-RTT P2P links, and added an AMF H.264 zero-reorder low-latency LTR verification guard.",
+    "Earlier in 1.8.5-6",
     "Fixed a false first-attempt remote upgrade failure (“P2P Connected”) that required manually clicking retry: atomized the session-established state, unified connection snapshot sampling and state classification (keeping Connected-before-handshake sessions in Connecting with bounded handshake and connect timeouts), and eliminated the TOCTOU race window during initial host-info handshake.",
     "Fixed related remote-upgrade edge cases: preserved presence-check bypass across quick close/reopen cleanup to avoid orphan sessions, prevented password prompts, cooldown windows, and rejoin transitions from falsely locking into Failed, eliminated the “Downloading 0% → Checking” UI flicker, unified localized stream-window upgrade error messages, and allowed remote update checks while the controlled host is downloading an update in the background.",
     "Earlier in 1.8.5-5",
@@ -394,7 +402,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.5-6 更新內容",
+    "1.8.5-7 更新內容",
+    "修復 macOS 視訊呈現延遲上升（+35–42 ms，由無條件啟用 CAMetalDisplayLink 疊加視窗態 VSync 排隊導致）的問題：預設關閉 CAMetalDisplayLink 恢復事件驅動的影格到達即提交 Metal 呈現（視窗態零撕裂 WindowServer 合成與全螢幕 DirectScanout 均啟用 displaySyncEnabled = NO），同時完整保留單次初始化 maximumDrawableCount 防崩潰保護與全解析度 Retina 清晰度，將低 RTT P2P 視訊延遲重新壓低至 20 ms 以內（120 Hz ProMotion 約 14–18 ms，區網低於 10 ms）。",
+    "進一步壓低 Windows 與跨平台渲染及解碼管線延遲：Windows D3D11 DirectComposition 交換鏈啟用零撕裂 DWM SyncInterval = 0 與非阻塞待渲染影格排空（降低 8–16 ms），並在解碼熱路徑中優先提交主畫面、延後畫廊縮圖拷貝，同時快取音畫同步 P50 延遲統計。",
+    "最佳化 MiniRTC 傳輸與編碼尾延遲：將 Pacer 突發超限後的全額欠債排空停頓改為平滑的超出額度增量漏桶節拍（清潔低 RTT ≤15 ms 公網突發上限提至 48 KB 且受 8 ms 速率上限約束），恢復低 RTT P2P 按 RTT 縮放的 120 ms FIR 恢復下限，並新增 AMF H.264 零重排低延遲 LTR 校驗防護。",
+    "1.8.5-6 歷史更新",
     "修復首頁首次發起遠端升級時誤報錯「對等連線已建立」並需手動點擊重試的問題：將底層連線就緒狀態原子化，統一快照取樣與連線狀態分類（已連通但尚未完成主機資訊握手期間保持連線中，並補齊握手與建連有界逾時保護），徹底消除首次握手競態視窗。",
     "修復遠端升級關聯邊界缺陷：快速關閉並重開遠端升級工作階段時保留免線上探測標記以避免孤兒工作階段，修復密碼彈窗、頻控冷卻及提交重連視窗誤鎖失敗態的問題，消除「下載 0% → 檢查中」介面閃爍、統一串流視窗遠端升級本地化錯誤原因，並允許被控端背景下載更新期間回應遠端檢查更新請求。",
     "1.8.5-5 歷史更新",
@@ -591,7 +603,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.5-6",
+    "Что нового в версии 1.8.5-7",
+    "Исправлена регрессия задержки вывода видео на macOS (+35–42 мс из-за безусловного CAMetalDisplayLink и оконной очереди VSync): CAMetalDisplayLink по умолчанию отключён для немедленного событийного вывода Metal (displaySyncEnabled = NO в оконном режиме WindowServer без разрывов и полноэкранном DirectScanout) с сохранением однократной инициализации maximumDrawableCount и чёткости Retina — задержка видео P2P с низким RTT снова ниже 20 мс (~14–18 мс на 120 Гц ProMotion, <10 мс в локальной сети).",
+    "Снижена задержка конвейера вывода и декодирования на Windows и других платформах: для swapchain Windows D3D11 DirectComposition включены DWM SyncInterval = 0 без разрывов и неблокирующий сброс ожидающих кадров (-8–16 мс), на горячем пути декодирования приоритезирована отправка основного видео перед копированием миниатюр галереи и добавлено кэширование P50-статистики синхронизации аудио и видео.",
+    "Оптимизирована хвостовая задержка транспорта и кодирования MiniRTC: полная пауза на погашение долга при переполнении всплеска Pacer заменена плавным дырявым ведром по избытку долга (потолок всплеска для чистых WAN-каналов ≤15 мс увеличен до 48 КБ с ограничением по скорости 8 мс), восстановлен масштабируемый по RTT нижний порог FIR 120 мс для низколатентного P2P и добавлена проверка AMF H.264 без переупорядочивания кадров для LTR с низкой задержкой.",
+    "Ранее в 1.8.5-6",
     "Исправлена ложная ошибка при первой попытке удалённого обновления («P2P подключено»), требовавшая ручного повтора: состояние готовности соединения сделано атомарным, унифицированы снимок сеанса и классификация состояния (до завершения первичного рукопожатия обмена данными хоста соединение остаётся в состоянии подключения с ограниченными таймаутами рукопожатия и подключения), полностью устранён интервал гонки TOCTOU.",
     "Исправлены смежные пограничные ошибки удалённого обновления: при быстром закрытии и повторном открытии сохраняется пропуск проверки присутствия во избежание осиротевших сеансов; окно ввода пароля, пауза ограничения частоты и переподключение больше не фиксируются ложно как сбой; устранено мерцание интерфейса «Загрузка 0% → Проверка», унифицированы локализованные сообщения об ошибках обновления в окне трансляции и разрешена удалённая проверка обновлений во время фоновой загрузки на управляемом устройстве.",
     "Ранее в 1.8.5-5",
@@ -788,6 +804,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.5-7 の更新内容",
+    "macOS での映像表示遅延増加（無条件の CAMetalDisplayLink とウィンドウ時の VSync キュー待ちによる +35–42 ms）を修正：CAMetalDisplayLink を既定でオフにしてイベント駆動の即時 Metal 描画（ウィンドウ時のティアリングなし WindowServer 合成およびフルスクリーン DirectScanout の双方で displaySyncEnabled = NO）を復元しつつ、単一初期化の maximumDrawableCount クラッシュ保護とフル Retina 鮮明度を維持し、低 RTT P2P 映像遅延を 20 ms 未満（120 Hz ProMotion で約 14–18 ms、LAN で 10 ms 未満）に短縮しました。",
+    "Windows およびクロスプラットフォームの映像パイプライン遅延を削減：Windows D3D11 DirectComposition スワップチェーンでティアリングなしの DWM SyncInterval = 0 とノンブロッキング待機フレーム排出（-8–16 ms）を有効化し、デコードホットパスでメイン映像提出をギャラリーサムネイルコピーより優先するとともに AV 同期 P50 遅延統計をキャッシュ化しました。",
+    "MiniRTC の転送・エンコード尾部遅延を最適化：Pacer のバースト超過時における全額デット排出停止を滑らかな超過分リーキーバケット制御に置き換え（クリーンな ≤15 ms WAN のバースト上限を 8 ms レート制約付きで 48 KB へ拡張）、低 RTT P2P の RTT 連動 120 ms FIR 回復下限を復元し、AMF H.264 のゼロリオーダー低遅延 LTR 検証ガードを追加しました。",
     "1.8.5-6 の更新内容",
     "初回リモートアップグレード時に「P2P接続済み」と誤エラー表示され手動リトライが必要になる問題を修正：セッション確立フラグをアトミック化し、接続スナップショット取得と状態分類を統一（ホスト情報ハンドシェイク完了前の接続済み状態は接続中として扱い、ハンドシェイク／接続の有界タイムアウト保護を追加）することで、初回ハンドシェイク時の競合ウィンドウを完全に解消しました。",
     "リモートアップグレード関連のエッジケースを修正：素早い終了・再開時のクリーンアップでもプレゼンス確認スキップを維持して孤立セッションを防止し、パスワード入力・レート制限待機・再接続処理中に誤って失敗状態へ固定されないようにしました。さらに「ダウンロード 0% → 確認中」の UI ちらつき解消、ストリーム画面エラー表示の多言語統一、被制御側バックグラウンドダウンロード中のリモート更新確認にも対応しました。",
@@ -985,7 +1005,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.5-6 업데이트 내용",
+    "1.8.5-7 업데이트 내용",
+    "macOS 영상 표시 지연 증가(무조건적인 CAMetalDisplayLink 및 창 모드 VSync 대기로 인한 +35–42 ms)를 수정했습니다: CAMetalDisplayLink를 기본 비활성화하여 이벤트 기반 즉시 Metal 출력(창 모드 티어링 없는 WindowServer 합성 및 전체 화면 DirectScanout 모두 displaySyncEnabled = NO)을 복원하면서 단일 초기화 maximumDrawableCount 충돌 보호와 전체 Retina 선명도를 유지해 저 RTT P2P 영상 지연을 다시 20 ms 미만(120 Hz ProMotion 약 14–18 ms, LAN 10 ms 미만)으로 낮췄습니다.",
+    "Windows 및 크로스 플랫폼 영상 파이프라인 지연을 절감했습니다: Windows D3D11 DirectComposition 스왑체인에 티어링 없는 DWM SyncInterval = 0과 논블로킹 대기 프레임 배출(-8–16 ms)을 적용하고, 디코드 핫패스에서 메인 영상 제출을 갤러리 썸네일 복사보다 우선하며 AV 동기화 P50 지연 통계를 캐싱했습니다.",
+    "MiniRTC 전송 및 인코딩 꼬리 지연을 최적화했습니다: Pacer 버스트 초과 시 전체 부채 소진 정지를 부드러운 초과분 리키 버킷 페이싱으로 대체하고(깨끗한 ≤15 ms WAN 버스트 상한을 8 ms 페이싱 속도 제한 하에 48 KB로 상향), 저 RTT P2P의 RTT 연동 120 ms FIR 복구 하한을 복원했으며 AMF H.264 제로 리오더 저지연 LTR 검증 가드를 추가했습니다.",
+    "1.8.5-6 이전 업데이트",
     "홈에서 처음 원격 업그레이드를 실행할 때 “P2P 연결됨” 오류로 잘못 표시되어 수동 재시도가 필요하던 문제를 수정했습니다: 세션 연결 완료 상태를 원자화하고 연결 스냅샷 샘플링과 상태 분류를 통합(호스트 정보 핸드셰이크 완료 전 연결 상태는 연결 중으로 유지하고 핸드셰이크/연결 유한 타임아웃 보호 추가)해 초기 핸드셰이크 경쟁 창을 완전히 제거했습니다.",
     "원격 업그레이드 관련 경계 오류를 수정했습니다: 빠른 닫기/재실행 정리 시 온라인 탐지 생략 플래그를 보존해 고아 세션을 방지하고, 비밀번호 창·요청 제한 쿨다운·재연결 구간에서 실패 상태로 잘못 고정되지 않도록 개선했으며, “다운로드 0% → 확인 중” UI 깜빡임 제거, 스트림 창 원격 업그레이드 오류 메시지 현지화 통합, 피제어 기기 백그라운드 다운로드 중 원격 업데이트 확인 허용을 적용했습니다.",
     "1.8.5-5 이전 업데이트",
@@ -1182,7 +1206,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.5-6",
+    "Neuerungen in 1.8.5-7",
+    "Regression der Video-Darstellungslatenz unter macOS (+35–42 ms durch bedingungsloses CAMetalDisplayLink und VSync-Warteschlangen im Fenstermodus) behoben: CAMetalDisplayLink ist standardmäßig deaktiviert, um sofortige ereignisgesteuerte Metal-Ausgabe wiederherzustellen (displaySyncEnabled = NO im tear-freien WindowServer-Fenstermodus und im Vollbild-DirectScanout), bei vollem Erhalt des Einmal-Initialisierungsschutzes für maximumDrawableCount und voller Retina-Schärfe — die P2P-Videolatenz bei niedriger RTT liegt wieder unter 20 ms (~14–18 ms auf 120-Hz-ProMotion, <10 ms im LAN).",
+    "Windows- und plattformübergreifende Video-Pipeline-Latenz reduziert: Tear-freies DWM SyncInterval = 0 und nicht-blockierendes Leeren wartender Frames für Windows D3D11 DirectComposition-Swapchains aktiviert (-8–16 ms), Hauptvideo-Übergabe im Decode-Hot-Path vor der Galerie-Vorschaukopie priorisiert und AV-Sync-P50-Latenzstatistiken zwischengespeichert.",
+    "MiniRTC-Transport- und Encoding-Tail-Latenz optimiert: Vollständigen Debt-Drain-Stillstand bei Pacer-Burst-Überschreitung durch gleichmäßiges Leaky-Bucket-Pacing für den Überschuss ersetzt (Burst-Obergrenze für saubere ≤15-ms-WANs auf 48 KB begrenzt durch 8-ms-Pacing-Rate angehoben), RTT-skalierte 120-ms-FIR-Untergrenze für Low-RTT-P2P wiederhergestellt und einen AMF-H.264-Zero-Reorder-Low-Latency-LTR-Prüfschutz ergänzt.",
+    "Früher in 1.8.5-6",
     "Fehlermeldung beim ersten Remote-Upgrade-Versuch („P2P verbunden“), die einen manuellen Neuversuch erforderte, behoben: Der Verbindungsabschluss-Status wurde atomarisiert sowie Snapshot-Erfassung und Zustandsklassifizierung vereinheitlicht (bereits verbundene Sitzungen vor Abschluss des Host-Info-Handshakes bleiben mit begrenzten Handshake- und Verbindungs-Timeouts im Verbindungsaufbau), wodurch das TOCTOU-Zeitfenster beim ersten Handshake vollständig beseitigt wurde.",
     "Zugehörige Randfälle beim Remote-Upgrade behoben: Die Umgehung der Präsenzprüfung bleibt beim schnellen Schließen und Wiederöffnen erhalten, um verwaiste Sitzungen zu vermeiden; Passwortabfrage, Abklingzeit und Rejoin-Übergänge sperren nicht mehr fälschlich im Fehlerzustand; das UI-Flackern „Herunterladen 0% → Prüfen“ wurde beseitigt, lokalisierte Fehlergründe im Stream-Fenster vereinheitlicht und Remote-Update-Prüfungen während laufender Hintergrund-Downloads auf dem Zielgerät ermöglicht.",
     "Früher in 1.8.5-5",
@@ -1379,7 +1407,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.5-6",
+    "Nouveautés de la 1.8.5-7",
+    "Correction de la régression de latence d’affichage vidéo sur macOS (+35–42 ms due à CAMetalDisplayLink inconditionnel et à la mise en file VSync fenêtrée) : CAMetalDisplayLink est désactivé par défaut pour rétablir une présentation Metal événementielle immédiate (displaySyncEnabled = NO en mode fenêtré WindowServer sans déchirure comme en plein écran DirectScanout), tout en préservant la protection anti-crash d’initialisation unique de maximumDrawableCount et la netteté Retina intégrale — ramenant la latence vidéo P2P faible RTT sous 20 ms (~14–18 ms sur ProMotion 120 Hz, <10 ms en LAN).",
+    "Réduction de la latence du pipeline vidéo sous Windows et multiplateforme : activation de DWM SyncInterval = 0 sans déchirure avec purge non bloquante des images en attente sur les swapchains Windows D3D11 DirectComposition (-8–16 ms), priorité à la soumission vidéo principale avant la copie des vignettes de galerie et mise en cache des statistiques P50 de synchronisation AV sur le chemin critique de décodage.",
+    "Optimisation de la latence de queue de transport et d’encodage MiniRTC : remplacement du blocage de purge intégrale de dette lors d’un dépassement de rafale Pacer par un lissage leaky-bucket sur l’excédent uniquement (plafond de rafale WAN propre ≤15 ms porté à 48 Ko borné par 8 ms de débit), restauration du plancher FIR 120 ms ajusté au RTT en P2P faible RTT et ajout d’une vérification AMF H.264 faible latence LTR sans réordonnancement.",
+    "Précédemment dans 1.8.5-6",
     "Correction d’un faux échec lors de la première tentative de mise à niveau à distance (« P2P connecté ») nécessitant une nouvelle tentative manuelle : l’état d’établissement de session a été atomisé et la capture d’instantané ainsi que la classification d’état ont été unifiées (les sessions connectées avant la fin du handshake initial restent en cours de connexion avec délais bornés de handshake et de connexion), éliminant la fenêtre de concurrence TOCTOU.",
     "Correction des cas limites associés à la mise à niveau à distance : conservation du contournement de vérification de présence lors d’une fermeture/réouverture rapide afin d’éviter les sessions orphelines, fin des faux blocages en échec pendant la saisie du mot de passe, le délai d’attente ou la reconnexion, suppression du scintillement « Téléchargement 0% → Vérification », unification des raisons d’erreur localisées dans la fenêtre de flux et autorisation de la vérification à distance pendant un téléchargement en arrière-plan sur l’hôte contrôlé.",
     "Précédemment dans 1.8.5-5",
@@ -1576,7 +1608,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.5-6",
+    "Novedades de la versión 1.8.5-7",
+    "Se corrigió la regresión de latencia de presentación de vídeo en macOS (+35–42 ms causada por CAMetalDisplayLink incondicional y la cola VSync en ventana): CAMetalDisplayLink queda desactivado por defecto para restaurar la presentación Metal inmediata dirigida por eventos (displaySyncEnabled = NO tanto en ventana sin tearing con WindowServer como en pantalla completa DirectScanout), manteniendo la protección contra cierres por inicialización única de maximumDrawableCount y la nitidez Retina completa, devolviendo la latencia P2P de bajo RTT por debajo de 20 ms (~14–18 ms en ProMotion 120 Hz, <10 ms en LAN).",
+    "Se redujo la latencia del pipeline de vídeo en Windows y multiplataforma: se habilitó DWM SyncInterval = 0 sin tearing y vaciado no bloqueante de fotogramas pendientes en swapchains D3D11 DirectComposition de Windows (-8–16 ms), se priorizó el envío del vídeo principal antes de la copia de miniaturas de galería y se almacenaron en caché las estadísticas P50 de sincronización AV en la ruta crítica de decodificación.",
+    "Se optimizó la latencia de cola de transporte y codificación de MiniRTC: se reemplazó la pausa de vaciado total de deuda por desbordamiento de ráfaga del Pacer por un control leaky-bucket suave del exceso (elevando el límite de ráfaga en WAN limpia ≤15 ms a 48 KB acotado por 8 ms de tasa), se restauró el mínimo FIR de 120 ms escalado por RTT en P2P de bajo RTT y se añadió una verificación de protección LTR de baja latencia sin reordenamiento para AMF H.264.",
+    "Anteriormente en 1.8.5-6",
     "Se corrigió un falso fallo en el primer intento de actualización remota («P2P conectado») que obligaba a reintentar manualmente: se atomizó el estado de sesión establecida y se unificaron la captura de instantáneas y la clasificación de estado (las sesiones conectadas antes de completar el handshake inicial permanecen conectando con tiempos límite acotados de handshake y conexión), eliminando la ventana de carrera TOCTOU.",
     "Se corrigieron casos límite relacionados con la actualización remota: se preserva la omisión de comprobación de presencia al cerrar y reabrir rápidamente para evitar sesiones huérfanas, la solicitud de contraseña, el enfriamiento y la reconexión ya no bloquean falsamente en estado de error, se eliminó el parpadeo «Descargando 0% → Comprobando», se unificaron los mensajes localizados de error en la ventana de transmisión y se permiten comprobaciones remotas mientras el equipo controlado descarga una actualización en segundo plano.",
     "Anteriormente en 1.8.5-5",
@@ -1773,7 +1809,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.5-6",
+    "Novidades da versão 1.8.5-7",
+    "Corrigida a regressão de latência na apresentação de vídeo no macOS (+35–42 ms causada pelo CAMetalDisplayLink incondicional e enfileiramento VSync em janela): o CAMetalDisplayLink foi desativado por padrão para restaurar a apresentação Metal imediata orientada a eventos (displaySyncEnabled = NO tanto no modo janela sem tearing via WindowServer quanto em tela cheia DirectScanout), mantendo a proteção contra travamentos de inicialização única de maximumDrawableCount e a nitidez Retina total — trazendo a latência de vídeo P2P de baixo RTT de volta para abaixo de 20 ms (~14–18 ms em ProMotion 120 Hz, <10 ms em LAN).",
+    "Reduzida a latência do pipeline de vídeo no Windows e multiplataforma: ativado DWM SyncInterval = 0 sem tearing com esvaziamento não bloqueante de quadros pendentes em swapchains D3D11 DirectComposition do Windows (-8–16 ms), priorizado o envio do vídeo principal antes da cópia de miniaturas da galeria e armazenadas em cache as estatísticas P50 de sincronização AV no caminho crítico de decodificação.",
+    "Otimizada a latência de cauda de transporte e codificação do MiniRTC: substituída a pausa de esvaziamento total da dívida no estouro de rajada do Pacer por controle leaky-bucket suave apenas do excedente (elevando o teto de rajada em WAN limpa ≤15 ms para 48 KB limitado por taxa de 8 ms), restaurado o piso FIR de 120 ms escalado por RTT em P2P de baixo RTT e adicionada verificação de proteção LTR de baixa latência sem reordenação no AMF H.264.",
+    "Anteriormente na versão 1.8.5-6",
     "Corrigida uma falsa falha na primeira tentativa de atualização remota (“Conectado P2P”) que exigia clicar manualmente em tentar novamente: o estado de sessão estabelecida foi atomizado e a captura de instantâneo e a classificação de estado foram unificadas (sessões conectadas antes do fim do handshake inicial permanecem em conexão com tempos limite definidos para handshake e conexão), eliminando a janela de corrida TOCTOU.",
     "Corrigidos casos extremos relacionados à atualização remota: a dispensa de verificação de presença é preservada ao fechar e reabrir rapidamente para evitar sessões órfãs, a solicitação de senha, o tempo de espera e a reconexão não travam mais falsamente em falha, foi eliminado o piscar de interface “Baixando 0% → Verificando”, foram unificadas as mensagens de erro localizadas na janela de transmissão e foram liberadas verificações remotas enquanto o host controlado baixa atualizações em segundo plano.",
     "Anteriormente na versão 1.8.5-5",
@@ -1970,7 +2010,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.5-6 sürümündeki yenilikler",
+    "1.8.5-7 sürümündeki yenilikler",
+    "macOS video sunum gecikmesi artışı (koşulsuz CAMetalDisplayLink ve pencere modu VSync kuyruklamasından kaynaklanan +35–42 ms) düzeltildi: olay odaklı anında Metal sunumunu (hem yırtılmasız WindowServer pencere modunda hem tam ekran DirectScanout’ta displaySyncEnabled = NO) geri getirmek için CAMetalDisplayLink varsayılan olarak kapatıldı; tek seferlik maximumDrawableCount çökme koruması ve tam Retina netliği korunarak düşük RTT’li P2P video gecikmesi tekrar 20 ms altına (~120 Hz ProMotion’da 14–18 ms, LAN’da <10 ms) indirildi.",
+    "Windows ve çapraz platform video hattı gecikmesi düşürüldü: Windows D3D11 DirectComposition takas zincirlerinde yırtılmasız DWM SyncInterval = 0 ve bloklamayan bekleyen kare boşaltma (-8–16 ms) etkinleştirildi, kod çözme sıcak yolunda ana video gönderimi galeri küçük resim kopyasından öne alındı ve AV eşitleme P50 gecikme istatistikleri önbelleğe alındı.",
+    "MiniRTC aktarım ve kodlama kuyruk gecikmesi iyileştirildi: Pacer patlama taşmasında tam borç boşaltma duraklaması yerine yalnızca taşan kısım için akıcı sızan kova hız kontrolüne geçildi (temiz ≤15 ms WAN patlama üst sınırı 8 ms hız sınırıyla 48 KB’a çıkarıldı), düşük RTT’li P2P bağlantılarda RTT ölçekli 120 ms FIR tabanı geri yüklendi ve AMF H.264 sıfır yeniden sıralamalı düşük gecikmeli LTR doğrulama koruması eklendi.",
+    "1.8.5-6 önceki değişiklikler",
     "İlk uzaktan yükseltme denemesinde manuel yeniden deneme gerektiren yanlış “P2P bağlantısı kuruldu” hatası düzeltildi: oturum kurulma durumu atomik hale getirildi, bağlantı anlık görüntüsü ve durum sınıflandırması birleştirildi (ilk ana bilgisayar bilgisi el sıkışması tamamlanana kadar bağlı oturumlar sınırlı el sıkışma ve bağlantı zaman aşımlarıyla bağlanıyor durumunda kalır) ve TOCTOU yarış penceresi ortadan kaldırıldı.",
     "Uzaktan yükseltmeye ilişkin kenar durumlar giderildi: hızlı kapatıp yeniden açma temizliğinde yetim oturumları önlemek için çevrimiçi yoklama atlama bayrağı korundu; parola istemi, hız sınırlama beklemesi ve yeniden katılım pencerelerinin yanlışlıkla başarısız durumunda kilitlenmesi önlendi; “İndiriliyor 0% → Denetleniyor” arayüz titremesi giderildi, akış penceresi yerel yükseltme hata nedenleri birleştirildi ve kontrol edilen cihaz arka planda güncelleme indirirken uzaktan güncelleme denetimine izin verildi.",
     "1.8.5-5 önceki değişiklikler",
@@ -2167,7 +2211,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.5-6",
+    "מה חדש בגרסה 1.8.5-7",
+    "תוקנה רגרסיית השהיית הצגת הווידאו ב-macOS (+35–42 ms עקב הפעלה בלתי מותנית של CAMetalDisplayLink ותור VSync במצב חלון): CAMetalDisplayLink כבוי כברירת מחדל כדי לשחזר הצגת Metal מיידית מונחית אירועים (displaySyncEnabled = NO הן במצב חלון ללא קריעות דרך WindowServer והן במסך מלא DirectScanout), תוך שמירה על הגנת קריסה באתחול יחיד של maximumDrawableCount וחדות Retina מלאה — והחזרת השהיית וידאו P2P ב-RTT נמוך מתחת ל-20 ms (~14–18 ms ב-120 Hz ProMotion ופחות מ-10 ms ברשת מקומית).",
+    "הופחתה השהיית צינור הווידאו ב-Windows ובכל הפלטפורמות: הופעלו DWM SyncInterval = 0 ללא קריעות וניקוז לא חוסם של פריימים ממתינים ב-swapchains של Windows D3D11 DirectComposition (-8–16 ms), הועדפה הגשת הווידאו הראשי לפני העתקת תמונות ממוזערות לגלריה ונשמרו במטמון סטטיסטיקות P50 לסנכרון קול ותמונה בנתיב הפענוח הקריטי.",
+    "שופרה השהיית הזנב בתעבורה ובקידוד של MiniRTC: עצירת הניקוז המלא בחריגת פרץ של ה-Pacer הוחלפה בבקרת דלי דולף חלקה לעודף בלבד (העלאת תקרת הפרץ ב-WAN נקי ≤15 ms ל-48 KB בכפוף לקצב של 8 ms), שוחזר סף FIR של 120 ms מדורג לפי RTT בקישורי P2P ב-RTT נמוך, ונוספה בדיקת הגנת LTR בהשהיה נמוכה ללא סידור מחדש ב-AMF H.264.",
+    "קודם בגרסה 1.8.5-6",
     "תוקנה תקלה שבה ניסיון השדרוג מרחוק הראשון נכשל בשגיאה כוזבת (“חיבור P2P הוקם”) ודרש לחיצה ידנית על נסה שוב: מצב הקמת ההפעלה הפך לאטומי ואוחדו דגימת מצב החיבור וסיווג המצבים (חיבור שהושלם לפני סיום לחיצת היד הראשונית נשאר במצב התחברות עם פסקי זמן חסומים ללחיצת יד ולהתחברות), כך שחלון המירוץ TOCTOU בוטל לחלוטין.",
     "תוקנו מקרי קצה קשורים לשדרוג מרחוק: נשמרת עקיפת בדיקת הזמינות בסגירה ופתיחה מהירות למניעת הפעלות יתומות, חלון סיסמה, השהיית הגבלת קצב והצטרפות מחדש אינם ננעלים עוד בטעות ככישלון, בוטל הבהוב הממשק “הורדה 0% → בודק”, אוחדו הודעות השגיאה המתורגמות בחלון ההזרמה ואופשרה בדיקת עדכונים מרחוק בזמן שהמארח הנשלט מוריד עדכון ברקע.",
     "קודם בגרסה 1.8.5-5",
@@ -2364,7 +2412,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.5-6",
+    "Có gì mới trong phiên bản 1.8.5-7",
+    "Khắc phục lỗi tăng độ trễ hiển thị video trên macOS (+35–42 ms do bật CAMetalDisplayLink vô điều kiện kết hợp hàng đợi VSync ở chế độ cửa sổ): tắt mặc định CAMetalDisplayLink để khôi phục trình chiếu Metal tức thì theo sự kiện (displaySyncEnabled = NO ở cả chế độ cửa sổ không xé hình qua WindowServer lẫn toàn màn hình DirectScanout), đồng thời giữ nguyên bảo vệ chống sập khi khởi tạo một lần maximumDrawableCount và độ sắc nét Retina đầy đủ — đưa độ trễ video P2P RTT thấp trở lại dưới 20 ms (~14–18 ms trên ProMotion 120 Hz, <10 ms trong mạng LAN).",
+    "Giảm độ trễ đường ống hiển thị và giải mã trên Windows cùng đa nền tảng: bật DWM SyncInterval = 0 không xé hình kèm xả khung hình chờ không chặn trên swapchain Windows D3D11 DirectComposition (-8–16 ms), ưu tiên gửi khung hình chính trước khi sao chép ảnh thu nhỏ thư viện và lưu đệm thống kê độ trễ P50 đồng bộ âm hình trên luồng giải mã nóng.",
+    "Tối ưu độ trễ đuôi truyền tải và mã hóa MiniRTC: thay thế điểm dừng xả toàn bộ nợ khi Pacer vượt ngưỡng bùng phát bằng cơ chế xô rò rỉ mượt chỉ cho phần vượt mức (nâng trần bùng phát trên WAN sạch ≤15 ms lên 48 KB bị giới hạn theo tốc độ 8 ms), khôi phục ngưỡng tối thiểu FIR 120 ms co giãn theo RTT trên P2P RTT thấp và bổ sung kiểm tra bảo vệ LTR độ trễ thấp không sắp xếp lại cho AMF H.264.",
+    "Trước đó trong bản 1.8.5-6",
     "Khắc phục lỗi báo sai ngay lần nâng cấp từ xa đầu tiên (“Đã kết nối P2P”) buộc phải bấm thử lại thủ công: nguyên tử hóa trạng thái thiết lập phiên, thống nhất ảnh chụp kết nối và bộ phân loại trạng thái (phiên đã kết nối nhưng chưa hoàn tất bắt tay thông tin máy chủ vẫn giữ ở trạng thái đang kết nối kèm giới hạn thời gian bắt tay và kết nối), loại bỏ hoàn toàn cửa sổ tranh chấp TOCTOU.",
     "Khắc phục các trường hợp biên liên quan đến nâng cấp từ xa: giữ nguyên cờ bỏ qua kiểm tra trực tuyến khi đóng/mở lại nhanh để tránh phiên mồ côi, ngăn hộp thoại mật khẩu, thời gian chờ giới hạn tần suất và cửa sổ kết nối lại khóa sai sang trạng thái thất bại, loại bỏ hiện tượng nhấp nháy giao diện “Đang tải 0% → Đang kiểm tra”, thống nhất thông báo lỗi nâng cấp đã bản địa hóa trên cửa sổ truyền hình ảnh và cho phép kiểm tra cập nhật từ xa khi máy bị điều khiển đang tải bản cập nhật ở chế độ nền.",
     "Trước đó trong bản 1.8.5-5",
